@@ -121,13 +121,15 @@ use crate::specs::registry::record::{put, query};
 
 /// The domain record's opaque context as the JSON object every wire form
 /// carries (an empty object is omitted on the wire).
-fn context_map(record: &TrustRecord) -> Map<String, Value> {
+/// The record's context as a wire member: absent when empty, as the generated
+/// types before trust-tasks-build 0.3 wrote it (they skipped an empty map).
+fn context_map(record: &TrustRecord) -> Option<Map<String, Value>> {
     record
         .context()
         .as_value()
         .as_object()
+        .filter(|context| !context.is_empty())
         .cloned()
-        .unwrap_or_default()
 }
 
 /// Validate and assemble a domain record from the members every wire form
@@ -140,7 +142,7 @@ fn build_record(
     resource: &str,
     recognized: Option<bool>,
     authorized: Option<bool>,
-    context: &Map<String, Value>,
+    context: Option<&Map<String, Value>>,
     record_type: RecordType,
     valid_from: Option<DateTime<Utc>>,
     valid_until: Option<DateTime<Utc>>,
@@ -153,7 +155,9 @@ fn build_record(
         .authority_id(AuthorityId::parse(authority_id).map_err(invalid)?)
         .action(Action::parse(action).map_err(invalid)?)
         .resource(Resource::parse(resource).map_err(invalid)?)
-        .context(Context::new(Value::Object(context.clone())))
+        .context(Context::new(Value::Object(
+            context.cloned().unwrap_or_default(),
+        )))
         .record_type(record_type)
         .valid_from(valid_from)
         .valid_until(valid_until);
@@ -200,7 +204,7 @@ macro_rules! record_wire {
                     &w.resource,
                     w.recognized,
                     w.authorized,
-                    &w.context,
+                    w.context.as_ref(),
                     w.record_type.into(),
                     None,
                     None,
@@ -239,7 +243,7 @@ macro_rules! record_wire {
                     &w.resource,
                     w.recognized,
                     w.authorized,
-                    &w.context,
+                    w.context.as_ref(),
                     w.record_type.into(),
                     w.valid_from,
                     w.valid_until,
