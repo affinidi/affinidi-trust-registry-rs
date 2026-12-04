@@ -18,6 +18,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ## Unreleased
 
+### Security
+
+- **curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).** The lock moves from 5.0.0,
+  which `vta-sdk`, `ed25519-dalek`, `hpke` and `x25519-dalek` pull in, to the
+  fixed release. pin-project-lite moves from the yanked 0.2.17 to 0.2.19.
+  Both were failing the `audit` job on every branch.
+
 ## 0.32.0 (2026-11-25)
 
 
