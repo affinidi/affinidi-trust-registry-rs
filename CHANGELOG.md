@@ -18,6 +18,35 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ## Unreleased
 
+### Breaking
+
+- **Dependencies move to the TDK 0.53 generation vta-sdk 0.102 declares
+  (affinidi-crypto 0.5)**: `vta-sdk` 0.94 → 0.102, `vti-secrets` 0.43 → 0.51
+  (vti-common 0.78), `affinidi-tdk` 0.50 → 0.53, `affinidi-messaging-sdk`
+  0.51 → 0.54, `affinidi-did-common` 0.5 → 0.6 (with affinidi-data-integrity
+  0.10, affinidi-secrets-resolver 0.7, affinidi-did-resolver-cache-sdk 0.10),
+  `trust-tasks-rs` and `trust-tasks-proof` 0.41 → 0.44, `trust-tasks-https`
+  and `trust-tasks-tsp` 0.45, `trust-tasks-didcomm` 0.46, `trust-tasks-build`
+  0.2.2 → 0.3.1, `didwebvh-rs` 0.8.5, and (test only)
+  `affinidi-messaging-test-mediator` 0.60. `cargo tree -d` lists no duplicate
+  `affinidi-*`, `trust-tasks-*`, `vta-*`, `vti-*` or `didwebvh-rs` crate.
+  Types from `affinidi-tdk`, `affinidi-messaging-sdk` and `trust-tasks-rs`
+  cross the public API of `trust-registry` and `trql-client`, so an embedder
+  moves with them.
+- **Generated payload types keep member presence** (trust-tasks-build 0.3,
+  trust-tasks-tf #1385). An optional array or object member is now an
+  `Option` (absent and `[]` / `{}` stay apart), and an optional member that
+  admits `null` is an `Option<Option<_>>`. This reaches the types
+  `trql-client` and `trust-registry` re-export: `CapabilityManifest`'s
+  `consentClass`, `externalAdapters` and `lifecycleHooks`, the
+  `governance/capability/enable` `config`, a `registry/record/*` record's
+  `context`, and `registry/record/query` 0.1's `nextCursor`. The wire is
+  unchanged: the registry still leaves an empty record `context` and a
+  last page's `nextCursor` out rather than writing `{}` or `null`, and still
+  treats an empty enable `config` as none.
+- The ignored `mediator_e2e` suite runs against the
+  `ghcr.io/affinidi/messaging-mediator:v0.60.0` image.
+
 ### Security
 
 - **curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).** The lock moves from 5.0.0,

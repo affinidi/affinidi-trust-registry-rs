@@ -1561,9 +1561,13 @@ async fn handle_enable(
             )),
         ));
     }
-    // Codegen models the optional object as a Map defaulting to empty.
-    let config = (!doc.payload.config.is_empty())
-        .then(|| serde_json::Value::Object(doc.payload.config.clone().into_iter().collect()));
+    // An empty `config` object configures nothing, as an absent one.
+    let config = doc
+        .payload
+        .config
+        .clone()
+        .filter(|config| !config.is_empty())
+        .map(serde_json::Value::Object);
     let delegate = doc.payload.delegate.clone();
     match set.enable(&capability, &version, config, delegate).await {
         Ok(entry) => {
@@ -1665,18 +1669,19 @@ impl TryFrom<&enable_spec::CapabilityManifest> for list_spec::CapabilityManifest
         use enable_spec::CapabilityManifestConsentClassValue as From;
         use list_spec::CapabilityManifestConsentClassValue as To;
         let text = |e: list_spec::error::ConversionError| e.to_string();
-        let consent_class = m
-            .consent_class
-            .iter()
-            .map(|(operation, class)| {
-                let class = match class {
-                    From::Normal => To::Normal,
-                    From::Elevated => To::Elevated,
-                    From::Destructive => To::Destructive,
-                };
-                (operation.clone(), class)
-            })
-            .collect();
+        let consent_class = m.consent_class.as_ref().map(|consent_class| {
+            consent_class
+                .iter()
+                .map(|(operation, class)| {
+                    let class = match class {
+                        From::Normal => To::Normal,
+                        From::Elevated => To::Elevated,
+                        From::Destructive => To::Destructive,
+                    };
+                    (operation.clone(), class)
+                })
+                .collect()
+        });
         let ext = m
             .ext
             .as_ref()
@@ -1703,16 +1708,17 @@ impl TryFrom<&enable_spec::CapabilityManifest> for list_spec::CapabilityManifest
                 .transpose()
                 .map_err(text)?,
             ext,
-            external_adapters: m
-                .external_adapters
-                .iter()
-                .map(
-                    |adapter| list_spec::CapabilityManifestExternalAdaptersItem {
-                        kind: adapter.kind.clone(),
-                        ref_: adapter.ref_.clone(),
-                    },
-                )
-                .collect(),
+            external_adapters: m.external_adapters.as_ref().map(|adapters| {
+                adapters
+                    .iter()
+                    .map(
+                        |adapter| list_spec::CapabilityManifestExternalAdaptersItem {
+                            kind: adapter.kind.clone(),
+                            ref_: adapter.ref_.clone(),
+                        },
+                    )
+                    .collect()
+            }),
             lifecycle_hooks: m.lifecycle_hooks.clone(),
             roles: m.roles.clone(),
             specs: m.specs.clone(),
@@ -2508,7 +2514,10 @@ mod tests {
             refused("governance/capability/enable:unknownCapability")
         );
         let mut bad_config = enable_payload("demo", "0.1");
-        bad_config.config = serde_json::Map::from_iter([("bad".to_string(), Value::from(1))]);
+        bad_config.config = Some(serde_json::Map::from_iter([(
+            "bad".to_string(),
+            Value::from(1),
+        )]));
         assert_eq!(
             wire(&set, doc(bad_config)).await,
             refused("governance/capability/enable:configInvalid")

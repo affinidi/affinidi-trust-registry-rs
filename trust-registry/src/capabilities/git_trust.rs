@@ -349,11 +349,11 @@ mod tests {
     fn the_listed_manifest_is_the_enable_manifest() {
         let mut enable = manifest().unwrap();
         enable.config_schema = Some("git-trust/config/0.1".to_string());
-        enable.lifecycle_hooks = vec!["member.revoked".to_string()];
-        enable.consent_class = std::collections::HashMap::from([(
+        enable.lifecycle_hooks = Some(vec!["member.revoked".to_string()]);
+        enable.consent_class = Some(std::collections::HashMap::from([(
             "grant".to_string(),
             enable_spec::CapabilityManifestConsentClassValue::Elevated,
-        )]);
+        )]));
         let listed =
             crate::specs::governance::capability::list::v0_1::CapabilityManifest::try_from(&enable)
                 .unwrap();

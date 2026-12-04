@@ -683,7 +683,7 @@ trait QueryWire: Payload + Send + 'static {
 /// window is left out of the answer; 0.3 records are lowerCamelCase, window
 /// included.
 macro_rules! query_wire {
-    ($req:ty, $resp:ty, $record:ty) => {
+    ($req:ty, $resp:ty, $record:ty, $cursor:expr) => {
         impl QueryWire for $req {
             type Record = $record;
             fn filter(&self) -> RecordFilter<'_> {
@@ -702,7 +702,7 @@ macro_rules! query_wire {
             ) -> Result<impl Serialize, String> {
                 let response: Result<$resp, _> = <$resp>::builder()
                     .records(records)
-                    .next_cursor(next_cursor)
+                    .next_cursor($cursor(next_cursor))
                     .try_into();
                 response.map_err(|e| e.to_string())
             }
@@ -713,12 +713,16 @@ macro_rules! query_wire {
 query_wire!(
     RecordQueryRequest,
     RecordQueryResponse,
-    crate::specs::registry::record::query::v0_1::TrustRecord
+    crate::specs::registry::record::query::v0_1::TrustRecord,
+    // 0.1's `nextCursor` admits null; the last page leaves it out rather
+    // than writing null, as before trust-tasks-build 0.3.
+    |cursor: Option<String>| cursor.map(Some)
 );
 query_wire!(
     camel::RecordQueryRequest,
     camel::RecordQueryResponse,
-    crate::specs::registry::record::query::v0_3::TrustRecord
+    crate::specs::registry::record::query::v0_3::TrustRecord,
+    std::convert::identity
 );
 
 async fn handle_query<R, P>(repository: Arc<R>, doc: TrustTask<P>) -> TaskOutcome
@@ -1181,7 +1185,7 @@ mod tests {
         assert_eq!(page1.records.len(), 2);
         assert_eq!(page1.records[0].entity_id, "did:example:alice");
         assert_eq!(page1.records[1].entity_id, "did:example:bob");
-        let cursor = page1.next_cursor.expect("a second page remains");
+        let cursor = page1.next_cursor.flatten().expect("a second page remains");
 
         // Page 2 of 2.
         let doc = value_doc(RecordQueryRequest {
