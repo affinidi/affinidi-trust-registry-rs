@@ -253,14 +253,6 @@ impl RegistryHealth {
         guard.detail = Some(detail.into());
     }
 
-    /// Record that the write path's state cannot be observed from here.
-    pub fn mark_writes_unknown(&self) {
-        let mut guard = write(&self.writes);
-        guard.status = WriteStatus::Unknown;
-        guard.detail = None;
-        guard.link_window = None;
-    }
-
     /// A round trip with the mediator succeeded. From now on the link is
     /// reported unavailable if none succeeds for [`MEDIATOR_STALE_AFTER`].
     pub(crate) fn record_mediator_ok(&self) {

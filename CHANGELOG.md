@@ -46,6 +46,20 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   treats an empty enable `config` as none.
 - The ignored `mediator_e2e` suite runs against the
   `ghcr.io/affinidi/messaging-mediator:v0.60.0` image.
+- **Removed from the public API of `trust-registry`** (nothing in the
+  workspace or its known consumers called them):
+  `didcomm::transport_capability::report_at_startup` (the background check
+  `TrustRegistry` starts already resolves and reports the published document,
+  at startup and every 15 minutes), `RegistryHealth::mark_writes_unknown`,
+  `TaskHandler::target_authority`, the `DID_ROTATE` type-URI constant in
+  `trust_tasks::payloads` (use `DidRotateRequest::TYPE_URI`),
+  `RegistryVerifier::is_did_key_only` (`/health` reports it as `verifier`),
+  `didcomm::did_document::build_verification_methods` (use
+  `build_verification_methods_for`), `ProblemReport::with_escalate_to` (the
+  `escalate_to` field stays public),
+  `didcomm::handlers::trqp::QUERY_AUTHORIZATION_RESPONSE_MESSAGE_TYPE`,
+  `TrustRecordQuery::from_ids`, `TrustRecord::with_recognized` and
+  `ClaimToken::from_stored`.
 
 ### Security
 

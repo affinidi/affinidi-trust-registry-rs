@@ -121,16 +121,6 @@ impl TrustRecordQuery {
         }
     }
 
-    pub fn from_ids(ids: TrustRecordIds) -> Self {
-        let (entity_id, authority_id, action, resource) = ids.into_parts();
-        Self {
-            entity_id,
-            authority_id,
-            action,
-            resource,
-        }
-    }
-
     /// This query with its entity and authority in the normalised form records
     /// are stored in ([`normalise_reference`]). A query deserialised off the
     /// wire keeps the spelling the caller sent, since derived `Deserialize`

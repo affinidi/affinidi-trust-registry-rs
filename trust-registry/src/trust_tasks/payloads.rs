@@ -68,9 +68,6 @@ pub mod type_uris {
     pub const RECORD_QUERY: &str = RecordQueryRequest::TYPE_URI;
     /// `registry/record/delete/0.1` request.
     pub const RECORD_DELETE: &str = RecordDeleteRequest::TYPE_URI;
-    /// `registry/did/rotate/0.1` request — rotate the registry's own
-    /// VTA-managed `did:webvh` keys.
-    pub const DID_ROTATE: &str = DidRotateRequest::TYPE_URI;
 }
 
 // --- The lowerCamelCase versions ---------------------------------------------

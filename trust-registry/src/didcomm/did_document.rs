@@ -109,16 +109,6 @@ pub fn build_verification_methods_for(
         .collect()
 }
 
-/// The verification methods of `profile_config`'s document.
-pub fn build_verification_methods(profile_config: &ProfileConfig) -> Result<Vec<Value>, String> {
-    Ok(
-        build_verification_methods_for(&profile_config.did, &profile_config.secrets)?
-            .into_iter()
-            .map(|(method, _)| method)
-            .collect(),
-    )
-}
-
 /// DID-document service `type` for the Trust Registry's REST/TRQP surface.
 ///
 /// `TRQPRest` names the interface actually served — TRQP over REST — matching

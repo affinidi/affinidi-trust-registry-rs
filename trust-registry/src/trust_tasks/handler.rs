@@ -659,41 +659,30 @@ impl TaskHandler {
         Ok(())
     }
 
-    /// The authority a write acts under, normalised (a did:scid without its
-    /// `?src=` locator).
-    ///
-    /// Record tasks name it in the payload. Enabling a capability acts under
-    /// the authority its config names. A capability task, or a disable, acts
-    /// under the authority of the enablement it acts on: of the authorities
-    /// that have enabled the capability, the one the issuer may act for (or,
-    /// when it may act for several, the one the request names in
-    /// `ext.`[`EXT_NAMESPACE`]`.`[`EXT_AUTHORITY`]). A write that acts on the
-    /// registry itself — `registry/did/rotate`, or enabling or disabling a
-    /// capability with no authority, or a task of a capability that writes no
-    /// records — acts under the registry's own DID.
-    ///
-    /// `None` only for a capability task or disable when no authority has the
-    /// capability enabled, which changes nothing: the task is answered as
-    /// unsupported and the disable as `notEnabled`. A write slug with no rule
-    /// here is refused rather than run under no authority.
-    pub async fn target_authority(
-        &self,
-        doc: &TrustTask<Value>,
-    ) -> Result<Option<String>, RejectReason> {
-        self.resolve_authority(doc)
-            .await
-            .map(|resolved| resolved.authority)
-    }
-
     /// The registry's own DID, as an authority.
     fn registry_authority(&self) -> String {
         normalise_reference(self.my_did.clone())
     }
 
-    /// [`target_authority`](Self::target_authority), plus — for a task served
-    /// by a capability — the enablement it acts on and the dispatcher read in
-    /// the same snapshot as the authority, which is the one the task must be
-    /// dispatched through.
+    /// The authority a write acts under, normalised (a did:scid without its
+    /// `?src=` locator), plus — for a task served by a capability — the
+    /// enablement it acts on and the dispatcher read in the same snapshot as
+    /// the authority, which is the one the task must be dispatched through.
+    ///
+    /// Record tasks name the authority in the payload. Enabling a capability
+    /// acts under the authority its config names. A capability task, or a
+    /// disable, acts under the authority of the enablement it acts on: of the
+    /// authorities that have enabled the capability, the one the issuer may act
+    /// for (or, when it may act for several, the one the request names in
+    /// `ext.`[`EXT_NAMESPACE`]`.`[`EXT_AUTHORITY`]). A write that acts on the
+    /// registry itself — `registry/did/rotate`, or enabling or disabling a
+    /// capability with no authority, or a task of a capability that writes no
+    /// records — acts under the registry's own DID.
+    ///
+    /// The authority is `None` only for a capability task or disable when no
+    /// authority has the capability enabled, which changes nothing: the task
+    /// is answered as unsupported and the disable as `notEnabled`. A write slug
+    /// with no rule here is refused rather than run under no authority.
     async fn resolve_authority(&self, doc: &TrustTask<Value>) -> Result<Resolved, RejectReason> {
         let slug = doc.type_uri.slug();
         let Route::Proven(rule) = self.route(slug) else {

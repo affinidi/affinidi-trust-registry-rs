@@ -61,11 +61,6 @@ impl ProblemReport {
         self
     }
 
-    pub fn with_escalate_to(mut self, escalate_to: String) -> Self {
-        self.escalate_to = Some(escalate_to);
-        self
-    }
-
     pub fn to_body(&self) -> serde_json::Value {
         let mut body = json!({
             "code": self.code,

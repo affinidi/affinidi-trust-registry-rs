@@ -640,12 +640,6 @@ impl TrustRecord {
         self
     }
 
-    /// As [`with_authorized`](Self::with_authorized), for `recognized`.
-    pub fn with_recognized(mut self, recognized: bool) -> Self {
-        self.recognized = Some(recognized);
-        self
-    }
-
     pub fn none_authorized(mut self) -> Self {
         self.authorized = None;
         self
