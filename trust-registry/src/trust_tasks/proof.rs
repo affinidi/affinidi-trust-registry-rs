@@ -272,11 +272,6 @@ impl RegistryVerifier {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-
-    /// Whether only `did:key` issuers can be verified.
-    pub fn is_did_key_only(&self) -> bool {
-        self.current().is_none()
-    }
 }
 
 #[async_trait]

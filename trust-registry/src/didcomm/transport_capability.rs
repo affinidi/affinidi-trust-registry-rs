@@ -226,19 +226,6 @@ fn local_document_advertises_rest(config: &DidcommConfig) -> bool {
         .is_some_and(|doc| advertised_in(doc).rest)
 }
 
-/// Resolve this registry's own DID and log every disagreement with what this
-/// build serves. Best-effort: never fails startup.
-///
-/// Returns [`TransportState::Mismatch`] when an error-severity finding was
-/// logged, [`TransportState::Ok`] when there was none, and
-/// [`TransportState::Unknown`] when the document could not be resolved.
-pub async fn report_at_startup(config: &DidcommConfig) -> TransportState {
-    match resolve_findings(config).await {
-        Some(findings) => log_findings(&findings),
-        None => TransportState::Unknown,
-    }
-}
-
 /// Resolve this registry's own DID and compare it with what this build
 /// serves. `None` when the document could not be resolved.
 async fn resolve_findings(config: &DidcommConfig) -> Option<Vec<Finding>> {

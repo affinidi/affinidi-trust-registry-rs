@@ -270,11 +270,6 @@ impl ClaimToken {
         Self(Uuid::new_v4().to_string())
     }
 
-    /// A token as a store persisted it.
-    pub fn from_stored(token: impl Into<String>) -> Self {
-        Self(token.into())
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
