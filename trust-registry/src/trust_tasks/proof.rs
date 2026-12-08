@@ -160,11 +160,20 @@ pub fn classify_resolver_error(message: &str) -> ResolutionFailure {
     if message == CACHED_RESOLVER_TIMEOUT {
         return Transient;
     }
-    let Some(cache) = message.strip_prefix(CACHED_RESOLVER_RESOLVE) else {
+    match message.strip_prefix(CACHED_RESOLVER_RESOLVE) {
+        Some(cache) => classify_cache_error(cache),
         // The host policy, the document checks, the key decoding: all about
         // the DID or its document, none about reaching it.
-        return Definitive;
-    };
+        None => Definitive,
+    }
+}
+
+/// Classify the resolver cache's own error, by its `Display` form
+/// (`DIDCacheError`), as [`classify_resolver_error`] does after
+/// [`CachedDidResolver`]'s prefix.
+pub(crate) fn classify_cache_error(cache: &str) -> ResolutionFailure {
+    use ResolutionFailure::{Definitive, Transient};
+
     // `DIDCacheError::NetworkTimeout`, `TransportError` (network mode: the
     // cache server unreachable or its connection lost) and `ConfigError` (the
     // resolver cache itself unusable): none says anything about the proof.

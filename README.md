@@ -286,7 +286,8 @@ whether or not DIDComm is enabled:
 
 The mediator's allow list cannot cover REST, which does not pass through the
 mediator. A private registry therefore refuses every REST query unless you
-name an OpenID Connect issuer whose tokens it accepts:
+name an issuer whose tokens it accepts: an OpenID Connect issuer, as below, or
+a `did:webvh` DID (see [A did:webvh issuer](#a-didwebvh-issuer)).
 
 ```bash
 ACL_MODE=ExplicitAllow
@@ -334,18 +335,79 @@ rotation), at most once every 30 seconds. If a fetch fails, the keys fetched
 before stay in use, for up to 24 hours; after that, or until a first fetch
 succeeds, queries with a token are answered `503` with `Retry-After: 30`.
 
+#### A did:webvh issuer
+
+`JWT_ISSUER` may instead be a `did:webvh` DID, when you sign the tokens
+yourself with a key published in a DID rather than run an OpenID Connect
+server:
+
+```bash
+ACL_MODE=ExplicitAllow
+JWT_ISSUER=did:webvh:QmdmPkUdYzbr9txmx8gM2rsHPgr5L6m3gHjJGAf4vUFoGE:issuer.example
+JWT_AUDIENCE=trust-registry
+```
+
+Whoever holds the private key of one of the DID's keys mints the tokens (a
+token service of your own, or a caller that signs its own), with any JWT
+library. A token's header and claims, for example:
+
+```text
+header: { "alg": "EdDSA", "typ": "at+jwt", "kid": "did:webvh:Qmdm…:issuer.example#key-1" }
+claims: { "iss": "did:webvh:Qmdm…:issuer.example", "aud": "trust-registry", "exp": <now + 5 minutes> }
+```
+
+Besides the checks above:
+
+- `typ` must be `at+jwt` (an access token, RFC 9068). The DID's keys may also
+  sign its credentials, and those are not access tokens.
+- `kid` is required: a DID URL of the issuer (`<JWT_ISSUER>#key-1`) or a
+  fragment (`#key-1`). A bare `key-1` is refused.
+- The key must be listed under the DID document's `assertionMethod`, with the
+  DID as its controller (a key listed only under `authentication` or another
+  relationship is refused), and be an Ed25519, P-256 or P-384 key, with `alg`
+  `EdDSA`, `ES256` or `ES384` to match.
+- `JWT_JWKS_URL` cannot be set.
+
+The registry resolves only this DID, never one a token names. Resolution
+verifies the DID's log (its SCID and the signed chain of entries) and refuses
+a deactivated DID. The log must be served over `https` from a host on the
+public internet (for the example, `https://issuer.example/.well-known/did.jsonl`):
+a DID on `localhost`, an IP address, a single-label name or a `.local` or
+`.internal` name stops startup, and one whose name resolves to a private
+address is never resolved. No setting allows either.
+
+The keys are kept as an OpenID Connect issuer's are: resolved at startup,
+again in the background at the first query after an hour, and when a token
+names a key the registry does not hold, at most once every 30 seconds. While
+the DID's host cannot be reached (no answer, a timeout, HTTP 5xx, 408 or 429),
+the keys resolved before stay in use, for up to 24 hours; until a first
+resolution succeeds, queries with a token are answered `503` with
+`Retry-After: 30`. A DID that resolves to a definite failure twice in a row,
+at least 30 seconds apart (not found, deactivated, a log that does not verify,
+HTTP 403, 404 or 410), has its keys dropped: every token is refused (`401`)
+until it resolves again. One such answer alone, a CDN's `403` during a deploy
+say, is treated as an outage. So a key removed from the DID, or a deactivated
+DID, stops being accepted a little over an hour after the registry last
+resolved it, provided its host serves the current log. A token cannot be
+revoked any other way: keep `exp` short.
+
+#### When tokens are refused
+
 A missing token (or another scheme, such as `Basic`) is answered `401` with
 `WWW-Authenticate: Bearer`, and a token that is refused for any reason `401`
 with `Bearer error="invalid_token"`. Both carry the same problem document, so
 callers cannot tell which check failed.
 
-**When tokens are refused.** Every query with a token answered `503`: the
-keys were never fetched, or not for 24 hours. Look for `could not fetch the
-bearer-token issuer's signing keys` in the log; the usual cause is a
-`JWT_ISSUER` that differs from the discovery document's `issuer` (a missing or
-extra trailing `/`). `/health` does not report this. Every token answered
-`401`: run with `RUST_LOG=info,trust_registry::http::query_auth=debug` to log
-why (wrong `iss` or `aud`, expired, unknown `kid`).
+Every query with a token answered `503`: the keys were never fetched, or not
+for 24 hours. Look for `could not fetch the bearer-token issuer's signing keys`
+in the log. For an OpenID Connect issuer, the usual cause is a `JWT_ISSUER`
+that differs from the discovery document's `issuer` (a missing or extra
+trailing `/`); for a DID issuer, a host that cannot be reached. `/health` does
+not report this. Every token answered `401`: run with
+`RUST_LOG=info,trust_registry::http::query_auth=debug` to log why (wrong `iss`
+or `aud`, expired, unknown `kid`, and for a DID issuer a missing `typ` or a
+key not under `assertionMethod`). A DID issuer that does not resolve at all
+logs `the bearer-token issuer's DID does not resolve` at `error`.
 
 On a public registry the `JWT_*` variables have no effect, and startup logs a
 warning if they are set. With `ENABLE_REST=false` they are not used either.
@@ -763,12 +825,14 @@ JwtQueryAuth}`): `QueryAccess::Refused`, or
 for the bearer-token check of [private mode](#rest-queries-in-private-mode).
 The default is `Public` whatever `didcomm_config.acl_mode` says, and a registry
 built with DIDComm enabled, `ExplicitAllow` and public queries logs a warning.
-With `BearerJwt`, `build()` checks the settings (a bad URL fails the build) and
-fetches the issuer's keys over HTTPS (up to 5 seconds per document); a failed
-fetch does not fail the build. The gate covers the routes `router()` serves:
-`task_handler()` and `query_task_handler()` are not behind it, so a host that
-calls them authenticates its callers itself.
-`router()` applies the request body limit
+With `BearerJwt`, `build()` checks the settings (a bad URL or DID fails the
+build) and fetches the issuer's keys over HTTPS, or resolves its DID (up to 5
+seconds per document); a failed fetch does not fail the build.
+`JwtQueryAuth::new` takes a `did:webvh` DID as well as an issuer URL.
+
+The gate covers the routes `router()` serves: `task_handler()` and
+`query_task_handler()` are not behind it, so a host that calls them
+authenticates its callers itself. `router()` applies the request body limit
 (`server_config.http_limits.max_body_bytes`); the host must bound request time,
 requests in flight and connections itself, as the standalone service does
 (`trust_registry::http::limits` has the pieces it uses).
@@ -1500,9 +1564,9 @@ none of these variables reach it.
 | -------- | ----------- | ------------------ |
 | `LISTEN_ADDRESS` | Socket address the REST/TRQP HTTP server (and `/health`) binds to. Ignored when `ENABLE_REST=false`. | default: `0.0.0.0:3232` |
 | `CORS_ALLOWED_ORIGINS` | Origins allowed to call the HTTP API from a browser: a comma-separated list of origins exactly as browsers send them (`https://app.example.com`, `http://localhost:3000`; no path or trailing `/`), or `*` for any origin. Unset or empty: no cross-origin access (same-origin only). An entry that is not an origin stops startup. With a list, `GET`, `POST` and `OPTIONS` and the `content-type` and `authorization` headers are allowed. | default: none (same-origin only) |
-| `JWT_ISSUER` | With `ACL_MODE=ExplicitAllow`, the OpenID Connect issuer whose bearer JWTs admit a caller to the REST query routes; unset, a private registry refuses every REST query (`403`). Must equal the tokens' `iss`, and the discovery document's `issuer`, exactly (trailing `/` included); an `https` URL (`http` only on a loopback host) with no credentials, query or fragment. A value that breaks these rules stops startup. No effect on a public registry or with `ENABLE_REST=false`. See [REST queries in private mode](#rest-queries-in-private-mode). | default: unset |
+| `JWT_ISSUER` | With `ACL_MODE=ExplicitAllow`, the issuer whose bearer JWTs admit a caller to the REST query routes; tokens' `iss` must equal it exactly. Unset, a private registry refuses every REST query (`403`). Either an OpenID Connect issuer, an `https` URL (`http` only on a loopback host) with no credentials, query or fragment, equal to its discovery document's `issuer` (trailing `/` included); or a `did:webvh` DID (not a DID URL) on a public host, whose `assertionMethod` keys sign the tokens. A value that breaks these rules stops startup. No effect on a public registry or with `ENABLE_REST=false`. See [REST queries in private mode](#rest-queries-in-private-mode). | default: unset |
 | `JWT_AUDIENCE` | The value a token's `aud` must contain. Unset, `aud` is not checked and startup logs a warning: any token `JWT_ISSUER` signs is accepted, including one it minted for another service. No effect without `JWT_ISSUER`. | default: unset (recommended: set it) |
-| `JWT_JWKS_URL` | Where to fetch the issuer's signing keys (a JWKS), instead of its discovery document's `jwks_uri`. `https` (`http` only on a loopback host). | default: discovered from `JWT_ISSUER` |
+| `JWT_JWKS_URL` | Where to fetch the issuer's signing keys (a JWKS), instead of its discovery document's `jwks_uri`. `https` (`http` only on a loopback host). Not with a `did:webvh` `JWT_ISSUER`. | default: discovered from `JWT_ISSUER` |
 | `TR_CAPABILITY_STATE` | File capability enablement state is persisted in, with the CSV, in-memory and fjall backends (one process; never share it between two). With Redis or DynamoDB the state is kept in the record backend instead, and this file, if present, is merged into the shared state (adding only enablements it has never held) and then renamed to `<file>.imported`. Relative paths are relative to the working directory. | default: `./.trust-registry/capabilities.json` |
 | `TR_CAPABILITY_REFRESH_SECS` | With Redis or DynamoDB, how often each replica re-reads the shared capability state in the background, so its dispatcher handles converge on other replicas' changes. Capability tasks re-read it before they are authorised whatever this is. A positive whole number. | default: `5` |
 | `TR_HTTP_REQUEST_TIMEOUT_SECS` | The longest an HTTP request body may take to arrive (else `408`), and then the longest its answer may take (else `503` with `Retry-After`). | default: `10` |
