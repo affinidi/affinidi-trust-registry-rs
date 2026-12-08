@@ -16,8 +16,9 @@ The registry answers recognition/authorization queries over three protocols. All
 
 TRQP (REST or DIDComm) is unsigned and read-only, matching the ToIP spec verbatim. Trust Tasks are the superset: the same recognition/authorization reads over all three transports, plus signed record writes and governance operations over TSP and DIDComm, which authenticate the sender. HTTPS `POST /trust-tasks` is read-only, and is served only by a registry that has a DID of its own (a REST-only or embedded registry with no profile answers it `404`).
 
-On a private registry (`ACL_MODE=ExplicitAllow`) the HTTPS endpoints answer
-only callers with a bearer token from the configured issuer, or no one: see
+On a private registry (`ACL_MODE=ExplicitAllow`) the REST query endpoints
+(`POST /authorization`, `/recognition`, `/trust-tasks`) answer only callers
+with a bearer token from the configured issuer, or no one: see
 [REST queries in private mode](#rest-queries-in-private-mode).
 
 ## Table of Contents
@@ -33,8 +34,8 @@ only callers with a bearer token from the configured issuer, or no one: see
 - [Set up Trust Registry](#set-up-trust-registry)
   - [Run with DIDComm Enabled](#run-with-didcomm-enabled)
   - [Run with DIDComm Enabled In Private Mode](#run-with-didcomm-enabled-in-private-mode)
-    - [REST queries in private mode](#rest-queries-in-private-mode)
   - [Run with DIDComm Disabled](#run-with-didcomm-disabled)
+  - [REST queries in private mode](#rest-queries-in-private-mode)
 - [Run Trust Registry on Docker](#run-trust-registry-on-docker)
   - [Health](#health)
 - [Using Redis as Storage Backend](#using-redis-as-storage-backend)
@@ -236,67 +237,14 @@ cargo run --bin setup-trust-registry --features="dev-tools" -- \
 - Sets the Trust Registry ACL mode to `ExplicitAllow` (private mode).
 - Only DIDs in the mediator's allow list for the Trust Registry can send messages (configured via the mediator ACLs during setup).
 - Denies all other DIDs, enhancing security for sensitive deployments.
+- Refuses REST queries (`403`) until you set `JWT_ISSUER`, which the setup
+  command does not write. See [REST queries in private mode](#rest-queries-in-private-mode).
 
 **Use cases for private mode:**
 
 - Production environments that require strict access control.
 - Scenarios where only specific administrators should manage trust records.
 - Compliance requirements that demand explicit authorisation.
-
-#### REST queries in private mode
-
-`ACL_MODE` decides who may query the registry, on every channel it serves:
-
-| Channel | `ACL_MODE=ExplicitDeny` (public) | `ACL_MODE=ExplicitAllow` (private) |
-| ------- | -------------------------------- | ---------------------------------- |
-| DIDComm and TSP, through the mediator | any DID | only DIDs on the mediator's allow list |
-| REST queries: `POST /authorization`, `POST /recognition`, `POST /trust-tasks` | anyone who can reach the port | with `JWT_ISSUER`, callers presenting a bearer JWT from that issuer; without it, no one (`403`) |
-| `GET /.well-known/did.json`, `/health`, `/livez`, `/readyz` | anyone | anyone (they say nothing about the records) |
-
-The mediator's allow list cannot cover REST, which does not pass through the
-mediator. A private registry therefore refuses every REST query unless you
-name an OpenID Connect issuer whose tokens it accepts:
-
-```bash
-ACL_MODE=ExplicitAllow
-JWT_ISSUER=https://login.example.com/realms/registry
-JWT_AUDIENCE=trust-registry
-```
-
-A caller then sends `Authorization: Bearer <JWT>`. The token is accepted when:
-
-- it is signed with one of the issuer's published keys (RSA, ECDSA P-256 or
-  P-384, or Ed25519; HMAC and `none` are refused), and its header names that
-  key's `kid` (or the issuer publishes only one key of its type);
-- its `iss` is exactly `JWT_ISSUER`, its `aud` contains `JWT_AUDIENCE`, it
-  has an `exp` that has not passed and no `nbf` in the future (60 seconds of
-  clock skew allowed).
-
-The keys come from the issuer's discovery document,
-`<JWT_ISSUER>/.well-known/openid-configuration` (its `jwks_uri`), or from
-`JWT_JWKS_URL` when set. The document must name `JWT_ISSUER` as its issuer,
-exactly, trailing `/` included. The registry fetches the keys at startup,
-again after an hour, and when a token names a key it does not hold (a key
-rotation), at most once every 30 seconds. Redirects are not followed. If the
-keys cannot be fetched, the last keys fetched stay in use; until a first fetch
-succeeds, queries with a token are answered `503`.
-
-A missing token is answered `401` with `WWW-Authenticate: Bearer`, and a token
-that is refused for any reason `401` with `Bearer error="invalid_token"`. Both
-carry the same problem document, so callers cannot tell which check failed;
-the reason is logged at `debug`. The registry does not check the token's
-subject against the mediator's allow list: which callers get a token for
-`JWT_AUDIENCE` is the issuer's decision.
-
-`JWT_ISSUER` without `JWT_AUDIENCE` stops startup, since any token the issuer
-minted for another service would otherwise be accepted. On a public registry
-the `JWT_*` variables have no effect, and startup logs a warning if they are
-set. `ACL_MODE` is read for REST even with `ENABLE_DIDCOMM=false`, so a
-REST-only registry can be private too.
-
-A browser page calling a private registry must be on an origin listed in
-`CORS_ALLOWED_ORIGINS`: browsers do not count `Authorization` among the
-headers `*` allows.
 
 After successful setup, it displays the command to run the Trust Registry.
 
@@ -324,6 +272,87 @@ RUST_LOG=info cargo run --bin trust-registry
 ```
 
 For more details on setting up the Trust Registry, refer to the [setup guide](https://github.com/affinidi/affinidi-trust-registry-rs/blob/main/SETUP_COMMAND_REFERENCES.md) document.
+
+### REST queries in private mode
+
+`ACL_MODE` decides who may query the registry, on every channel it serves,
+whether or not DIDComm is enabled:
+
+| Channel | `ACL_MODE=ExplicitDeny` (public) | `ACL_MODE=ExplicitAllow` (private) |
+| ------- | -------------------------------- | ---------------------------------- |
+| DIDComm and TSP, through the mediator | any DID | only DIDs on the mediator's allow list |
+| REST queries: `POST /authorization`, `POST /recognition`, `POST /trust-tasks` | anyone who can reach the port | with `JWT_ISSUER`, callers presenting a bearer JWT from that issuer; without it, no one (`403`) |
+| `GET /.well-known/did.json`, `/health`, `/livez`, `/readyz` | anyone | anyone (they say nothing about the records) |
+
+The mediator's allow list cannot cover REST, which does not pass through the
+mediator. A private registry therefore refuses every REST query unless you
+name an OpenID Connect issuer whose tokens it accepts:
+
+```bash
+ACL_MODE=ExplicitAllow
+JWT_ISSUER=https://login.example.com/realms/registry
+JWT_AUDIENCE=trust-registry
+```
+
+`setup-trust-registry` does not write `JWT_ISSUER`, and its `--acl-mode`
+option needs `--mediator-did`: set these variables by hand, also for a
+REST-only private registry.
+
+A caller then sends `Authorization: Bearer <JWT>`, usually a token it got from
+the issuer with the client-credentials grant. The token is accepted when:
+
+- it is signed with one of the issuer's published keys (RSA, ECDSA P-256 or
+  P-384, or Ed25519; HMAC and `none` are refused), and its header names that
+  key's `kid` (or the issuer publishes only one key of its type);
+- its `iss` is exactly `JWT_ISSUER`, its `aud` contains `JWT_AUDIENCE` (when
+  set), it has an `exp` that has not passed and no `nbf` in the future (60
+  seconds of clock skew allowed).
+
+Set `JWT_AUDIENCE`. Without it the registry starts, but does not check `aud`
+and logs a warning at startup: any unexpired token the issuer signs is then
+accepted, including one it minted for another service. The registry does not
+check the token's subject or scopes either: which callers get a token for
+`JWT_AUDIENCE` is the issuer's decision, so use an issuer, or an audience, that
+only this registry's callers get tokens for.
+
+Common issuers:
+
+| Issuer | `JWT_ISSUER` | `JWT_AUDIENCE` |
+| ------ | ------------ | -------------- |
+| Keycloak | `https://<host>/realms/<realm>` | the registry's client ID; add an Audience mapper to the callers' client, since Keycloak does not put it in `aud` by default |
+| Auth0 | `https://<tenant>.auth0.com/` (with the trailing `/`) | the API's Identifier |
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | the registry app's client ID, with the app set to issue v2 access tokens |
+
+The keys come from the issuer's discovery document,
+`<JWT_ISSUER>/.well-known/openid-configuration` (its `jwks_uri`), or from
+`JWT_JWKS_URL` when set. The document must name `JWT_ISSUER` as its issuer,
+exactly, trailing `/` included, and a discovered `jwks_uri` must be `https`.
+Redirects are not followed, and a document over 64 KiB is refused. The
+registry fetches the keys at startup, again in the background at the first
+query after an hour, and when a token names a key it does not hold (a key
+rotation), at most once every 30 seconds. If a fetch fails, the keys fetched
+before stay in use, for up to 24 hours; after that, or until a first fetch
+succeeds, queries with a token are answered `503` with `Retry-After: 30`.
+
+A missing token (or another scheme, such as `Basic`) is answered `401` with
+`WWW-Authenticate: Bearer`, and a token that is refused for any reason `401`
+with `Bearer error="invalid_token"`. Both carry the same problem document, so
+callers cannot tell which check failed.
+
+**When tokens are refused.** Every query with a token answered `503`: the
+keys were never fetched, or not for 24 hours. Look for `could not fetch the
+bearer-token issuer's signing keys` in the log; the usual cause is a
+`JWT_ISSUER` that differs from the discovery document's `issuer` (a missing or
+extra trailing `/`). `/health` does not report this. Every token answered
+`401`: run with `RUST_LOG=info,trust_registry::http::query_auth=debug` to log
+why (wrong `iss` or `aud`, expired, unknown `kid`).
+
+On a public registry the `JWT_*` variables have no effect, and startup logs a
+warning if they are set. With `ENABLE_REST=false` they are not used either.
+
+A browser page calling a private registry must be on an origin listed in
+`CORS_ALLOWED_ORIGINS`: browsers do not count `Authorization` among the
+headers `*` allows, and startup warns about `*` on such a registry.
 
 ## Run Trust Registry on Docker
 
@@ -572,7 +601,9 @@ fails the tests instead of skipping them.
 
 ## Test the API
 
-You can test the Trust Registry by querying the sample data stored in `./sample-data/data.csv`:
+You can test the Trust Registry by querying the sample data stored in `./sample-data/data.csv`.
+On a private registry, add `--header "Authorization: Bearer $TOKEN"` to each
+request.
 
 ### Recognition Query
 
@@ -632,6 +663,11 @@ reason (for example the missing field) as `detail`; a body not sent as
 `Content-Type: application/json` gets `415` `unsupported_media_type`, and one
 over the body limit `413` `payload_too_large`. A valid query with no matching
 record gets `404` `not_found`.
+
+On a private registry the gate answers first, before the body is parsed:
+`403` `forbidden` (no `JWT_ISSUER`), `401` `unauthorized` (no token, or one
+that is refused), or `503` `service_unavailable` (the issuer's keys cannot be
+had). See [REST queries in private mode](#rest-queries-in-private-mode).
 
 Errors are RFC 9457 Problem Details, served as `application/problem+json`:
 
@@ -721,11 +757,17 @@ and `/.well-known/did.json` answers `404` unless the host sets
 `didcomm_config.did_document`. The TRQP endpoints work either way.
 
 The query routes answer anyone unless the host sets
-`server_config.query_access`: `QueryAccess::Refused`, or
-`QueryAccess::BearerJwt(JwtQueryAuth { issuer, audience, jwks_url })` for the
-bearer-token check of [private mode](#rest-queries-in-private-mode). The
-default is `Public` whatever `didcomm_config.acl_mode` says, and a registry
+`server_config.query_access` (`trust_registry::configs::{QueryAccess,
+JwtQueryAuth}`): `QueryAccess::Refused`, or
+`QueryAccess::BearerJwt(JwtQueryAuth::new(issuer).with_audience(audience))`
+for the bearer-token check of [private mode](#rest-queries-in-private-mode).
+The default is `Public` whatever `didcomm_config.acl_mode` says, and a registry
 built with DIDComm enabled, `ExplicitAllow` and public queries logs a warning.
+With `BearerJwt`, `build()` checks the settings (a bad URL fails the build) and
+fetches the issuer's keys over HTTPS (up to 5 seconds per document); a failed
+fetch does not fail the build. The gate covers the routes `router()` serves:
+`task_handler()` and `query_task_handler()` are not behind it, so a host that
+calls them authenticates its callers itself.
 `router()` applies the request body limit
 (`server_config.http_limits.max_body_bytes`); the host must bound request time,
 requests in flight and connections itself, as the standalone service does
@@ -1458,8 +1500,8 @@ none of these variables reach it.
 | -------- | ----------- | ------------------ |
 | `LISTEN_ADDRESS` | Socket address the REST/TRQP HTTP server (and `/health`) binds to. Ignored when `ENABLE_REST=false`. | default: `0.0.0.0:3232` |
 | `CORS_ALLOWED_ORIGINS` | Origins allowed to call the HTTP API from a browser: a comma-separated list of origins exactly as browsers send them (`https://app.example.com`, `http://localhost:3000`; no path or trailing `/`), or `*` for any origin. Unset or empty: no cross-origin access (same-origin only). An entry that is not an origin stops startup. With a list, `GET`, `POST` and `OPTIONS` and the `content-type` and `authorization` headers are allowed. | default: none (same-origin only) |
-| `JWT_ISSUER` | With `ACL_MODE=ExplicitAllow`, the OpenID Connect issuer whose bearer JWTs admit a caller to the REST query routes; unset, a private registry refuses every REST query (`403`). Must equal the tokens' `iss` exactly; an `https` URL (`http` only on a loopback host) with no query or fragment. No effect on a public registry. See [REST queries in private mode](#rest-queries-in-private-mode). | default: unset |
-| `JWT_AUDIENCE` | The value a token's `aud` must contain. | **Required** with `JWT_ISSUER` on a private registry |
+| `JWT_ISSUER` | With `ACL_MODE=ExplicitAllow`, the OpenID Connect issuer whose bearer JWTs admit a caller to the REST query routes; unset, a private registry refuses every REST query (`403`). Must equal the tokens' `iss`, and the discovery document's `issuer`, exactly (trailing `/` included); an `https` URL (`http` only on a loopback host) with no credentials, query or fragment. A value that breaks these rules stops startup. No effect on a public registry or with `ENABLE_REST=false`. See [REST queries in private mode](#rest-queries-in-private-mode). | default: unset |
+| `JWT_AUDIENCE` | The value a token's `aud` must contain. Unset, `aud` is not checked and startup logs a warning: any token `JWT_ISSUER` signs is accepted, including one it minted for another service. No effect without `JWT_ISSUER`. | default: unset (recommended: set it) |
 | `JWT_JWKS_URL` | Where to fetch the issuer's signing keys (a JWKS), instead of its discovery document's `jwks_uri`. `https` (`http` only on a loopback host). | default: discovered from `JWT_ISSUER` |
 | `TR_CAPABILITY_STATE` | File capability enablement state is persisted in, with the CSV, in-memory and fjall backends (one process; never share it between two). With Redis or DynamoDB the state is kept in the record backend instead, and this file, if present, is merged into the shared state (adding only enablements it has never held) and then renamed to `<file>.imported`. Relative paths are relative to the working directory. | default: `./.trust-registry/capabilities.json` |
 | `TR_CAPABILITY_REFRESH_SECS` | With Redis or DynamoDB, how often each replica re-reads the shared capability state in the background, so its dispatcher handles converge on other replicas' changes. Capability tasks re-read it before they are authorised whatever this is. A positive whole number. | default: `5` |

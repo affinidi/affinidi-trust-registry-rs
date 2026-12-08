@@ -548,7 +548,17 @@ impl TrustRegistryBuilder {
         // Before anything is spawned, so a bad bearer-token setting stops the
         // build without leaving background tasks behind.
         let query_access = &self.config.server_config.query_access;
-        let query_gate = Arc::new(QueryGate::new(query_access).await?);
+        let query_gate = if self.config.didcomm_config.transport_flags.rest
+            || *query_access == QueryAccess::Public
+        {
+            QueryGate::new(query_access).await?
+        } else {
+            // REST is not served (`ENABLE_REST=false`): nothing to warn about
+            // or fetch keys for. Should a host mount the routes anyway, a
+            // private registry refuses them.
+            QueryGate::Closed
+        };
+        let query_gate = Arc::new(query_gate);
         if self.config.didcomm_config.is_enabled
             && self.config.didcomm_config.acl_mode == AccessListModeType::ExplicitAllow
             && *query_access == QueryAccess::Public

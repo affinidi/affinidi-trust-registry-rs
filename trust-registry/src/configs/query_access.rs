@@ -6,8 +6,8 @@
 //! not go through the mediator, so a private registry (`ExplicitAllow`) must
 //! not answer them for anyone who can reach the port. A private registry either
 //! asks the caller for a bearer JWT from an issuer the operator trusts
-//! (`JWT_ISSUER`, `JWT_AUDIENCE`), or, with no issuer, refuses every REST
-//! query. A public registry (`ExplicitDeny`) answers them as before.
+//! (`JWT_ISSUER`, and `JWT_AUDIENCE` when set), or, with no issuer, refuses
+//! every REST query. A public registry (`ExplicitDeny`) answers them as before.
 
 use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
 use tracing::warn;
@@ -16,8 +16,9 @@ use tracing::warn;
 ///
 /// [`Public`](Self::Public) by default, so an embedded registry is unchanged
 /// unless its host sets this. The standalone service derives it from
-/// `ACL_MODE` and the `JWT_*` variables ([`parse_query_access`]).
+/// `ACL_MODE` and the `JWT_*` variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueryAccess {
     /// Anyone who can reach the service: a public registry.
     #[default]
@@ -25,8 +26,9 @@ pub enum QueryAccess {
     /// No one: a private registry with no way to authenticate a REST caller.
     /// The routes answer `403`.
     Refused,
-    /// Callers that present a bearer JWT issued by this issuer for this
-    /// audience. Anything else is answered `401`.
+    /// Callers that present a bearer JWT issued by this issuer (for this
+    /// audience, when one is set). Anything else is answered `401`, or `503`
+    /// while the issuer's keys cannot be had.
     BearerJwt(JwtQueryAuth),
 }
 
@@ -35,19 +37,53 @@ pub enum QueryAccess {
 /// The signing keys are the issuer's published JWKS: from `jwks_url` when it
 /// is set, otherwise from the issuer's OpenID Connect discovery document
 /// (`<issuer>/.well-known/openid-configuration`, its `jwks_uri`).
+///
+/// ```
+/// use trust_registry::configs::{JwtQueryAuth, QueryAccess};
+///
+/// let access = QueryAccess::BearerJwt(
+///     JwtQueryAuth::new("https://login.example.com/realms/registry")
+///         .with_audience("trust-registry"),
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JwtQueryAuth {
     /// The token's `iss`, exactly. An `https` URL (`http` only on a loopback
     /// host, for local testing), with no query or fragment.
     pub issuer: String,
-    /// The token's `aud` must contain this value. Required: without it, a
-    /// token the issuer minted for any other service would be accepted here.
-    pub audience: String,
+    /// The token's `aud` must contain this value. When unset, `aud` is not
+    /// checked, so a token the issuer minted for any other service is
+    /// accepted here too; the registry warns about that at startup.
+    pub audience: Option<String>,
     /// Where to fetch the signing keys, instead of discovering them.
     pub jwks_url: Option<String>,
 }
 
 impl JwtQueryAuth {
+    /// Tokens from `issuer`, for any audience and with keys discovered from
+    /// the issuer, until [`with_audience`](Self::with_audience) and
+    /// [`with_jwks_url`](Self::with_jwks_url) say otherwise.
+    pub fn new(issuer: impl Into<String>) -> Self {
+        Self {
+            issuer: issuer.into(),
+            audience: None,
+            jwks_url: None,
+        }
+    }
+
+    /// Only tokens whose `aud` contains `audience`.
+    pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
+        self.audience = Some(audience.into());
+        self
+    }
+
+    /// Fetch the signing keys from `jwks_url` instead of discovering them.
+    pub fn with_jwks_url(mut self, jwks_url: impl Into<String>) -> Self {
+        self.jwks_url = Some(jwks_url.into());
+        self
+    }
+
     /// Check the settings, so a bad value stops startup rather than refusing
     /// every query later. Also run when the registry is built, so a host that
     /// builds this directly gets the same checks.
@@ -59,8 +95,12 @@ impl JwtQueryAuth {
                 self.issuer
             ));
         }
-        if self.audience.trim().is_empty() {
-            return Err("JWT_AUDIENCE must not be empty".to_string());
+        if self
+            .audience
+            .as_deref()
+            .is_some_and(|audience| audience.trim().is_empty())
+        {
+            return Err("JWT_AUDIENCE must not be empty when it is set".to_string());
         }
         if let Some(url) = &self.jwks_url {
             check_endpoint("JWT_JWKS_URL", url)?;
@@ -71,7 +111,7 @@ impl JwtQueryAuth {
     /// The OpenID Connect discovery document's URL (OpenID Connect Discovery
     /// 1.0, section 4): the issuer, without a trailing `/`, followed by
     /// `/.well-known/openid-configuration`.
-    pub fn discovery_url(&self) -> String {
+    pub(crate) fn discovery_url(&self) -> String {
         format!(
             "{}/.well-known/openid-configuration",
             self.issuer.trim_end_matches('/')
@@ -114,8 +154,8 @@ pub(crate) fn check_endpoint(name: &str, value: &str) -> Result<url::Url, String
 /// |-----------------|--------------|----------------------------------------------|
 /// | `ExplicitDeny`  | any          | answered for anyone, as before (warns if set) |
 /// | `ExplicitAllow` | unset        | refused (`403`)                              |
-/// | `ExplicitAllow` | set          | need a bearer JWT; `JWT_AUDIENCE` required   |
-pub fn parse_query_access(
+/// | `ExplicitAllow` | set          | need a bearer JWT (`aud` checked when `JWT_AUDIENCE` is set) |
+pub(crate) fn parse_query_access(
     acl_mode: &AccessListModeType,
     issuer: Option<&str>,
     audience: Option<&str>,
@@ -141,14 +181,6 @@ pub fn parse_query_access(
                     warn!("JWT_AUDIENCE and JWT_JWKS_URL have no effect without JWT_ISSUER");
                 }
                 return Ok(QueryAccess::Refused);
-            };
-            let Some(audience) = audience else {
-                return Err(
-                    "JWT_AUDIENCE is required with JWT_ISSUER on a private registry \
-                     (ACL_MODE=ExplicitAllow): without it, any token the issuer minted for \
-                     another service would be accepted"
-                        .to_string(),
-                );
             };
             let auth = JwtQueryAuth {
                 issuer,
@@ -210,7 +242,7 @@ mod tests {
             private(Some(ISSUER), Some(" registry "), None),
             Ok(QueryAccess::BearerJwt(JwtQueryAuth {
                 issuer: ISSUER.to_string(),
-                audience: "registry".to_string(),
+                audience: Some("registry".to_string()),
                 jwks_url: None,
             }))
         );
@@ -222,18 +254,36 @@ mod tests {
             ),
             Ok(QueryAccess::BearerJwt(JwtQueryAuth {
                 issuer: ISSUER.to_string(),
-                audience: "registry".to_string(),
+                audience: Some("registry".to_string()),
                 jwks_url: Some("https://login.example.com/jwks".to_string()),
             }))
         );
     }
 
     #[test]
-    fn an_issuer_without_an_audience_stops_startup() {
+    fn an_issuer_without_an_audience_does_not_check_the_audience() {
         for audience in [None, Some(""), Some("  ")] {
-            let err = private(Some(ISSUER), audience, None).expect_err("needs an audience");
-            assert!(err.contains("JWT_AUDIENCE"), "{err}");
+            assert_eq!(
+                private(Some(ISSUER), audience, None),
+                Ok(QueryAccess::BearerJwt(JwtQueryAuth {
+                    issuer: ISSUER.to_string(),
+                    audience: None,
+                    jwks_url: None,
+                })),
+                "{audience:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_blank_audience_set_directly_is_refused() {
+        let auth = JwtQueryAuth {
+            issuer: ISSUER.to_string(),
+            audience: Some(" ".to_string()),
+            jwks_url: None,
+        };
+        let err = auth.validate().expect_err("blank audience");
+        assert!(err.contains("JWT_AUDIENCE"), "{err}");
     }
 
     #[test]
@@ -243,6 +293,8 @@ mod tests {
             "http://login.example.com",
             "ftp://login.example.com",
             "https://user:pass@login.example.com",
+            "https://user@login.example.com",
+            "http://localhost.evil.example",
             "https://login.example.com?tenant=a",
             "https://login.example.com#a",
         ] {
@@ -290,7 +342,7 @@ mod tests {
         ] {
             let auth = JwtQueryAuth {
                 issuer: issuer.to_string(),
-                audience: "registry".to_string(),
+                audience: Some("registry".to_string()),
                 jwks_url: None,
             };
             assert_eq!(auth.discovery_url(), expected);

@@ -37,7 +37,7 @@ pub struct ServerConfig {
     /// Who may ask the REST query routes (`/authorization`, `/recognition`,
     /// `/trust-tasks`) wherever they are mounted. [`QueryAccess::Public`] by
     /// default; the standalone service derives it from `ACL_MODE` and the
-    /// `JWT_*` variables ([`super::query_access::parse_query_access`]).
+    /// `JWT_*` variables.
     pub query_access: QueryAccess,
 }
 
@@ -190,18 +190,75 @@ mod tests {
             ]),
             Ok(QueryAccess::BearerJwt(JwtQueryAuth {
                 issuer: "https://id.example".into(),
-                audience: "trust-registry".into(),
+                audience: Some("trust-registry".into()),
                 jwks_url: None,
             }))
         );
-        let err = query_access_with(&[
-            ("ACL_MODE", "ExplicitAllow"),
-            ("JWT_ISSUER", "https://id.example"),
-        ])
-        .expect_err("no audience");
-        assert!(err.contains("JWT_AUDIENCE"), "{err}");
+        // No audience: accepted, the `aud` claim is not checked (warned).
+        assert_eq!(
+            query_access_with(&[
+                ("ACL_MODE", "ExplicitAllow"),
+                ("JWT_ISSUER", "https://id.example"),
+            ]),
+            Ok(QueryAccess::BearerJwt(JwtQueryAuth {
+                issuer: "https://id.example".into(),
+                audience: None,
+                jwks_url: None,
+            }))
+        );
         let err = query_access_with(&[("ACL_MODE", "Private")]).expect_err("a typo");
         assert!(err.contains("ACL_MODE"), "{err}");
+    }
+
+    /// Through the loader the service runs, so the gate cannot be left
+    /// out of the configuration unnoticed.
+    #[tokio::test]
+    #[serial]
+    async fn the_loaded_server_config_carries_the_rest_gate() {
+        use crate::configs::Configs;
+
+        let load = |vars: &'static [(&'static str, &'static str)]| async move {
+            unsafe {
+                for k in QUERY_VARIABLES {
+                    std::env::remove_var(k);
+                }
+                for (k, v) in vars {
+                    std::env::set_var(k, v);
+                }
+            }
+            let loaded = super::ServerConfig::load().await.map(|c| c.query_access);
+            unsafe {
+                for k in QUERY_VARIABLES {
+                    std::env::remove_var(k);
+                }
+            }
+            loaded.map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            load(&[("ACL_MODE", "ExplicitAllow")]).await,
+            Ok(QueryAccess::Refused)
+        );
+        assert_eq!(
+            load(&[
+                ("ACL_MODE", "ExplicitAllow"),
+                ("JWT_ISSUER", "https://id.example"),
+                ("JWT_AUDIENCE", "trust-registry"),
+                ("JWT_JWKS_URL", "https://id.example/keys"),
+            ])
+            .await,
+            Ok(QueryAccess::BearerJwt(
+                JwtQueryAuth::new("https://id.example")
+                    .with_audience("trust-registry")
+                    .with_jwks_url("https://id.example/keys")
+            ))
+        );
+        let err = load(&[
+            ("ACL_MODE", "ExplicitAllow"),
+            ("JWT_ISSUER", "http://id.example"),
+        ])
+        .await
+        .expect_err("plain http");
+        assert!(err.contains("JWT_ISSUER"), "{err}");
     }
 
     fn list(v: &[&str]) -> Vec<String> {

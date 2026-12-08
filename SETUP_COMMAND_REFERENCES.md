@@ -201,7 +201,7 @@ Mediator ACL mode for the registry's DID. Written as `ACL_MODE`; when not given,
 
 **Expected Values:**
 - `ExplicitDeny` - public mode: anyone may send to the registry through its mediator.
-- `ExplicitAllow` - private mode: only DIDs on the mediator's allow list for the registry may.
+- `ExplicitAllow` - private mode: only DIDs on the mediator's allow list for the registry may. REST queries are refused unless `JWT_ISSUER` is set, which this command does not write (see the README, *REST queries in private mode*).
 
 ### Test Identities
 

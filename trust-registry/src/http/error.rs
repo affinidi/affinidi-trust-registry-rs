@@ -23,6 +23,7 @@ use tracing::{debug, error};
 pub const PROBLEM_JSON: &str = "application/problem+json";
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AppError {
     /// The body is not JSON, or does not have the query's shape (a missing
     /// field, a member of the wrong type). `detail` is the extractor's
@@ -43,16 +44,20 @@ pub enum AppError {
     /// The route needs a bearer token and the request carried no valid one:
     /// `401` with a `WWW-Authenticate: Bearer` challenge (RFC 6750), which
     /// adds `error="invalid_token"` when a token was sent (`token_sent`).
-    /// `detail` is the same for every reason a token is refused, so the answer
-    /// does not help anyone probe which check failed; the reason is logged at
-    /// `debug`.
+    /// `detail` is sent to the client. The registry's query gate sends the
+    /// same `detail` for every refusal, so the answer does not help anyone
+    /// probe which check failed, and logs the reason at `debug`.
     Unauthorized { detail: String, token_sent: bool },
     /// The route is closed to everyone on this registry: `403`.
     Forbidden { detail: String },
     /// The registry cannot decide the request right now, for example because
-    /// it cannot fetch the keys to check a token: `503`. `detail` is sent to
-    /// the client, so it must not describe the registry's internals.
-    ServiceUnavailable { detail: String },
+    /// it cannot fetch the keys to check a token: `503`, with `Retry-After`
+    /// when `retry_after` says when to. `detail` is sent to the client, so it
+    /// must not describe the registry's internals.
+    ServiceUnavailable {
+        detail: String,
+        retry_after: Option<std::time::Duration>,
+    },
     /// The registry failed. The error is logged, never sent.
     Internal { internal_error: Error },
 }
@@ -97,7 +102,7 @@ impl AppError {
                 (StatusCode::UNAUTHORIZED, "unauthorized", detail, None)
             }
             AppError::Forbidden { detail } => (StatusCode::FORBIDDEN, "forbidden", detail, None),
-            AppError::ServiceUnavailable { detail } => (
+            AppError::ServiceUnavailable { detail, .. } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "service_unavailable",
                 detail,
@@ -125,6 +130,13 @@ impl IntoResponse for AppError {
             AppError::Unauthorized {
                 token_sent: false, ..
             } => Some(HeaderValue::from_static("Bearer")),
+            _ => None,
+        };
+        let retry_after = match &self {
+            AppError::ServiceUnavailable {
+                retry_after: Some(after),
+                ..
+            } => Some(HeaderValue::from(after.as_secs().max(1))),
             _ => None,
         };
         let (status, title, detail, internal_error) = self.into_parts();
@@ -157,6 +169,11 @@ impl IntoResponse for AppError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, challenge);
+        }
+        if let Some(retry_after) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after);
         }
         response
     }

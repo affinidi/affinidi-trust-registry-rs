@@ -7,15 +7,14 @@
 //! the same for REST, which does not pass through the mediator. With an issuer
 //! configured, a caller must present `Authorization: Bearer <JWT>`. The token
 //! must be signed by one of the issuer's published keys and carry the
-//! configured `iss` and `aud`, a current `exp`, and no future `nbf`.
-//! Without an issuer, every REST query is refused. `/.well-known/did.json`,
-//! `/health` and the probes are not behind the gate: they say nothing about
-//! the records.
+//! configured `iss`, a current `exp`, no future `nbf` and, when an audience is
+//! configured, that `aud`. Without an issuer, every REST query is refused.
+//! `/.well-known/did.json`, `/health` and the probes are not behind the gate:
+//! they say nothing about the records.
 //!
-//! The gate runs before the route reads the body, so a refused request costs
-//! no parsing and no storage lookup.
+//! The gate runs before the route parses the body or touches storage, so a
+//! refused request costs neither.
 
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,7 +30,8 @@ use jsonwebtoken::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use tracing::{debug, info, warn};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
 
 use crate::BoxError;
 use crate::configs::query_access::check_endpoint;
@@ -61,14 +61,19 @@ const ALLOWED_ALGORITHMS: [Algorithm; 9] = [
 /// The largest discovery or JWKS document read. Real ones are a few KiB; the
 /// bound keeps a misbehaving endpoint from filling memory.
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
-/// Fetches of the issuer's documents give up after this long, so a hung
-/// issuer cannot hold a request (or startup) open (R1.2).
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Each fetch of the issuer's documents (discovery, then JWKS) gives up after
+/// this long, so a hung issuer cannot hold a fetch, or startup, open (R1.2).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How long fetched keys are used before they are fetched again, so a key the
+/// Keys older than this are fetched again, in the background, so a key the
 /// issuer withdraws stops being accepted.
 const KEY_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// Keys older than this are not used at all: while the issuer cannot be
+/// reached, the keys fetched before stay in use, but not for longer than
+/// this, so a key the issuer withdrew does not stay valid for as long as the
+/// issuer is unreachable.
+const KEY_MAX_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The least time between two fetches. A token naming a key the registry does
 /// not hold triggers a fetch (the issuer may have rotated its keys); the bound
 /// keeps anyone sending made-up key ids from turning the registry into a load
@@ -86,8 +91,8 @@ pub(crate) enum QueryGate {
 impl QueryGate {
     /// The gate for `access`. With a bearer-token issuer, its settings are
     /// checked and its keys fetched once, so a misconfigured issuer shows in
-    /// the startup log. A failed fetch does not stop startup: queries are
-    /// answered `503` until the keys can be fetched.
+    /// the startup log. A failed fetch does not stop startup: queries with a
+    /// token are answered `503` until the keys can be fetched.
     pub(crate) async fn new(access: &QueryAccess) -> Result<Self, BoxError> {
         match access {
             QueryAccess::Public => Ok(Self::Open),
@@ -100,13 +105,25 @@ impl QueryGate {
             }
             QueryAccess::BearerJwt(auth) => {
                 auth.validate()?;
+                // jsonwebtoken panics on every check when it cannot tell which
+                // crypto backend to use, as when something else in the host's
+                // dependency graph enables its other one. Name the one this
+                // crate is built with; a host that installed one keeps it.
+                let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
                 let verifier = JwtVerifier::new(auth.clone(), KeyTiming::default())?;
                 info!(
                     issuer = %auth.issuer,
-                    audience = %auth.audience,
+                    audience = auth.audience.as_deref().unwrap_or("(not checked)"),
                     "REST queries need a bearer JWT from the configured issuer"
                 );
-                verifier.refresh().await;
+                if auth.audience.is_none() {
+                    warn!(
+                        "JWT_AUDIENCE is not set: REST queries accept any unexpired token \
+                         JWT_ISSUER signs, including one it issued for another service. Set \
+                         JWT_AUDIENCE to the audience the issuer puts in this registry's tokens"
+                    );
+                }
+                verifier.keys.refresh().await;
                 Ok(Self::Bearer(Box::new(verifier)))
             }
         }
@@ -142,8 +159,9 @@ pub(crate) async fn require_query_caller(
         .into_response(),
         Err(Refusal::Invalid(reason)) => {
             // The caller is told only that the token was refused; why is for
-            // the operator, and never includes the token itself.
-            debug!(%reason, "REST query refused: bearer token not accepted");
+            // the operator, and never includes the token itself. Escaped
+            // (`?`): the reason can quote the caller's key id.
+            debug!(?reason, "REST query refused: bearer token not accepted");
             AppError::Unauthorized {
                 detail: UNAUTHORIZED_DETAIL.into(),
                 token_sent: true,
@@ -152,6 +170,7 @@ pub(crate) async fn require_query_caller(
         }
         Err(Refusal::KeysUnavailable) => AppError::ServiceUnavailable {
             detail: UNAVAILABLE_DETAIL.into(),
+            retry_after: Some(KEY_MIN_REFRESH),
         }
         .into_response(),
     }
@@ -164,7 +183,8 @@ pub(crate) enum Refusal {
     NoToken,
     /// A token was sent and is not accepted, for the reason given.
     Invalid(String),
-    /// The issuer's keys have never been fetched, so no token can be checked.
+    /// The issuer's keys cannot be had (never fetched, or too old), so no
+    /// token can be checked.
     KeysUnavailable,
 }
 
@@ -195,10 +215,14 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, Refusal> {
     Ok(token)
 }
 
-/// How long keys are kept and how often they may be fetched.
+/// How long keys are used and how often they may be fetched.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KeyTiming {
+    /// Older keys are fetched again, and used meanwhile.
     pub(crate) max_age: Duration,
+    /// Older keys are not used.
+    pub(crate) max_stale: Duration,
+    /// The least time between two fetches.
     pub(crate) min_refresh: Duration,
 }
 
@@ -206,26 +230,16 @@ impl Default for KeyTiming {
     fn default() -> Self {
         Self {
             max_age: KEY_MAX_AGE,
+            max_stale: KEY_MAX_STALE,
             min_refresh: KEY_MIN_REFRESH,
         }
     }
 }
 
-#[derive(Default)]
-struct KeyCache {
-    /// The issuer's usable signing keys, as last fetched.
-    keys: Option<Arc<[Jwk]>>,
-    fetched_at: Option<Instant>,
-    /// When a fetch last started, successful or not, for [`KeyTiming::min_refresh`].
-    last_attempt: Option<Instant>,
-}
-
 /// Checks bearer tokens against one issuer's published keys.
 pub(crate) struct JwtVerifier {
     auth: JwtQueryAuth,
-    client: reqwest::Client,
-    timing: KeyTiming,
-    cache: Mutex<KeyCache>,
+    keys: PublishedKeys,
 }
 
 /// The claims read from an accepted token. `iss`, `aud`, `exp` and `nbf` are
@@ -235,20 +249,8 @@ struct Claims {}
 
 impl JwtVerifier {
     pub(crate) fn new(auth: JwtQueryAuth, timing: KeyTiming) -> Result<Self, BoxError> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(FETCH_TIMEOUT)
-            // The documents are fetched from the configured or discovered
-            // URL only. A redirect could move the key fetch to another host,
-            // or from https to http.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self {
-            auth,
-            client,
-            timing,
-            cache: Mutex::new(KeyCache::default()),
-        })
+        let keys = PublishedKeys::new(&auth, timing)?;
+        Ok(Self { auth, keys })
     }
 
     /// Accept `token` or say why not.
@@ -261,58 +263,160 @@ impl JwtVerifier {
                 header.alg
             )));
         }
-        let jwk = self.signing_key(header.kid.as_deref(), header.alg).await?;
-        let key = DecodingKey::from_jwk(&jwk)
-            .map_err(|e| Refusal::Invalid(format!("the issuer's key is not usable: {e}")))?;
+        let key = self
+            .keys
+            .decoding_key(header.kid.as_deref(), header.alg)
+            .await?;
 
         // `Validation::new` accepts that one algorithm only, so the token
         // cannot pick another (no `none`, no RSA/HMAC confusion).
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&self.auth.issuer]);
-        validation.set_audience(&[&self.auth.audience]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        match &self.auth.audience {
+            Some(audience) => {
+                validation.set_audience(&[audience]);
+                validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+            }
+            // Warned about at startup ([`QueryGate::new`]).
+            None => {
+                validation.validate_aud = false;
+                validation.set_required_spec_claims(&["exp", "iss"]);
+            }
+        }
         validation.validate_exp = true;
         validation.validate_nbf = true;
         jsonwebtoken::decode::<Claims>(token, &key, &validation)
             .map_err(|e| Refusal::Invalid(e.to_string()))?;
         Ok(())
     }
+}
 
-    /// The issuer's key that `kid` names for `alg`, fetching the keys again
-    /// when the cached ones are old or do not hold it.
-    async fn signing_key(&self, kid: Option<&str>, alg: Algorithm) -> Result<Jwk, Refusal> {
-        let (cached, fresh) = {
-            let cache = self.lock();
-            let fresh = cache
-                .fetched_at
-                .is_some_and(|at| at.elapsed() < self.timing.max_age);
-            (cache.keys.clone(), fresh)
-        };
-        if fresh && let Some(jwk) = cached.as_deref().and_then(|keys| select(keys, kid, alg)) {
-            return Ok(jwk);
+/// An OpenID Connect issuer's signing keys: fetched from its JWKS, kept for
+/// [`KeyTiming::max_age`], fetched again when a token names a key the registry
+/// does not hold, and never used past [`KeyTiming::max_stale`].
+struct PublishedKeys {
+    fetcher: Arc<KeyFetcher>,
+    timing: KeyTiming,
+    cache: Arc<Mutex<KeyCache>>,
+    /// Held by the fetch under way, so a caller that needs the keys waits for
+    /// it rather than starting another. A tokio mutex: the fetch holds it
+    /// across its awaits.
+    in_flight: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    /// The issuer's usable signing keys, as last fetched.
+    keys: Option<Arc<[PublishedKey]>>,
+    fetched_at: Option<Instant>,
+    /// When a fetch last started, successful or not, for [`KeyTiming::min_refresh`].
+    last_attempt: Option<Instant>,
+}
+
+/// One of the issuer's keys, ready to check tokens with.
+struct PublishedKey {
+    kid: Option<String>,
+    /// The algorithms it verifies: its type and curve, narrowed to the one
+    /// it names, if it names one.
+    algorithms: Vec<Algorithm>,
+    key: DecodingKey,
+}
+
+impl PublishedKey {
+    /// `jwk`, if it is a signing key of a type the gate accepts.
+    fn from_jwk(jwk: &Jwk) -> Option<Self> {
+        if !is_signing_key(jwk) {
+            return None;
         }
-        // Old keys, or a key id the registry does not hold (the issuer may
-        // have rotated). When a fetch is not due or fails, the last keys
-        // fetched are used: an issuer that is down for a while does not take
-        // the registry down with it.
-        let keys = self.refresh().await.or(cached);
-        let Some(keys) = keys else {
-            return Err(Refusal::KeysUnavailable);
-        };
-        select(&keys, kid, alg).ok_or_else(|| {
-            Refusal::Invalid(format!(
-                "no {alg:?} key of the issuer matches key id {}",
-                kid.unwrap_or("(none)")
-            ))
+        let algorithms: Vec<Algorithm> = ALLOWED_ALGORITHMS
+            .into_iter()
+            .filter(|alg| fits(jwk, *alg))
+            .collect();
+        if algorithms.is_empty() {
+            return None;
+        }
+        Some(Self {
+            kid: jwk.common.key_id.clone(),
+            algorithms,
+            key: DecodingKey::from_jwk(jwk).ok()?,
+        })
+    }
+}
+
+impl PublishedKeys {
+    fn new(auth: &JwtQueryAuth, timing: KeyTiming) -> Result<Self, BoxError> {
+        Ok(Self {
+            fetcher: Arc::new(KeyFetcher::new(auth)?),
+            timing,
+            cache: Arc::new(Mutex::new(KeyCache::default())),
+            in_flight: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
-    /// Fetch the issuer's keys, unless a fetch started less than
-    /// [`KeyTiming::min_refresh`] ago. The new keys, or `None` when no fetch
-    /// was made or it failed (logged).
-    async fn refresh(&self) -> Option<Arc<[Jwk]>> {
+    /// The issuer's key that `kid` names for `alg`.
+    async fn decoding_key(
+        &self,
+        kid: Option<&str>,
+        alg: Algorithm,
+    ) -> Result<DecodingKey, Refusal> {
+        if let Some((keys, age)) = self.usable()
+            && let Some(key) = select(&keys, kid, alg)
         {
-            let mut cache = self.lock();
+            if age >= self.timing.max_age {
+                // Due for a fetch: answer from the keys held and fetch in the
+                // background, so this request does not wait for the issuer.
+                drop(self.spawn_refresh());
+            }
+            return Ok(key.key.clone());
+        }
+        // Not among the keys held: a key the issuer rotated in, or no keys
+        // yet. Fetch them, or wait for the fetch under way, at most once per
+        // `min_refresh`.
+        self.refresh().await;
+        let Some((keys, _)) = self.usable() else {
+            return Err(Refusal::KeysUnavailable);
+        };
+        select(&keys, kid, alg)
+            .map(|key| key.key.clone())
+            .ok_or_else(|| {
+                Refusal::Invalid(format!(
+                    "no {alg:?} key of the issuer matches key id {kid:?}"
+                ))
+            })
+    }
+
+    /// The keys held and their age, unless there are none or they are older
+    /// than [`KeyTiming::max_stale`].
+    fn usable(&self) -> Option<(Arc<[PublishedKey]>, Duration)> {
+        let cache = lock(&self.cache);
+        let age = cache.fetched_at?.elapsed();
+        if age >= self.timing.max_stale {
+            return None;
+        }
+        Some((cache.keys.clone()?, age))
+    }
+
+    /// Fetch the keys now, or wait for the fetch under way. A fetch that is
+    /// not due ([`KeyTiming::min_refresh`]) is not made.
+    async fn refresh(&self) {
+        match self.spawn_refresh() {
+            // A panic in the fetch is logged by the runtime; the keys held
+            // are unchanged.
+            Some(fetch) => drop(fetch.await),
+            // A fetch is under way: wait for it to end. Or none is due: the
+            // lock is free.
+            None => drop(self.in_flight.lock().await),
+        }
+    }
+
+    /// Start a fetch of the keys, unless one is under way or one started
+    /// less than [`KeyTiming::min_refresh`] ago. It runs in a task of its
+    /// own, so a request that times out or is dropped while waiting for it
+    /// does not cancel it: the keys still land in the cache.
+    fn spawn_refresh(&self) -> Option<JoinHandle<()>> {
+        let in_flight = self.in_flight.clone().try_lock_owned().ok()?;
+        {
+            let mut cache = lock(&self.cache);
             if cache
                 .last_attempt
                 .is_some_and(|at| at.elapsed() < self.timing.min_refresh)
@@ -320,40 +424,107 @@ impl JwtVerifier {
                 return None;
             }
             cache.last_attempt = Some(Instant::now());
-        } // Not held across the fetch (R1.3).
-        match self.fetch_keys().await {
-            Ok(keys) => {
+        }
+        let (fetcher, cache, max_stale) = (
+            self.fetcher.clone(),
+            self.cache.clone(),
+            self.timing.max_stale,
+        );
+        Some(tokio::spawn(async move {
+            let _in_flight = in_flight;
+            let fetched = fetcher.fetch().await;
+            store(&cache, fetched, &fetcher.issuer, max_stale);
+        }))
+    }
+}
+
+/// Record the outcome of a fetch. A JWKS that was read holds the issuer's
+/// keys, even when none is usable: the keys held before are dropped. A fetch
+/// that failed leaves them in place.
+fn store(
+    cache: &Mutex<KeyCache>,
+    fetched: Result<Vec<PublishedKey>, String>,
+    issuer: &str,
+    max_stale: Duration,
+) {
+    match fetched {
+        Ok(keys) => {
+            if keys.is_empty() {
+                warn!(
+                    issuer,
+                    "the bearer-token issuer publishes no signing key this registry accepts \
+                     (RSA, ECDSA P-256 or P-384, or Ed25519): every token is refused"
+                );
+            } else {
                 info!(
-                    issuer = %self.auth.issuer,
+                    issuer,
                     keys = keys.len(),
                     "fetched the bearer-token issuer's signing keys"
                 );
-                let keys: Arc<[Jwk]> = keys.into();
-                let mut cache = self.lock();
-                cache.keys = Some(keys.clone());
-                cache.fetched_at = Some(Instant::now());
-                Some(keys)
             }
-            Err(error) => {
-                warn!(
-                    issuer = %self.auth.issuer,
-                    %error,
-                    "could not fetch the bearer-token issuer's signing keys"
-                );
-                None
-            }
+            let mut cache = lock(cache);
+            cache.keys = Some(keys.into());
+            cache.fetched_at = Some(Instant::now());
         }
+        Err(error) => match lock(cache).fetched_at.map(|at| at.elapsed()) {
+            None => warn!(
+                issuer,
+                %error,
+                "could not fetch the bearer-token issuer's signing keys: queries with a token \
+                 are answered 503 until a fetch succeeds"
+            ),
+            Some(age) if age >= max_stale => error!(
+                issuer,
+                %error,
+                "could not fetch the bearer-token issuer's signing keys, and the keys fetched \
+                 before are too old to use: queries with a token are answered 503"
+            ),
+            Some(_) => warn!(
+                issuer,
+                %error,
+                "could not fetch the bearer-token issuer's signing keys: the keys fetched \
+                 before stay in use"
+            ),
+        },
+    }
+}
+
+/// The cache's lock. Every write to it is a plain assignment that cannot
+/// leave it half-updated, so one poisoned by a panic elsewhere is still
+/// consistent and is used as is.
+fn lock(cache: &Mutex<KeyCache>) -> MutexGuard<'_, KeyCache> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Fetches an issuer's keys: from its JWKS URL, or the one its discovery
+/// document names.
+struct KeyFetcher {
+    issuer: String,
+    jwks_url: Option<String>,
+    discovery_url: String,
+    client: reqwest::Client,
+}
+
+impl KeyFetcher {
+    fn new(auth: &JwtQueryAuth) -> Result<Self, BoxError> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(FETCH_TIMEOUT)
+            // The documents are fetched from the configured or discovered
+            // URL only. A redirect could move the key fetch to another host,
+            // or from https to http.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            issuer: auth.issuer.clone(),
+            jwks_url: auth.jwks_url.clone(),
+            discovery_url: auth.discovery_url(),
+            client,
+        })
     }
 
-    /// The cache's lock. Every write to it is a plain assignment that cannot
-    /// leave it half-updated, so one poisoned by a panic elsewhere is still
-    /// consistent and is used as is.
-    fn lock(&self) -> MutexGuard<'_, KeyCache> {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    async fn fetch_keys(&self) -> Result<Vec<Jwk>, String> {
-        let jwks_url = match &self.auth.jwks_url {
+    async fn fetch(&self) -> Result<Vec<PublishedKey>, String> {
+        let jwks_url = match &self.jwks_url {
             Some(url) => url.clone(),
             None => self.discover_jwks_url().await?,
         };
@@ -365,16 +536,12 @@ impl JwtVerifier {
         // Read key by key: an issuer may publish keys this registry has no
         // use for (encryption keys, other key types), and one of them must
         // not make the whole set unreadable.
-        let keys: Vec<Jwk> = set
+        Ok(set
             .keys
             .into_iter()
             .filter_map(|key| serde_json::from_value::<Jwk>(key).ok())
-            .filter(is_signing_key)
-            .collect();
-        if keys.is_empty() {
-            return Err(format!("{jwks_url} holds no usable signing key"));
-        }
-        Ok(keys)
+            .filter_map(|jwk| PublishedKey::from_jwk(&jwk))
+            .collect())
     }
 
     /// The `jwks_uri` of the issuer's OpenID Connect discovery document.
@@ -384,24 +551,19 @@ impl JwtVerifier {
             issuer: String,
             jwks_uri: String,
         }
-        let url = self.auth.discovery_url();
-        let discovery: Discovery = self.get_json(&url).await?;
+        let url = &self.discovery_url;
+        let discovery: Discovery = self.get_json(url).await?;
         // OpenID Connect Discovery 1.0 section 4.3: the document names the
         // issuer it was fetched for, exactly, or its keys are not this
         // issuer's to trust.
-        if discovery.issuer != self.auth.issuer {
+        if discovery.issuer != self.issuer {
             return Err(format!(
-                "{url} is for issuer '{}', not '{}'",
-                discovery.issuer, self.auth.issuer
+                "{url} is for issuer {:?}, not {:?}",
+                discovery.issuer, self.issuer
             ));
         }
-        let jwks = check_endpoint("the discovered jwks_uri", &discovery.jwks_uri)?;
-        if self.auth.issuer.starts_with("https:") && jwks.scheme() != "https" {
-            return Err(format!(
-                "{url} names a jwks_uri that is not https: {}",
-                discovery.jwks_uri
-            ));
-        }
+        trusted_jwks_uri(&self.issuer, &discovery.jwks_uri)
+            .map_err(|e| format!("{url} names a jwks_uri the registry does not fetch: {e}"))?;
         Ok(discovery.jwks_uri)
     }
 
@@ -438,6 +600,19 @@ impl JwtVerifier {
     }
 }
 
+/// Whether the registry may fetch keys from a discovered `jwks_uri`: the
+/// same rules as a configured URL (`https`, `http` only on a loopback host,
+/// no credentials), and `https` whenever the issuer is.
+fn trusted_jwks_uri(issuer: &str, jwks_uri: &str) -> Result<(), String> {
+    let jwks = check_endpoint("jwks_uri", jwks_uri)?;
+    if issuer.starts_with("https:") && jwks.scheme() != "https" {
+        return Err(format!(
+            "jwks_uri must be https for an https issuer (got {jwks_uri:?})"
+        ));
+    }
+    Ok(())
+}
+
 /// A key the issuer publishes for signatures, of a type this gate accepts.
 fn is_signing_key(jwk: &Jwk) -> bool {
     let for_signing = matches!(
@@ -445,7 +620,7 @@ fn is_signing_key(jwk: &Jwk) -> bool {
         None | Some(PublicKeyUse::Signature)
     );
     let allowed_alg = jwk.common.key_algorithm.is_none_or(|alg| {
-        Algorithm::from_str(&alg.to_string()).is_ok_and(|alg| ALLOWED_ALGORITHMS.contains(&alg))
+        Algorithm::try_from(alg).is_ok_and(|alg| ALLOWED_ALGORITHMS.contains(&alg))
     });
     let asymmetric = matches!(
         jwk.algorithm,
@@ -459,15 +634,17 @@ fn is_signing_key(jwk: &Jwk) -> bool {
 /// The key among `keys` that verifies `alg` and has the id `kid`. A token
 /// without a `kid` is matched only when exactly one key fits, never by trying
 /// each in turn.
-fn select(keys: &[Jwk], kid: Option<&str>, alg: Algorithm) -> Option<Jwk> {
-    let mut fits = keys.iter().filter(|jwk| fits(jwk, alg));
+fn select<'k>(
+    keys: &'k [PublishedKey],
+    kid: Option<&str>,
+    alg: Algorithm,
+) -> Option<&'k PublishedKey> {
+    let mut fits = keys.iter().filter(|key| key.algorithms.contains(&alg));
     match kid {
-        Some(kid) => fits
-            .find(|jwk| jwk.common.key_id.as_deref() == Some(kid))
-            .cloned(),
+        Some(kid) => fits.find(|key| key.kid.as_deref() == Some(kid)),
         None => {
             let only = fits.next()?;
-            fits.next().is_none().then(|| only.clone())
+            fits.next().is_none().then_some(only)
         }
     }
 }
@@ -476,7 +653,7 @@ fn select(keys: &[Jwk], kid: Option<&str>, alg: Algorithm) -> Option<Jwk> {
 /// that names its algorithm names this one.
 fn fits(jwk: &Jwk, alg: Algorithm) -> bool {
     if let Some(key_alg) = jwk.common.key_algorithm
-        && Algorithm::from_str(&key_alg.to_string()).ok() != Some(alg)
+        && Algorithm::try_from(key_alg).ok() != Some(alg)
     {
         return false;
     }
@@ -506,15 +683,17 @@ fn fits(jwk: &Jwk, alg: Algorithm) -> bool {
 #[cfg(test)]
 mod tests {
     //! Through the registry's own router, as a host mounts it, against a
-    //! local OpenID Connect issuer.
+    //! local OpenID Connect issuer the test controls.
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
     use aws_lc_rs::signature::{
-        ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair,
+        ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RSA_PKCS1_SHA256,
+        RSA_PSS_SHA256, RsaEncoding,
     };
-    use axum::body::{Body, to_bytes};
+    use axum::body::{Body, Bytes, to_bytes};
     use axum::http::{StatusCode, header::HeaderValue};
     use axum::{Json, Router, routing::get};
     use base64::Engine as _;
@@ -528,6 +707,7 @@ mod tests {
     use crate::capabilities::MemoryCapabilityStore;
     use crate::configs::TrustRegistryConfig;
     use crate::domain::*;
+    use crate::http::error::PROBLEM_JSON;
     use crate::storage::adapters::local_storage::LocalStorage;
     use crate::storage::repository::TrustRecordAdminRepository;
 
@@ -535,11 +715,20 @@ mod tests {
     const ENTITY: &str = "did:example:entity";
     const AUTHORITY: &str = "did:example:authority";
 
+    /// How a test key signs.
+    enum Signer {
+        /// Through jsonwebtoken, from a PKCS#8 key.
+        Jwt(EncodingKey),
+        /// By hand: jsonwebtoken signs RSA only from a PKCS#1 key, which
+        /// aws-lc-rs does not export.
+        Rsa(RsaKeyPair, &'static dyn RsaEncoding),
+    }
+
     /// A key the test issuer signs with, and the JWK it publishes for it.
     struct SigningKey {
         alg: Algorithm,
         kid: String,
-        encoding: EncodingKey,
+        signer: Signer,
         jwk: Value,
     }
 
@@ -551,7 +740,7 @@ mod tests {
             Self {
                 alg: Algorithm::EdDSA,
                 kid: kid.into(),
-                encoding: EncodingKey::from_ed_der(pkcs8.as_ref()),
+                signer: Signer::Jwt(EncodingKey::from_ed_der(pkcs8.as_ref())),
                 jwk: json!({"kty": "OKP", "crv": "Ed25519", "x": x, "kid": kid, "use": "sig"}),
             }
         }
@@ -567,7 +756,7 @@ mod tests {
             Self {
                 alg: Algorithm::ES256,
                 kid: kid.into(),
-                encoding: EncodingKey::from_ec_der(pkcs8.as_ref()),
+                signer: Signer::Jwt(EncodingKey::from_ec_der(pkcs8.as_ref())),
                 jwk: json!({
                     "kty": "EC", "crv": "P-256", "kid": kid, "alg": "ES256",
                     "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
@@ -576,11 +765,73 @@ mod tests {
             }
         }
 
+        /// A 2048-bit RSA key signing with `alg`: `RS256` or `PS256`. Its
+        /// JWK names no `alg`, as Keycloak's and Entra's often do not.
+        fn rsa(kid: &str, alg: Algorithm) -> Self {
+            let padding: &'static dyn RsaEncoding = match alg {
+                Algorithm::RS256 => &RSA_PKCS1_SHA256,
+                Algorithm::PS256 => &RSA_PSS_SHA256,
+                other => panic!("not an RSA test algorithm: {other:?}"),
+            };
+            let pair = RsaKeyPair::generate(KeySize::Rsa2048).expect("key");
+            let public = pair.public_key();
+            let jwk = json!({
+                "kty": "RSA", "kid": kid, "use": "sig",
+                "n": URL_SAFE_NO_PAD.encode(public.modulus().big_endian_without_leading_zero()),
+                "e": URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero()),
+            });
+            Self {
+                alg,
+                kid: kid.into(),
+                signer: Signer::Rsa(pair, padding),
+                jwk,
+            }
+        }
+
+        fn sign_with(&self, header: &Header, claims: &Value) -> String {
+            match &self.signer {
+                Signer::Jwt(key) => jsonwebtoken::encode(header, claims, key).expect("signs"),
+                Signer::Rsa(pair, padding) => {
+                    let input = format!(
+                        "{}.{}",
+                        URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).expect("header")),
+                        URL_SAFE_NO_PAD.encode(claims.to_string()),
+                    );
+                    let mut signature = vec![0; pair.public_modulus_len()];
+                    pair.sign(
+                        *padding,
+                        &SystemRandom::new(),
+                        input.as_bytes(),
+                        &mut signature,
+                    )
+                    .expect("signs");
+                    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+                }
+            }
+        }
+
         fn sign(&self, claims: &Value) -> String {
             let mut header = Header::new(self.alg);
             header.kid = Some(self.kid.clone());
-            jsonwebtoken::encode(&header, claims, &self.encoding).expect("signs")
+            self.sign_with(&header, claims)
         }
+    }
+
+    /// How the test issuer answers for its JWKS.
+    #[derive(Clone)]
+    enum Jwks {
+        Serve,
+        /// The keys, with this status.
+        Fail(u16),
+        /// A `302` to `/real-jwks`, which serves the keys.
+        Redirect,
+        /// The keys, padded past [`MAX_DOCUMENT_BYTES`]; streamed with no
+        /// `Content-Length` unless `declared`.
+        Oversized {
+            declared: bool,
+        },
+        /// The keys, after this long.
+        Slow(Duration),
     }
 
     /// A local OpenID Connect issuer: a discovery document and a JWKS the
@@ -588,28 +839,44 @@ mod tests {
     struct Issuer {
         url: String,
         jwks: Arc<Mutex<Value>>,
+        mode: Arc<Mutex<Jwks>>,
         fetches: Arc<AtomicUsize>,
+        redirected_fetches: Arc<AtomicUsize>,
     }
 
     impl Issuer {
         async fn start(keys: &[&SigningKey]) -> Self {
-            Self::start_claiming(None, keys).await
+            Self::start_with(
+                |url| json!({"issuer": url, "jwks_uri": format!("{url}/jwks")}),
+                keys,
+            )
+            .await
         }
 
         /// An issuer whose discovery document names `claimed` as its issuer
         /// instead of its own URL.
-        async fn start_claiming(claimed: Option<&str>, keys: &[&SigningKey]) -> Self {
+        async fn start_claiming(claimed: &str, keys: &[&SigningKey]) -> Self {
+            let claimed = claimed.to_string();
+            Self::start_with(
+                move |url| json!({"issuer": claimed, "jwks_uri": format!("{url}/jwks")}),
+                keys,
+            )
+            .await
+        }
+
+        /// An issuer whose discovery document is `discovery(its URL)`.
+        async fn start_with(discovery: impl FnOnce(&str) -> Value, keys: &[&SigningKey]) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("binds");
             let url = format!("http://{}", listener.local_addr().expect("address"));
+            let discovery = discovery(&url);
             let jwks = Arc::new(Mutex::new(Value::Null));
+            let mode = Arc::new(Mutex::new(Jwks::Serve));
             let fetches = Arc::new(AtomicUsize::new(0));
-            let discovery = json!({
-                "issuer": claimed.map_or_else(|| url.clone(), String::from),
-                "jwks_uri": format!("{url}/jwks"),
-            });
-            let (served, counter) = (jwks.clone(), fetches.clone());
+            let redirected_fetches = Arc::new(AtomicUsize::new(0));
+            let (served, answer, counter) = (jwks.clone(), mode.clone(), fetches.clone());
+            let (real_served, real_counter) = (jwks.clone(), redirected_fetches.clone());
             let app = Router::new()
                 .route(
                     "/.well-known/openid-configuration",
@@ -620,18 +887,40 @@ mod tests {
                     get(move || async move {
                         counter.fetch_add(1, Ordering::SeqCst);
                         let jwks = served.lock().expect("jwks").clone();
-                        Json(jwks)
+                        let mode = answer.lock().expect("mode").clone();
+                        jwks_answer(mode, jwks).await
+                    }),
+                )
+                .route(
+                    "/real-jwks",
+                    get(move || async move {
+                        real_counter.fetch_add(1, Ordering::SeqCst);
+                        Json(real_served.lock().expect("jwks").clone())
                     }),
                 );
             tokio::spawn(async move { axum::serve(listener, app).await });
-            let issuer = Self { url, jwks, fetches };
+            let issuer = Self {
+                url,
+                jwks,
+                mode,
+                fetches,
+                redirected_fetches,
+            };
             issuer.publish(keys);
             issuer
         }
 
         fn publish(&self, keys: &[&SigningKey]) {
             let keys: Vec<Value> = keys.iter().map(|k| k.jwk.clone()).collect();
-            *self.jwks.lock().expect("jwks") = json!({ "keys": keys });
+            self.publish_raw(json!({ "keys": keys }));
+        }
+
+        fn publish_raw(&self, jwks: Value) {
+            *self.jwks.lock().expect("jwks") = jwks;
+        }
+
+        fn answer(&self, mode: Jwks) {
+            *self.mode.lock().expect("mode") = mode;
         }
 
         fn fetches(&self) -> usize {
@@ -639,11 +928,7 @@ mod tests {
         }
 
         fn auth(&self) -> JwtQueryAuth {
-            JwtQueryAuth {
-                issuer: self.url.clone(),
-                audience: AUDIENCE.into(),
-                jwks_url: None,
-            }
+            JwtQueryAuth::new(self.url.clone()).with_audience(AUDIENCE)
         }
 
         /// Claims that pass every check: change one to fail it.
@@ -657,12 +942,42 @@ mod tests {
         }
     }
 
+    async fn jwks_answer(mode: Jwks, jwks: Value) -> Response {
+        match mode {
+            Jwks::Serve => Json(jwks).into_response(),
+            Jwks::Fail(status) => {
+                (StatusCode::from_u16(status).expect("status"), Json(jwks)).into_response()
+            }
+            Jwks::Redirect => {
+                (StatusCode::FOUND, [(header::LOCATION, "/real-jwks")]).into_response()
+            }
+            Jwks::Oversized { declared } => {
+                let mut padded = jwks;
+                padded["padding"] = json!("x".repeat(MAX_DOCUMENT_BYTES));
+                let bytes = padded.to_string().into_bytes();
+                if declared {
+                    bytes.into_response()
+                } else {
+                    let chunks: Vec<Result<Bytes, std::io::Error>> = bytes
+                        .chunks(4096)
+                        .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                        .collect();
+                    Body::from_stream(futures::stream::iter(chunks)).into_response()
+                }
+            }
+            Jwks::Slow(delay) => {
+                tokio::time::sleep(delay).await;
+                Json(jwks).into_response()
+            }
+        }
+    }
+
     fn now() -> i64 {
         chrono::Utc::now().timestamp()
     }
 
     /// `claims` with `field` set to `value`, or removed when `value` is null.
-    fn with(mut claims: Value, field: &str, value: Value) -> Value {
+    fn with_claim(mut claims: Value, field: &str, value: Value) -> Value {
         let object = claims.as_object_mut().expect("an object");
         match value {
             Value::Null => {
@@ -675,10 +990,14 @@ mod tests {
         claims
     }
 
-    async fn registry(access: QueryAccess) -> Router {
+    fn config(access: QueryAccess) -> TrustRegistryConfig {
         let mut config = TrustRegistryConfig::embedded("/tmp/tr-query-auth-test");
         config.server_config.query_access = access;
         config.didcomm_config.did_document = Some(json!({"id": "did:web:registry.example"}));
+        config
+    }
+
+    async fn registry(access: QueryAccess) -> Router {
         let repository: Arc<dyn TrustRecordAdminRepository> = Arc::new(LocalStorage::new());
         let record = TrustRecordBuilder::new()
             .entity_id(EntityId::new(ENTITY))
@@ -691,7 +1010,7 @@ mod tests {
             .build()
             .expect("valid record");
         repository.create(record).await.expect("seeded");
-        TrustRegistry::builder(config)
+        TrustRegistry::builder(config(access))
             .repository(repository)
             .capability_store(Box::new(MemoryCapabilityStore::default()))
             .build()
@@ -703,6 +1022,8 @@ mod tests {
     struct Answer {
         status: StatusCode,
         challenge: Option<String>,
+        content_type: Option<String>,
+        retry_after: Option<String>,
         body: Value,
     }
 
@@ -713,22 +1034,41 @@ mod tests {
             "action": "issue",
             "resource": "vc",
         });
+        let values: Vec<HeaderValue> = authorization
+            .iter()
+            .map(|v| HeaderValue::from_str(v).expect("header value"))
+            .collect();
+        send(router, path, &values, Body::from(query.to_string())).await
+    }
+
+    async fn send(
+        router: &Router,
+        path: &str,
+        authorization: &[HeaderValue],
+        body: Body,
+    ) -> Answer {
         let mut request = axum::http::Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(query.to_string()))
+            .body(body)
             .expect("request");
         for value in authorization {
-            request.headers_mut().append(
-                header::AUTHORIZATION,
-                HeaderValue::from_str(value).expect("header value"),
-            );
+            request
+                .headers_mut()
+                .append(header::AUTHORIZATION, value.clone());
         }
         let response = router.clone().oneshot(request).await.expect("responds");
+        let text = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|v: &HeaderValue| v.to_str().expect("ascii").to_string())
+        };
+        let (challenge, content_type, retry_after) = (
+            text(header::WWW_AUTHENTICATE),
+            text(header::CONTENT_TYPE),
+            text(header::RETRY_AFTER),
+        );
         let status = response.status();
-        let challenge = response
-            .headers()
-            .get(header::WWW_AUTHENTICATE)
-            .map(|v| v.to_str().expect("ascii").to_string());
         let bytes = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
@@ -736,6 +1076,8 @@ mod tests {
         Answer {
             status,
             challenge,
+            content_type,
+            retry_after,
             body,
         }
     }
@@ -758,8 +1100,25 @@ mod tests {
             Some(r#"Bearer error="invalid_token""#),
             "{case}"
         );
+        assert_eq!(answer.content_type.as_deref(), Some(PROBLEM_JSON), "{case}");
         assert_eq!(answer.body["title"], "unauthorized", "{case}");
         assert_eq!(answer.body["detail"], UNAUTHORIZED_DETAIL, "{case}");
+    }
+
+    /// `503`, with nothing about the records and no challenge.
+    fn assert_unavailable(answer: &Answer, case: &str) {
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{case}: {}",
+            answer.body
+        );
+        assert_eq!(answer.body["title"], "service_unavailable", "{case}");
+        assert_eq!(answer.body["detail"], UNAVAILABLE_DETAIL, "{case}");
+        assert_eq!(answer.content_type.as_deref(), Some(PROBLEM_JSON), "{case}");
+        assert_eq!(answer.retry_after.as_deref(), Some("30"), "{case}");
+        assert_eq!(answer.challenge, None, "{case}");
+        assert!(answer.body.get("authorized").is_none(), "{case}");
     }
 
     #[tokio::test]
@@ -783,6 +1142,8 @@ mod tests {
             );
             assert_eq!(answer.body["title"], "forbidden", "{path}");
             assert_eq!(answer.body["detail"], REFUSED_DETAIL, "{path}");
+            assert_eq!(answer.content_type.as_deref(), Some(PROBLEM_JSON), "{path}");
+            assert_eq!(answer.challenge, None, "{path}");
             assert!(answer.body.get("authorized").is_none(), "{path}");
         }
         // Not even a token from somewhere opens it.
@@ -804,10 +1165,12 @@ mod tests {
     async fn a_token_from_the_issuer_is_answered_on_every_query_route() {
         let ed = SigningKey::ed25519("ed-1");
         let ec = SigningKey::p256("ec-1");
-        let issuer = Issuer::start(&[&ed, &ec]).await;
+        let rs = SigningKey::rsa("rs-1", Algorithm::RS256);
+        let ps = SigningKey::rsa("ps-1", Algorithm::PS256);
+        let issuer = Issuer::start(&[&ed, &ec, &rs, &ps]).await;
         let router = registry(QueryAccess::BearerJwt(issuer.auth())).await;
 
-        for key in [&ed, &ec] {
+        for key in [&ed, &ec, &rs, &ps] {
             let token = key.sign(&issuer.claims());
             let answer = ask(&router, "/authorization", &[&bearer(&token)]).await;
             assert_eq!(
@@ -829,14 +1192,19 @@ mod tests {
             assert_eq!(answer.body["recognized"], true);
         }
         // `aud` as an array that holds ours, and the scheme in lower case.
-        let token = ed.sign(&with(issuer.claims(), "aud", json!(["other", AUDIENCE])));
+        let token = ed.sign(&with_claim(
+            issuer.claims(),
+            "aud",
+            json!(["other", AUDIENCE]),
+        ));
         let answer = ask(&router, "/authorization", &[&format!("bearer {token}")]).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
-        // `/trust-tasks` passes the gate to its own handler, which refuses
-        // for its own reason (this registry has no DID to answer as).
+        // `/trust-tasks` passes the gate to its own handler, which answers
+        // for its own reason: this registry has no DID to answer as.
         let token = ed.sign(&issuer.claims());
         let answer = ask(&router, "/trust-tasks", &[&bearer(&token)]).await;
-        assert_ne!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+        assert_eq!(answer.body["title"], "not_found");
         // Keys fetched once, at startup.
         assert_eq!(issuer.fetches(), 1);
     }
@@ -853,9 +1221,18 @@ mod tests {
                 assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
                 // RFC 6750 section 3.1: no error code when no token was sent.
                 assert_eq!(answer.challenge.as_deref(), Some("Bearer"), "{path}");
+                assert_eq!(answer.content_type.as_deref(), Some(PROBLEM_JSON), "{path}");
                 assert_eq!(answer.body["detail"], UNAUTHORIZED_DETAIL, "{path}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_gate_answers_before_the_body_is_parsed() {
+        let issuer = Issuer::start(&[&SigningKey::ed25519("ed-1")]).await;
+        let router = registry(QueryAccess::BearerJwt(issuer.auth())).await;
+        let answer = send(&router, "/authorization", &[], Body::from("{not json")).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
     }
 
     #[tokio::test]
@@ -884,7 +1261,7 @@ mod tests {
         let tampered = {
             let mut parts: Vec<&str> = valid.split('.').collect();
             let payload = URL_SAFE_NO_PAD
-                .encode(with(claims.clone(), "sub", json!("someone-else")).to_string());
+                .encode(with_claim(claims.clone(), "sub", json!("someone-else")).to_string());
             parts[1] = &payload;
             parts.join(".")
         };
@@ -892,28 +1269,35 @@ mod tests {
         let cases: Vec<(&str, String)> = vec![
             (
                 "expired",
-                ed.sign(&with(claims.clone(), "exp", json!(now() - 600))),
+                ed.sign(&with_claim(claims.clone(), "exp", json!(now() - 600))),
             ),
-            ("no exp", ed.sign(&with(claims.clone(), "exp", Value::Null))),
+            (
+                "no exp",
+                ed.sign(&with_claim(claims.clone(), "exp", Value::Null)),
+            ),
             (
                 "not yet valid",
-                ed.sign(&with(claims.clone(), "nbf", json!(now() + 600))),
+                ed.sign(&with_claim(claims.clone(), "nbf", json!(now() + 600))),
             ),
             (
                 "another issuer",
-                ed.sign(&with(claims.clone(), "iss", json!("https://evil.example"))),
+                ed.sign(&with_claim(
+                    claims.clone(),
+                    "iss",
+                    json!("https://evil.example"),
+                )),
             ),
             (
                 "no issuer",
-                ed.sign(&with(claims.clone(), "iss", Value::Null)),
+                ed.sign(&with_claim(claims.clone(), "iss", Value::Null)),
             ),
             (
                 "another audience",
-                ed.sign(&with(claims.clone(), "aud", json!("other-service"))),
+                ed.sign(&with_claim(claims.clone(), "aud", json!("other-service"))),
             ),
             (
                 "no audience",
-                ed.sign(&with(claims.clone(), "aud", Value::Null)),
+                ed.sign(&with_claim(claims.clone(), "aud", Value::Null)),
             ),
             ("signed by another key", impostor.sign(&claims)),
             ("unknown key id", SigningKey::ed25519("ed-2").sign(&claims)),
@@ -935,44 +1319,70 @@ mod tests {
         )
         .await;
         assert_token_refused(&twice, "two Authorization headers");
+        let not_ascii = HeaderValue::from_bytes(b"Bearer \xff").expect("opaque bytes");
+        let body = Body::from(json!({"entity_id": ENTITY}).to_string());
+        let answer = send(&router, "/authorization", &[not_ascii], body).await;
+        assert_token_refused(&answer, "a header that is not ASCII");
         // The control: the same token alone is accepted.
         let answer = ask(&router, "/authorization", &[&bearer(&valid)]).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     }
 
     #[tokio::test]
-    async fn an_unreachable_issuer_is_a_503_not_an_open_door() {
-        // A port that was free a moment ago: nothing listens on it.
-        let port = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("binds");
-            listener.local_addr().expect("address").port()
+    async fn each_refusal_names_the_check_that_failed() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let verifier = verifier(issuer.auth(), Duration::from_secs(3600));
+        let claims = issuer.claims();
+        let hmac = {
+            let mut header = Header::new(Algorithm::HS256);
+            header.kid = Some("ed-1".into());
+            let secret = EncodingKey::from_secret(b"secret").expect("key");
+            jsonwebtoken::encode(&header, &claims, &secret).expect("signs")
         };
-        let auth = JwtQueryAuth {
-            issuer: format!("http://127.0.0.1:{port}"),
-            audience: AUDIENCE.into(),
-            jwks_url: None,
-        };
-        let router = registry(QueryAccess::BearerJwt(auth)).await;
-        let token = SigningKey::ed25519("ed-1").sign(&json!({
-            "iss": format!("http://127.0.0.1:{port}"), "aud": AUDIENCE, "exp": now() + 300,
-        }));
-        let answer = ask(&router, "/authorization", &[&bearer(&token)]).await;
-        assert_eq!(
-            answer.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{}",
-            answer.body
-        );
-        assert_eq!(answer.body["detail"], UNAVAILABLE_DETAIL);
-        assert!(answer.body.get("authorized").is_none());
+        let cases = [
+            (
+                ed.sign(&with_claim(claims.clone(), "exp", json!(now() - 600))),
+                "ExpiredSignature",
+            ),
+            (
+                ed.sign(&with_claim(claims.clone(), "nbf", json!(now() + 600))),
+                "ImmatureSignature",
+            ),
+            (
+                ed.sign(&with_claim(
+                    claims.clone(),
+                    "iss",
+                    json!("https://evil.example"),
+                )),
+                "InvalidIssuer",
+            ),
+            (
+                ed.sign(&with_claim(claims.clone(), "aud", json!("other"))),
+                "InvalidAudience",
+            ),
+            (
+                SigningKey::ed25519("ed-1").sign(&claims),
+                "InvalidSignature",
+            ),
+            (hmac, "is not accepted"),
+            (SigningKey::ed25519("ed-2").sign(&claims), "matches key id"),
+        ];
+        for (token, expected) in cases {
+            match verifier.verify(&token).await {
+                Err(Refusal::Invalid(reason)) => {
+                    assert!(reason.contains(expected), "{expected}: {reason}");
+                }
+                other => panic!("{expected}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
-    async fn keys_from_a_discovery_document_for_another_issuer_are_not_trusted() {
+    async fn an_issuer_that_fails_is_a_503_not_an_open_door() {
         let ed = SigningKey::ed25519("ed-1");
-        let issuer = Issuer::start_claiming(Some("https://someone-else.example"), &[&ed]).await;
+        let issuer = Issuer::start(&[&ed]).await;
+        issuer.answer(Jwks::Fail(500));
         let router = registry(QueryAccess::BearerJwt(issuer.auth())).await;
         let answer = ask(
             &router,
@@ -980,24 +1390,63 @@ mod tests {
             &[&bearer(&ed.sign(&issuer.claims()))],
         )
         .await;
-        assert_eq!(
-            answer.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{}",
-            answer.body
-        );
+        assert_unavailable(&answer, "the JWKS answers 500");
+    }
+
+    #[tokio::test]
+    async fn keys_from_a_discovery_document_for_another_issuer_are_not_trusted() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start_claiming("https://someone-else.example", &[&ed]).await;
+        let router = registry(QueryAccess::BearerJwt(issuer.auth())).await;
+        let answer = ask(
+            &router,
+            "/authorization",
+            &[&bearer(&ed.sign(&issuer.claims()))],
+        )
+        .await;
+        assert_unavailable(&answer, "discovery names another issuer");
         assert_eq!(issuer.fetches(), 0, "the JWKS is never fetched");
+    }
+
+    #[tokio::test]
+    async fn a_discovered_jwks_uri_with_credentials_is_not_fetched() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start_with(
+            |url| {
+                let jwks = url.replace("http://", "http://user:secret@");
+                json!({"issuer": url, "jwks_uri": format!("{jwks}/jwks")})
+            },
+            &[&ed],
+        )
+        .await;
+        let router = registry(QueryAccess::BearerJwt(issuer.auth())).await;
+        let answer = ask(
+            &router,
+            "/authorization",
+            &[&bearer(&ed.sign(&issuer.claims()))],
+        )
+        .await;
+        assert_unavailable(&answer, "jwks_uri with credentials");
+        assert_eq!(issuer.fetches(), 0);
+    }
+
+    #[test]
+    fn an_https_issuer_cannot_send_the_key_fetch_to_http() {
+        let https = "https://login.example.com";
+        assert!(trusted_jwks_uri(https, "https://keys.example.com/jwks").is_ok());
+        assert!(trusted_jwks_uri(https, "http://localhost/jwks").is_err());
+        assert!(trusted_jwks_uri(https, "http://keys.example.com/jwks").is_err());
+        assert!(trusted_jwks_uri(https, "https://u:p@keys.example.com/jwks").is_err());
+        // A local issuer, for development, may use a local http one.
+        assert!(trusted_jwks_uri("http://localhost:8080", "http://localhost:8080/jwks").is_ok());
     }
 
     #[tokio::test]
     async fn a_configured_jwks_url_is_used_without_discovery() {
         let ed = SigningKey::ed25519("ed-1");
         // Discovery would name another issuer, so only the JWKS URL can work.
-        let issuer = Issuer::start_claiming(Some("https://someone-else.example"), &[&ed]).await;
-        let auth = JwtQueryAuth {
-            jwks_url: Some(format!("{}/jwks", issuer.url)),
-            ..issuer.auth()
-        };
+        let issuer = Issuer::start_claiming("https://someone-else.example", &[&ed]).await;
+        let auth = issuer.auth().with_jwks_url(format!("{}/jwks", issuer.url));
         let router = registry(QueryAccess::BearerJwt(auth)).await;
         let answer = ask(
             &router,
@@ -1008,12 +1457,98 @@ mod tests {
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     }
 
+    #[tokio::test]
+    async fn without_an_audience_any_audience_is_accepted_but_nothing_else_is_relaxed() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let auth = JwtQueryAuth::new(issuer.url.clone());
+        let router = registry(QueryAccess::BearerJwt(auth)).await;
+        let claims = issuer.claims();
+        for (case, aud) in [
+            ("ours", json!(AUDIENCE)),
+            ("another service's", json!("other-service")),
+            ("several", json!(["a", "b"])),
+            ("none", Value::Null),
+        ] {
+            let token = ed.sign(&with_claim(claims.clone(), "aud", aud));
+            let answer = ask(&router, "/authorization", &[&bearer(&token)]).await;
+            assert_eq!(answer.status, StatusCode::OK, "{case}: {}", answer.body);
+            assert_eq!(answer.body["authorized"], true, "{case}");
+        }
+        // The other checks still hold.
+        for (case, token) in [
+            (
+                "expired",
+                ed.sign(&with_claim(claims.clone(), "exp", json!(now() - 600))),
+            ),
+            (
+                "no exp",
+                ed.sign(&with_claim(claims.clone(), "exp", Value::Null)),
+            ),
+            (
+                "not yet valid",
+                ed.sign(&with_claim(claims.clone(), "nbf", json!(now() + 600))),
+            ),
+            (
+                "another issuer",
+                ed.sign(&with_claim(
+                    claims.clone(),
+                    "iss",
+                    json!("https://evil.example"),
+                )),
+            ),
+            (
+                "no issuer",
+                ed.sign(&with_claim(claims.clone(), "iss", Value::Null)),
+            ),
+            (
+                "signed by another key",
+                SigningKey::ed25519("ed-1").sign(&claims),
+            ),
+        ] {
+            let answer = ask(&router, "/authorization", &[&bearer(&token)]).await;
+            assert_token_refused(&answer, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bearer_setting_a_host_builds_is_checked_at_build() {
+        for auth in [
+            JwtQueryAuth::new("http://login.example.com"),
+            JwtQueryAuth::new("https://login.example.com").with_jwks_url("http://keys.example.com"),
+            JwtQueryAuth::new("https://login.example.com").with_audience(" "),
+        ] {
+            let built = TrustRegistry::builder(config(QueryAccess::BearerJwt(auth.clone())))
+                .repository(Arc::new(LocalStorage::new()))
+                .capability_store(Box::new(MemoryCapabilityStore::default()))
+                .build()
+                .await;
+            assert!(built.is_err(), "{auth:?}");
+        }
+    }
+
     fn verifier(auth: JwtQueryAuth, min_refresh: Duration) -> JwtVerifier {
-        let timing = KeyTiming {
-            max_age: KEY_MAX_AGE,
-            min_refresh,
-        };
+        verifier_timed(
+            auth,
+            KeyTiming {
+                min_refresh,
+                ..KeyTiming::default()
+            },
+        )
+    }
+
+    fn verifier_timed(auth: JwtQueryAuth, timing: KeyTiming) -> JwtVerifier {
         JwtVerifier::new(auth, timing).expect("client")
+    }
+
+    /// Keys that are due for a fetch on every use, may be fetched as often
+    /// as asked, and are used for `max_stale`.
+    fn always_due(max_stale: Duration) -> KeyTiming {
+        KeyTiming {
+            max_age: Duration::ZERO,
+            max_stale,
+            min_refresh: Duration::ZERO,
+        }
     }
 
     #[tokio::test]
@@ -1027,6 +1562,115 @@ mod tests {
         issuer.publish(&[&new]);
         assert_eq!(verifier.verify(&new.sign(&issuer.claims())).await, Ok(()));
         assert_eq!(issuer.fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_key_is_refused_once_the_keys_are_fetched_again() {
+        let old = SigningKey::ed25519("old");
+        let new = SigningKey::ed25519("new");
+        let issuer = Issuer::start(&[&old]).await;
+        let verifier = verifier_timed(issuer.auth(), always_due(KEY_MAX_STALE));
+        verifier.keys.refresh().await;
+        issuer.publish(&[&new]);
+
+        // Answered from the keys held while they are fetched again.
+        let token = old.sign(&issuer.claims());
+        assert_eq!(verifier.verify(&token).await, Ok(()));
+        verifier.keys.refresh().await;
+        match verifier.verify(&token).await {
+            Err(Refusal::Invalid(reason)) => assert!(reason.contains("matches key id"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(issuer.fetches() >= 2);
+    }
+
+    #[tokio::test]
+    async fn an_issuer_outage_keeps_the_last_keys_for_a_while() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let verifier = verifier_timed(issuer.auth(), always_due(KEY_MAX_STALE));
+        verifier.keys.refresh().await;
+        issuer.answer(Jwks::Fail(500));
+
+        assert_eq!(verifier.verify(&ed.sign(&issuer.claims())).await, Ok(()));
+        // A key the registry does not hold is refused, not "unavailable":
+        // the keys are known, just old.
+        let unknown = SigningKey::ed25519("ed-2").sign(&issuer.claims());
+        assert!(matches!(
+            verifier.verify(&unknown).await,
+            Err(Refusal::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn keys_too_old_to_use_are_unavailable_not_trusted() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let verifier = verifier_timed(issuer.auth(), always_due(Duration::ZERO));
+        verifier.keys.refresh().await;
+        issuer.answer(Jwks::Fail(500));
+        assert_eq!(
+            verifier.verify(&ed.sign(&issuer.claims())).await,
+            Err(Refusal::KeysUnavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_issuer_is_asked_once_per_min_refresh_and_used_when_back() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        issuer.answer(Jwks::Fail(500));
+        let verifier = verifier(issuer.auth(), Duration::from_secs(3600));
+        let token = ed.sign(&issuer.claims());
+        for _ in 0..5 {
+            assert_eq!(verifier.verify(&token).await, Err(Refusal::KeysUnavailable));
+        }
+        assert_eq!(issuer.fetches(), 1);
+
+        let verifier = verifier_timed(issuer.auth(), always_due(KEY_MAX_STALE));
+        assert_eq!(verifier.verify(&token).await, Err(Refusal::KeysUnavailable));
+        issuer.answer(Jwks::Serve);
+        assert_eq!(verifier.verify(&token).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_key_document_that_is_redirected_failing_or_too_large_is_not_used() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let token = ed.sign(&issuer.claims());
+        for mode in [
+            Jwks::Redirect,
+            Jwks::Fail(404),
+            Jwks::Oversized { declared: true },
+            Jwks::Oversized { declared: false },
+        ] {
+            issuer.answer(mode);
+            let verifier = verifier(issuer.auth(), Duration::ZERO);
+            assert_eq!(verifier.verify(&token).await, Err(Refusal::KeysUnavailable));
+        }
+        assert_eq!(issuer.redirected_fetches.load(Ordering::SeqCst), 0);
+        // The control: the same issuer, answering normally.
+        issuer.answer(Jwks::Serve);
+        let verifier = verifier(issuer.auth(), Duration::ZERO);
+        assert_eq!(verifier.verify(&token).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_outlives_the_request_that_started_it_and_is_shared() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        issuer.answer(Jwks::Slow(Duration::from_millis(300)));
+        let verifier = verifier(issuer.auth(), Duration::from_secs(3600));
+        let token = ed.sign(&issuer.claims());
+
+        // A request that gives up while the keys are fetched.
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(20), verifier.verify(&token)).await;
+        assert!(gave_up.is_err(), "the fetch is slower than the request");
+        // Two more, at once, wait for that fetch rather than starting one.
+        let (a, b) = tokio::join!(verifier.verify(&token), verifier.verify(&token));
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        assert_eq!(issuer.fetches(), 1);
     }
 
     #[tokio::test]
@@ -1050,12 +1694,7 @@ mod tests {
         let first = SigningKey::ed25519("first");
         let issuer = Issuer::start(&[&first]).await;
         let verifier = verifier(issuer.auth(), Duration::ZERO);
-        let no_kid = jsonwebtoken::encode(
-            &Header::new(Algorithm::EdDSA),
-            &issuer.claims(),
-            &first.encoding,
-        )
-        .expect("signs");
+        let no_kid = first.sign_with(&Header::new(Algorithm::EdDSA), &issuer.claims());
         assert_eq!(verifier.verify(&no_kid).await, Ok(()));
 
         // With two keys of the type, the registry does not try each in turn.
@@ -1068,32 +1707,103 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn keys_that_cannot_sign_are_not_trusted_and_do_not_spoil_the_set() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[]).await;
+        let token = ed.sign(&issuer.claims());
+
+        // Only an encryption key: the issuer has no key to accept tokens with.
+        issuer.publish_raw(json!({"keys": [with_claim(ed.jwk.clone(), "use", json!("enc"))]}));
+        let enc_only = verifier(issuer.auth(), Duration::ZERO);
+        assert!(matches!(
+            enc_only.verify(&token).await,
+            Err(Refusal::Invalid(_))
+        ));
+
+        // A key of an unknown type next to a good one.
+        issuer.publish_raw(json!({"keys": [{"kty": "XYZ", "kid": "odd"}, ed.jwk.clone()]}));
+        let mixed = verifier(issuer.auth(), Duration::ZERO);
+        assert_eq!(mixed.verify(&token).await, Ok(()));
+    }
+
+    fn parse(jwk: Value) -> Jwk {
+        serde_json::from_value(jwk).expect("a JWK")
+    }
+
     #[test]
     fn only_asymmetric_signing_keys_are_kept() {
-        let parse = |v: Value| serde_json::from_value::<Jwk>(v).expect("a JWK");
         let ed = SigningKey::ed25519("ed").jwk;
         assert!(is_signing_key(&parse(ed.clone())));
         assert!(!is_signing_key(&parse(
             json!({"kty": "oct", "k": "c2VjcmV0", "kid": "h"})
         )));
-        assert!(!is_signing_key(&parse(with(
+        assert!(!is_signing_key(&parse(with_claim(
             ed.clone(),
             "use",
             json!("enc")
         ))));
-        assert!(!is_signing_key(&parse(with(ed, "alg", json!("HS256")))));
+        assert!(!is_signing_key(&parse(with_claim(
+            ed,
+            "alg",
+            json!("HS256")
+        ))));
     }
 
     #[test]
     fn a_key_fits_only_its_own_algorithm_and_curve() {
-        let parse = |v: Value| serde_json::from_value::<Jwk>(v).expect("a JWK");
         let ed = parse(SigningKey::ed25519("ed").jwk);
         let ec = parse(SigningKey::p256("ec").jwk);
+        // The curve alone decides for an EC key that names no algorithm.
+        let ec_any = parse(with_claim(SigningKey::p256("ec").jwk, "alg", Value::Null));
+        let p384 = parse(with_claim(
+            with_claim(SigningKey::p256("ec").jwk, "alg", Value::Null),
+            "crv",
+            json!("P-384"),
+        ));
+        let x25519 = parse(with_claim(
+            SigningKey::ed25519("x").jwk,
+            "crv",
+            json!("X25519"),
+        ));
+        let rsa = parse(SigningKey::rsa("rs", Algorithm::RS256).jwk);
+        let rsa_rs256 = parse(with_claim(rsa_jwk(), "alg", json!("RS256")));
+
         assert!(fits(&ed, Algorithm::EdDSA));
         assert!(!fits(&ed, Algorithm::ES256));
         assert!(fits(&ec, Algorithm::ES256));
-        // A P-256 key is not a P-384 key, and one that names ES256 is not RS256.
-        assert!(!fits(&ec, Algorithm::ES384));
         assert!(!fits(&ec, Algorithm::RS256));
+        assert!(fits(&ec_any, Algorithm::ES256));
+        assert!(!fits(&ec_any, Algorithm::ES384));
+        assert!(fits(&p384, Algorithm::ES384));
+        assert!(!fits(&p384, Algorithm::ES256));
+        assert!(!fits(&x25519, Algorithm::EdDSA));
+        assert!(fits(&rsa, Algorithm::RS256));
+        assert!(fits(&rsa, Algorithm::PS512));
+        assert!(!fits(&rsa, Algorithm::ES256));
+        // A key that names its algorithm verifies that one only.
+        assert!(fits(&rsa_rs256, Algorithm::RS256));
+        assert!(!fits(&rsa_rs256, Algorithm::PS256));
+    }
+
+    fn rsa_jwk() -> Value {
+        SigningKey::rsa("rs", Algorithm::RS256).jwk
+    }
+
+    #[test]
+    fn a_key_id_selects_its_own_key() {
+        let keys: Vec<PublishedKey> = ["a", "b"]
+            .into_iter()
+            .map(|kid| {
+                PublishedKey::from_jwk(&parse(SigningKey::ed25519(kid).jwk)).expect("usable")
+            })
+            .collect();
+        for kid in ["a", "b"] {
+            let key = select(&keys, Some(kid), Algorithm::EdDSA).expect("selected");
+            assert_eq!(key.kid.as_deref(), Some(kid));
+        }
+        assert!(select(&keys, Some("c"), Algorithm::EdDSA).is_none());
+        assert!(select(&keys, Some("a"), Algorithm::ES256).is_none());
+        assert!(select(&keys, None, Algorithm::EdDSA).is_none(), "two fit");
     }
 }

@@ -368,7 +368,20 @@ fn build_cors_layer(allowed_origins: &[String]) -> Result<Option<CorsLayer>, Box
 /// ([`crate::http::limits`]) and the CORS layer, all of which a host owns for
 /// itself.
 fn build_router(registry: &crate::TrustRegistry) -> Result<Router, BoxError> {
-    let cors = build_cors_layer(&registry.config.server_config.cors_allowed_origins)?;
+    let server_config = &registry.config.server_config;
+    let cors = build_cors_layer(&server_config.cors_allowed_origins)?;
+    if server_config.cors_allowed_origins == ["*"]
+        && matches!(
+            server_config.query_access,
+            crate::configs::QueryAccess::BearerJwt(_)
+        )
+    {
+        warn!(
+            "CORS_ALLOWED_ORIGINS=* on a registry whose REST queries need a bearer token: \
+             browsers do not send Authorization under a wildcard, so no page can query it. \
+             List the origins instead"
+        );
+    }
     let routes = registry
         .health_router()
         .merge(registry.probe_router())

@@ -22,7 +22,7 @@ where
     // The routes that answer questions about the records, behind the gate
     // `server_config.query_access` configures (a private registry asks for a
     // bearer token or refuses them). `route_layer` runs it only on a matched
-    // route, before the body is read.
+    // route, before the route parses the body or touches storage.
     let queries = Router::new()
         .route("/authorization", post(trqp::handle_trqp_authorization::<R>))
         .route("/recognition", post(trqp::handle_trqp_recognition::<R>))
