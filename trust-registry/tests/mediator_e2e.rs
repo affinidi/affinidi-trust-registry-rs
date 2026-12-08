@@ -28,7 +28,8 @@
 //!
 //! A second test runs a private registry (`ACL_MODE=ExplicitAllow`) with a
 //! P-256 DID, whose mode the mediator therefore refuses, and checks that it does
-//! not serve DIDComm: `/health` reports `degraded` with the reason.
+//! not serve DIDComm: `/health` reports `degraded` with the reason. With no
+//! `JWT_ISSUER`, it refuses REST queries too.
 
 // Test code: a panic on an unexpected `Err`/`None` is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -230,7 +231,8 @@ async fn a_private_registry_whose_mode_is_refused_does_not_serve_didcomm() {
 /// A P-256 registry's `messaging/account/update` goes out unsigned, and the
 /// enforcing mediator refuses it, so `ExplicitAllow` is never applied. The
 /// registry must then stop rather than serve DIDComm from an account that may
-/// accept anyone, while REST reads carry on.
+/// accept anyone. Being private with no bearer-token issuer, it answers no
+/// REST query either, while `/health` stays up.
 async fn run_private_mode_refused() -> Result<(), String> {
     let mediator = MediatorStack::start(true).await?;
     let settings = RegistrySettings {
@@ -263,16 +265,19 @@ async fn run_private_mode_refused() -> Result<(), String> {
             "the log names the refused private mode",
             &health,
         )?;
-        let recognition = post(
-            &reqwest::Client::new(),
-            &format!("{}/recognition", registry.base_url),
-            &seeded_key(),
-        )
-        .await?;
+        let url = format!("{}/recognition", registry.base_url);
+        let refused = reqwest::Client::new()
+            .post(&url)
+            .json(&seeded_key())
+            .send()
+            .await
+            .map_err(|e| format!("POST {url}: {e}"))?;
+        let status = refused.status();
+        let body: Value = refused.json().await.unwrap_or(Value::Null);
         expect(
-            recognition["recognized"] == true,
-            "REST reads still answer",
-            &recognition,
+            status == reqwest::StatusCode::FORBIDDEN && body.get("recognized").is_none(),
+            "a private registry without JWT_ISSUER refuses REST queries",
+            &body,
         )?;
         registry.ensure_running()
     };

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::{Configs, loaders::environment::*};
+use super::{Configs, loaders::environment::*, query_access::QueryAccess};
 use crate::http::limits::HttpLimits;
 
 const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:3232";
@@ -34,6 +34,11 @@ pub struct ServerConfig {
     /// application routes wherever they are mounted; the rest are applied by
     /// the standalone service.
     pub http_limits: HttpLimits,
+    /// Who may ask the REST query routes (`/authorization`, `/recognition`,
+    /// `/trust-tasks`) wherever they are mounted. [`QueryAccess::Public`] by
+    /// default; the standalone service derives it from `ACL_MODE` and the
+    /// `JWT_*` variables ([`super::query_access::parse_query_access`]).
+    pub query_access: QueryAccess,
 }
 
 impl Default for ServerConfig {
@@ -44,6 +49,7 @@ impl Default for ServerConfig {
             capability_state_path: None,
             capability_refresh_interval: crate::capabilities::DEFAULT_REFRESH_INTERVAL,
             http_limits: HttpLimits::default(),
+            query_access: QueryAccess::default(),
         }
     }
 }
@@ -80,8 +86,24 @@ impl Configs for ServerConfig {
                 crate::capabilities::DEFAULT_REFRESH_INTERVAL.as_secs(),
             )?),
             http_limits: HttpLimits::from_env()?,
+            query_access: query_access_from_env()?,
         })
     }
+}
+
+/// Read [`QueryAccess`] from `ACL_MODE` and the `JWT_*` variables.
+///
+/// `ACL_MODE` is read here as well as by the DIDComm configuration, because
+/// it decides who may ask the REST routes even on a registry that runs no
+/// DIDComm listener: a REST-only private registry is still private.
+fn query_access_from_env() -> Result<QueryAccess, String> {
+    let acl_mode = super::didcomm::parse_acl_mode(optional_env("ACL_MODE").as_deref())?;
+    super::query_access::parse_query_access(
+        &acl_mode,
+        optional_env("JWT_ISSUER").as_deref(),
+        optional_env("JWT_AUDIENCE").as_deref(),
+        optional_env("JWT_JWKS_URL").as_deref(),
+    )
 }
 
 /// Check a CORS origin list: empty (no cross-origin access), exactly `*`
@@ -115,8 +137,72 @@ pub fn validate_cors_origins(origins: &[String]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+// `std::env::{set_var, remove_var}` are unsafe since edition 2024.
+#[allow(unsafe_code)]
 mod tests {
     use super::validate_cors_origins;
+    use super::{QueryAccess, query_access_from_env};
+    use crate::configs::JwtQueryAuth;
+    use serial_test::serial;
+
+    const QUERY_VARIABLES: [&str; 4] = ["ACL_MODE", "JWT_ISSUER", "JWT_AUDIENCE", "JWT_JWKS_URL"];
+
+    fn query_access_with(vars: &[(&str, &str)]) -> Result<QueryAccess, String> {
+        unsafe {
+            for k in QUERY_VARIABLES {
+                std::env::remove_var(k);
+            }
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+        }
+        let access = query_access_from_env();
+        unsafe {
+            for k in QUERY_VARIABLES {
+                std::env::remove_var(k);
+            }
+        }
+        access
+    }
+
+    /// The environment reaches the REST gate: `ACL_MODE` with the `JWT_*`
+    /// variables, whether or not DIDComm is enabled.
+    #[test]
+    #[serial]
+    fn acl_mode_and_jwt_variables_decide_rest_query_access() {
+        assert_eq!(query_access_with(&[]), Ok(QueryAccess::Public));
+        assert_eq!(
+            query_access_with(&[
+                ("ACL_MODE", "ExplicitDeny"),
+                ("JWT_ISSUER", "https://id.example")
+            ]),
+            Ok(QueryAccess::Public)
+        );
+        assert_eq!(
+            query_access_with(&[("ACL_MODE", "explicitallow")]),
+            Ok(QueryAccess::Refused)
+        );
+        assert_eq!(
+            query_access_with(&[
+                ("ACL_MODE", "ExplicitAllow"),
+                ("JWT_ISSUER", "https://id.example"),
+                ("JWT_AUDIENCE", "trust-registry"),
+            ]),
+            Ok(QueryAccess::BearerJwt(JwtQueryAuth {
+                issuer: "https://id.example".into(),
+                audience: "trust-registry".into(),
+                jwks_url: None,
+            }))
+        );
+        let err = query_access_with(&[
+            ("ACL_MODE", "ExplicitAllow"),
+            ("JWT_ISSUER", "https://id.example"),
+        ])
+        .expect_err("no audience");
+        assert!(err.contains("JWT_AUDIENCE"), "{err}");
+        let err = query_access_with(&[("ACL_MODE", "Private")]).expect_err("a typo");
+        assert!(err.contains("ACL_MODE"), "{err}");
+    }
 
     fn list(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

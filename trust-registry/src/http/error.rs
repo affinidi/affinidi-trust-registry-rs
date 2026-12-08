@@ -40,6 +40,19 @@ pub enum AppError {
     PayloadTooLarge { max_bytes: usize },
     /// Nothing here answers the request. `detail` is sent to the client.
     NotFound { detail: String },
+    /// The route needs a bearer token and the request carried no valid one:
+    /// `401` with a `WWW-Authenticate: Bearer` challenge (RFC 6750), which
+    /// adds `error="invalid_token"` when a token was sent (`token_sent`).
+    /// `detail` is the same for every reason a token is refused, so the answer
+    /// does not help anyone probe which check failed; the reason is logged at
+    /// `debug`.
+    Unauthorized { detail: String, token_sent: bool },
+    /// The route is closed to everyone on this registry: `403`.
+    Forbidden { detail: String },
+    /// The registry cannot decide the request right now, for example because
+    /// it cannot fetch the keys to check a token: `503`. `detail` is sent to
+    /// the client, so it must not describe the registry's internals.
+    ServiceUnavailable { detail: String },
     /// The registry failed. The error is logged, never sent.
     Internal { internal_error: Error },
 }
@@ -80,6 +93,16 @@ impl AppError {
                 (StatusCode::BAD_REQUEST, "invalid_request", detail, None)
             }
             AppError::NotFound { detail } => (StatusCode::NOT_FOUND, "not_found", detail, None),
+            AppError::Unauthorized { detail, .. } => {
+                (StatusCode::UNAUTHORIZED, "unauthorized", detail, None)
+            }
+            AppError::Forbidden { detail } => (StatusCode::FORBIDDEN, "forbidden", detail, None),
+            AppError::ServiceUnavailable { detail } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                detail,
+                None,
+            ),
             AppError::Internal { internal_error } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -92,6 +115,18 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // RFC 9110 section 15.5.2: a 401 carries a challenge. RFC 6750 section
+        // 3.1: a request that sent no token gets no error code; one that sent
+        // a malformed, expired or unverifiable token gets `invalid_token`.
+        let challenge = match &self {
+            AppError::Unauthorized {
+                token_sent: true, ..
+            } => Some(HeaderValue::from_static(r#"Bearer error="invalid_token""#)),
+            AppError::Unauthorized {
+                token_sent: false, ..
+            } => Some(HeaderValue::from_static("Bearer")),
+            _ => None,
+        };
         let (status, title, detail, internal_error) = self.into_parts();
         match internal_error {
             Some(internal_error) => {
@@ -112,11 +147,17 @@ impl IntoResponse for AppError {
 
         // A map of strings and numbers cannot fail to serialize.
         let body = serde_json::to_vec(&Value::Object(payload)).unwrap_or_default();
-        (
+        let mut response = (
             status,
             [(header::CONTENT_TYPE, HeaderValue::from_static(PROBLEM_JSON))],
             body,
         )
-            .into_response()
+            .into_response();
+        if let Some(challenge) = challenge {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, challenge);
+        }
+        response
     }
 }

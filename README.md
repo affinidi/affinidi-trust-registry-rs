@@ -16,6 +16,10 @@ The registry answers recognition/authorization queries over three protocols. All
 
 TRQP (REST or DIDComm) is unsigned and read-only, matching the ToIP spec verbatim. Trust Tasks are the superset: the same recognition/authorization reads over all three transports, plus signed record writes and governance operations over TSP and DIDComm, which authenticate the sender. HTTPS `POST /trust-tasks` is read-only, and is served only by a registry that has a DID of its own (a REST-only or embedded registry with no profile answers it `404`).
 
+On a private registry (`ACL_MODE=ExplicitAllow`) the HTTPS endpoints answer
+only callers with a bearer token from the configured issuer, or no one: see
+[REST queries in private mode](#rest-queries-in-private-mode).
+
 ## Table of Contents
 
 - [Query protocols](#query-protocols)
@@ -29,6 +33,7 @@ TRQP (REST or DIDComm) is unsigned and read-only, matching the ToIP spec verbati
 - [Set up Trust Registry](#set-up-trust-registry)
   - [Run with DIDComm Enabled](#run-with-didcomm-enabled)
   - [Run with DIDComm Enabled In Private Mode](#run-with-didcomm-enabled-in-private-mode)
+    - [REST queries in private mode](#rest-queries-in-private-mode)
   - [Run with DIDComm Disabled](#run-with-didcomm-disabled)
 - [Run Trust Registry on Docker](#run-trust-registry-on-docker)
   - [Health](#health)
@@ -182,7 +187,7 @@ cargo --version
 
 To deploy and run a DIDComm mediator, see the [deployment options](https://docs.affinidi.com/products/affinidi-messaging/didcomm-mediator/deployment-options/) page in the documentation.
 
-**Mediator compatibility.** The Trust Registry sets its own access-list mode (`ACL_MODE`) at the mediator with the `messaging/account/get` and `messaging/account/update` Trust Tasks, so the mediator must answer them. affinidi-messaging-mediator 0.31.0 and later accepts only Trust Tasks for administration (the legacy `mediator/1.0` account and ACL protocols are removed). This release is checked against 0.33.1. Trust Registry releases before 0.19.0 use the legacy protocols and cannot set their mode on a 0.31.0 or later mediator. If the mediator refuses the update, a public registry (`ACL_MODE=ExplicitDeny`) logs `Failed to set ACL mode` and keeps running, since at worst it stays private: unreachable rather than exposed. A private registry (`ACL_MODE=ExplicitAllow`) fails closed. Its DIDComm listener does not start, so it never serves from an account that may still accept anyone. `/health` reports `"status": "degraded"` with the failure class in `detail` (the error itself is in the log), and REST reads keep answering.
+**Mediator compatibility.** The Trust Registry sets its own access-list mode (`ACL_MODE`) at the mediator with the `messaging/account/get` and `messaging/account/update` Trust Tasks, so the mediator must answer them. affinidi-messaging-mediator 0.31.0 and later accepts only Trust Tasks for administration (the legacy `mediator/1.0` account and ACL protocols are removed). This release is checked against 0.33.1. Trust Registry releases before 0.19.0 use the legacy protocols and cannot set their mode on a 0.31.0 or later mediator. If the mediator refuses the update, a public registry (`ACL_MODE=ExplicitDeny`) logs `Failed to set ACL mode` and keeps running, since at worst it stays private: unreachable rather than exposed. A private registry (`ACL_MODE=ExplicitAllow`) fails closed. Its DIDComm listener does not start, so it never serves from an account that may still accept anyone. `/health` reports `"status": "degraded"` with the failure class in `detail` (the error itself is in the log), and REST reads keep answering, to the callers [private mode](#rest-queries-in-private-mode) admits.
 
 `setup-trust-registry` gives the registry an Ed25519 signing key and an X25519 key-agreement key, the pair a mediator holds by default. A mediator with `security.trust_task_verification = "enforce"` (the default `mediator-setup` writes) accepts these Trust Tasks only when they carry a proof, and the messaging SDK signs them only with an **Ed25519** key. A registry DID whose keys are all P-256 (what it and the former `generate-secrets` generated before this release) is affected twice. It cannot authenticate to a mediator that holds no P-256 key (`mediator-setup` adds one only with `--key-suite p256`). Even on one that does, it sends these Trust Tasks unsigned, so an enforcing mediator refuses them (`proof_required`) and the mode is not applied. A private registry then does not serve DIDComm at all (see above). Re-key such a registry, or run its mediator with a P-256 key and `trust_task_verification = "warn"`.
 
@@ -237,6 +242,61 @@ cargo run --bin setup-trust-registry --features="dev-tools" -- \
 - Production environments that require strict access control.
 - Scenarios where only specific administrators should manage trust records.
 - Compliance requirements that demand explicit authorisation.
+
+#### REST queries in private mode
+
+`ACL_MODE` decides who may query the registry, on every channel it serves:
+
+| Channel | `ACL_MODE=ExplicitDeny` (public) | `ACL_MODE=ExplicitAllow` (private) |
+| ------- | -------------------------------- | ---------------------------------- |
+| DIDComm and TSP, through the mediator | any DID | only DIDs on the mediator's allow list |
+| REST queries: `POST /authorization`, `POST /recognition`, `POST /trust-tasks` | anyone who can reach the port | with `JWT_ISSUER`, callers presenting a bearer JWT from that issuer; without it, no one (`403`) |
+| `GET /.well-known/did.json`, `/health`, `/livez`, `/readyz` | anyone | anyone (they say nothing about the records) |
+
+The mediator's allow list cannot cover REST, which does not pass through the
+mediator. A private registry therefore refuses every REST query unless you
+name an OpenID Connect issuer whose tokens it accepts:
+
+```bash
+ACL_MODE=ExplicitAllow
+JWT_ISSUER=https://login.example.com/realms/registry
+JWT_AUDIENCE=trust-registry
+```
+
+A caller then sends `Authorization: Bearer <JWT>`. The token is accepted when:
+
+- it is signed with one of the issuer's published keys (RSA, ECDSA P-256 or
+  P-384, or Ed25519; HMAC and `none` are refused), and its header names that
+  key's `kid` (or the issuer publishes only one key of its type);
+- its `iss` is exactly `JWT_ISSUER`, its `aud` contains `JWT_AUDIENCE`, it
+  has an `exp` that has not passed and no `nbf` in the future (60 seconds of
+  clock skew allowed).
+
+The keys come from the issuer's discovery document,
+`<JWT_ISSUER>/.well-known/openid-configuration` (its `jwks_uri`), or from
+`JWT_JWKS_URL` when set. The document must name `JWT_ISSUER` as its issuer,
+exactly, trailing `/` included. The registry fetches the keys at startup,
+again after an hour, and when a token names a key it does not hold (a key
+rotation), at most once every 30 seconds. Redirects are not followed. If the
+keys cannot be fetched, the last keys fetched stay in use; until a first fetch
+succeeds, queries with a token are answered `503`.
+
+A missing token is answered `401` with `WWW-Authenticate: Bearer`, and a token
+that is refused for any reason `401` with `Bearer error="invalid_token"`. Both
+carry the same problem document, so callers cannot tell which check failed;
+the reason is logged at `debug`. The registry does not check the token's
+subject against the mediator's allow list: which callers get a token for
+`JWT_AUDIENCE` is the issuer's decision.
+
+`JWT_ISSUER` without `JWT_AUDIENCE` stops startup, since any token the issuer
+minted for another service would otherwise be accepted. On a public registry
+the `JWT_*` variables have no effect, and startup logs a warning if they are
+set. `ACL_MODE` is read for REST even with `ENABLE_DIDCOMM=false`, so a
+REST-only registry can be private too.
+
+A browser page calling a private registry must be on an origin listed in
+`CORS_ALLOWED_ORIGINS`: browsers do not count `Authorization` among the
+headers `*` allows.
 
 After successful setup, it displays the command to run the Trust Registry.
 
@@ -660,7 +720,13 @@ document saying why) rather than replies with an empty `issuer` and no proof,
 and `/.well-known/did.json` answers `404` unless the host sets
 `didcomm_config.did_document`. The TRQP endpoints work either way.
 
-The routes are unauthenticated. `router()` applies the request body limit
+The query routes answer anyone unless the host sets
+`server_config.query_access`: `QueryAccess::Refused`, or
+`QueryAccess::BearerJwt(JwtQueryAuth { issuer, audience, jwks_url })` for the
+bearer-token check of [private mode](#rest-queries-in-private-mode). The
+default is `Public` whatever `didcomm_config.acl_mode` says, and a registry
+built with DIDComm enabled, `ExplicitAllow` and public queries logs a warning.
+`router()` applies the request body limit
 (`server_config.http_limits.max_body_bytes`); the host must bound request time,
 requests in flight and connections itself, as the standalone service does
 (`trust_registry::http::limits` has the pieces it uses).
@@ -1391,7 +1457,10 @@ none of these variables reach it.
 | Variable | Description | Required / default |
 | -------- | ----------- | ------------------ |
 | `LISTEN_ADDRESS` | Socket address the REST/TRQP HTTP server (and `/health`) binds to. Ignored when `ENABLE_REST=false`. | default: `0.0.0.0:3232` |
-| `CORS_ALLOWED_ORIGINS` | Origins allowed to call the HTTP API from a browser: a comma-separated list of origins exactly as browsers send them (`https://app.example.com`, `http://localhost:3000`; no path or trailing `/`), or `*` for any origin. Unset or empty: no cross-origin access (same-origin only). An entry that is not an origin stops startup. With a list, `GET`, `POST` and `OPTIONS` and the `content-type` header are allowed. | default: none (same-origin only) |
+| `CORS_ALLOWED_ORIGINS` | Origins allowed to call the HTTP API from a browser: a comma-separated list of origins exactly as browsers send them (`https://app.example.com`, `http://localhost:3000`; no path or trailing `/`), or `*` for any origin. Unset or empty: no cross-origin access (same-origin only). An entry that is not an origin stops startup. With a list, `GET`, `POST` and `OPTIONS` and the `content-type` and `authorization` headers are allowed. | default: none (same-origin only) |
+| `JWT_ISSUER` | With `ACL_MODE=ExplicitAllow`, the OpenID Connect issuer whose bearer JWTs admit a caller to the REST query routes; unset, a private registry refuses every REST query (`403`). Must equal the tokens' `iss` exactly; an `https` URL (`http` only on a loopback host) with no query or fragment. No effect on a public registry. See [REST queries in private mode](#rest-queries-in-private-mode). | default: unset |
+| `JWT_AUDIENCE` | The value a token's `aud` must contain. | **Required** with `JWT_ISSUER` on a private registry |
+| `JWT_JWKS_URL` | Where to fetch the issuer's signing keys (a JWKS), instead of its discovery document's `jwks_uri`. `https` (`http` only on a loopback host). | default: discovered from `JWT_ISSUER` |
 | `TR_CAPABILITY_STATE` | File capability enablement state is persisted in, with the CSV, in-memory and fjall backends (one process; never share it between two). With Redis or DynamoDB the state is kept in the record backend instead, and this file, if present, is merged into the shared state (adding only enablements it has never held) and then renamed to `<file>.imported`. Relative paths are relative to the working directory. | default: `./.trust-registry/capabilities.json` |
 | `TR_CAPABILITY_REFRESH_SECS` | With Redis or DynamoDB, how often each replica re-reads the shared capability state in the background, so its dispatcher handles converge on other replicas' changes. Capability tasks re-read it before they are authorised whatever this is. A positive whole number. | default: `5` |
 | `TR_HTTP_REQUEST_TIMEOUT_SECS` | The longest an HTTP request body may take to arrive (else `408`), and then the longest its answer may take (else `503` with `Retry-After`). | default: `10` |
@@ -1424,7 +1493,7 @@ none of these variables reach it.
 #### DIDComm, TSP and the registry's DID
 
 Read only when `ENABLE_DIDCOMM=true` (the default), except the three
-`ENABLE_*` flags, which are always read.
+`ENABLE_*` flags and `ACL_MODE`, which are always read.
 
 | Variable | Description | Required / default |
 | -------- | ----------- | ------------------ |
@@ -1437,7 +1506,7 @@ Read only when `ENABLE_DIDCOMM=true` (the default), except the three
 | `TR_PUBLIC_URL` | Externally reachable base URL of the REST/TRQP surface (e.g. `https://registry.example.org`). When set, the generated DID document advertises a `TRQPRest` service entry so peers can discover the REST endpoint by resolving the registry's DID. Must be `https://` (loopback `http://` allowed for local dev). Unset ⇒ REST is still served, but not advertised. | default: unset |
 | `ADMIN_DIDS` | Comma-separated DIDs that may send record-mutating Trust Tasks. Empty entries are ignored. Unset or empty: no admin (a warning is logged). | default: none |
 | `ADMIN_AUTHORITIES` | JSON object mapping an admin DID to the authority DIDs it may write records under **in addition to its own DID**, e.g. `{"did:web:ops.example": ["did:web:a.example", "did:web:b.example"]}`. Every key must be in `ADMIN_DIDS`; a malformed value stops startup. Unset ⇒ each admin writes only under its own DID. List the registry's own DID for an admin to let it rotate the registry's DID and enable or disable capabilities that have no authority. | default: none |
-| `ACL_MODE` | Mediator ACL mode: `ExplicitDeny` (public) or `ExplicitAllow` (private). Matched case-insensitively; any other value stops startup. | default: `ExplicitDeny` |
+| `ACL_MODE` | Who may query the registry: `ExplicitDeny` (public) or `ExplicitAllow` (private). Set as the registry's ACL mode at the mediator for DIDComm and TSP; on a private registry REST queries need a bearer JWT from `JWT_ISSUER`, or are refused without one (see [REST queries in private mode](#rest-queries-in-private-mode)). Matched case-insensitively; any other value stops startup. | default: `ExplicitDeny` |
 | `AUDIT_LOG_FORMAT` | Audit log format: `json` or `text` (`audit.<key>="<escaped value>"` pairs). Any other value stops startup. With DIDComm disabled the format is `json`. | default: `json` |
 | `DID_CHECK_MAX_ATTEMPTS` | For a `did:web` registry, how many times its DID document URL is fetched before the listener starts; if none succeeds the listener does not start. A positive whole number. | default: `10` |
 | `DID_CHECK_INITIAL_DELAY_SECS` | First delay between those checks, doubling each time. A positive whole number. | default: `2` |
