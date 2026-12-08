@@ -52,6 +52,18 @@ pub static MALLOC_CONF: &[u8; 63] =
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `trust-registry --version` / `-V` prints the version and exits without
+    // starting the server. Same output as clap's `version` attribute on the
+    // setup binaries; done by hand because the service takes no other
+    // arguments (its configuration is the environment) and the `standalone`
+    // build does not pull in clap.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--version" || a == "-V")
+    {
+        println!("trust-registry {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     // `trust-registry setup …` provisions the registry at a VTA and exits;
     // anything else runs the service.
     #[cfg(feature = "vta")]
