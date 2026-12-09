@@ -74,21 +74,6 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `http::error::AppError` is now `#[non_exhaustive]` and has three new
   variants: `Unauthorized`, `Forbidden` and `ServiceUnavailable`.
 
-### Added
-
-- **A `did:webvh` DID as the issuer of REST bearer tokens.** On a private
-  registry, `JWT_ISSUER` may be a `did:webvh` DID instead of an OpenID Connect
-  issuer. A token must then carry that DID as `iss`, have `typ` `at+jwt`, and
-  name in `kid` one of the keys its DID document lists under `assertionMethod`
-  (Ed25519, P-256 or P-384; `EdDSA`, `ES256` or `ES384` to match). Only the
-  configured DID is resolved, with its log verified, and it must be on a
-  public host. Its keys are kept and refreshed as a JWKS is: while the DID's
-  host cannot be reached the keys resolved before stay in use (up to 24 hours;
-  `503` before any resolved), and a DID that no longer resolves (not found,
-  deactivated, a log that does not verify, twice in a row) refuses every
-  token. See [A
-  did:webvh issuer](README.md#a-didwebvh-issuer).
-
 ### Security
 
 - **curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).** The lock moves from 5.0.0,

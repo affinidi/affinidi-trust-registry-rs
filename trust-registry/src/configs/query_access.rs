@@ -8,12 +8,7 @@
 //! asks the caller for a bearer JWT from an issuer the operator trusts
 //! (`JWT_ISSUER`, and `JWT_AUDIENCE` when set), or, with no issuer, refuses
 //! every REST query. A public registry (`ExplicitDeny`) answers them as before.
-//!
-//! The issuer is an OpenID Connect issuer, whose keys are its published JWKS,
-//! or a `did:webvh` DID, whose keys are the `assertionMethod` keys of its DID
-//! document.
 
-use affinidi_tdk::did_common::{DID, DIDMethod};
 use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
 use tracing::warn;
 
@@ -39,12 +34,9 @@ pub enum QueryAccess {
 
 /// The tokens a private registry accepts on its REST query routes.
 ///
-/// For an OpenID Connect issuer, the signing keys are its published JWKS:
-/// from `jwks_url` when it is set, otherwise from the issuer's discovery
-/// document (`<issuer>/.well-known/openid-configuration`, its `jwks_uri`).
-/// For a `did:webvh` issuer, they are the keys its DID document lists under
-/// `assertionMethod`; a token names one in `kid` (`<did>#<key>` or `#<key>`)
-/// and has `typ` `at+jwt`.
+/// The signing keys are the issuer's published JWKS: from `jwks_url` when it
+/// is set, otherwise from the issuer's OpenID Connect discovery document
+/// (`<issuer>/.well-known/openid-configuration`, its `jwks_uri`).
 ///
 /// ```
 /// use trust_registry::configs::{JwtQueryAuth, QueryAccess};
@@ -58,15 +50,13 @@ pub enum QueryAccess {
 #[non_exhaustive]
 pub struct JwtQueryAuth {
     /// The token's `iss`, exactly. An `https` URL (`http` only on a loopback
-    /// host, for local testing) with no query or fragment, or a `did:webvh`
-    /// DID (not a DID URL).
+    /// host, for local testing), with no query or fragment.
     pub issuer: String,
     /// The token's `aud` must contain this value. When unset, `aud` is not
     /// checked, so a token the issuer minted for any other service is
     /// accepted here too; the registry warns about that at startup.
     pub audience: Option<String>,
-    /// Where to fetch the signing keys, instead of discovering them. Not
-    /// with a DID issuer, whose keys are in its DID document.
+    /// Where to fetch the signing keys, instead of discovering them.
     pub jwks_url: Option<String>,
 }
 
@@ -98,23 +88,12 @@ impl JwtQueryAuth {
     /// every query later. Also run when the registry is built, so a host that
     /// builds this directly gets the same checks.
     pub fn validate(&self) -> Result<(), String> {
-        if self.issuer_did().is_some() {
-            check_issuer_did(&self.issuer)?;
-            if self.jwks_url.is_some() {
-                return Err(
-                    "JWT_JWKS_URL cannot be used with a DID JWT_ISSUER: its keys are the ones \
-                     its DID document lists"
-                        .to_string(),
-                );
-            }
-        } else {
-            let issuer = check_endpoint("JWT_ISSUER", &self.issuer)?;
-            if issuer.query().is_some() || issuer.fragment().is_some() {
-                return Err(format!(
-                    "JWT_ISSUER must not have a query or fragment (got '{}')",
-                    self.issuer
-                ));
-            }
+        let issuer = check_endpoint("JWT_ISSUER", &self.issuer)?;
+        if issuer.query().is_some() || issuer.fragment().is_some() {
+            return Err(format!(
+                "JWT_ISSUER must not have a query or fragment (got '{}')",
+                self.issuer
+            ));
         }
         if self
             .audience
@@ -129,15 +108,6 @@ impl JwtQueryAuth {
         Ok(())
     }
 
-    /// The issuer's DID: `Some` when the issuer starts with `did:`.
-    /// [`validate`](Self::validate) refuses any DID that is not a `did:webvh`
-    /// DID.
-    pub(crate) fn issuer_did(&self) -> Option<&str> {
-        self.issuer
-            .starts_with("did:")
-            .then_some(self.issuer.as_str())
-    }
-
     /// The OpenID Connect discovery document's URL (OpenID Connect Discovery
     /// 1.0, section 4): the issuer, without a trailing `/`, followed by
     /// `/.well-known/openid-configuration`.
@@ -147,68 +117,6 @@ impl JwtQueryAuth {
             self.issuer.trim_end_matches('/')
         )
     }
-}
-
-/// Check that `did` is a `did:webvh` DID the registry can take keys from: a
-/// DID with its SCID and host, and no path, query or fragment (a DID, not a
-/// DID URL).
-fn check_issuer_did(did: &str) -> Result<(), String> {
-    let parsed: DID = did
-        .parse()
-        .map_err(|e| format!("JWT_ISSUER is not a valid DID (got '{did}': {e})"))?;
-    match parsed.method_ref() {
-        DIDMethod::Webvh { scid, domain, .. } if !scid.is_empty() && !domain.is_empty() => {}
-        DIDMethod::Webvh { .. } => {
-            return Err(format!(
-                "JWT_ISSUER must name the did:webvh SCID and host (got '{did}')"
-            ));
-        }
-        _ => {
-            return Err(format!(
-                "JWT_ISSUER: only did:webvh DIDs can issue tokens (got '{did}')"
-            ));
-        }
-    }
-    if parsed.path_ref().is_some()
-        || parsed.query_ref().is_some()
-        || parsed.fragment_ref().is_some()
-    {
-        return Err(format!(
-            "JWT_ISSUER must be a DID, without a path, query or fragment (got '{did}')"
-        ));
-    }
-    if let DIDMethod::Webvh { domain, .. } = parsed.method_ref()
-        && !is_public_host_name(domain)
-    {
-        return Err(format!(
-            "JWT_ISSUER must name a public host: a did:webvh on an IP address, a single-label \
-             name, or a localhost, .local, .internal or home.arpa name is not accepted \
-             (got '{did}')"
-        ));
-    }
-    Ok(())
-}
-
-/// Whether `domain`, the host part of a did:webvh (with its port, if any, as
-/// `%3A<port>`), is a public host name: not an IP literal, not a single
-/// label, and not under `localhost`, `local`, `internal` or `home.arpa`. The
-/// names are the ones didwebvh-rs's host policy refuses before sending any
-/// request (`host_policy::name_is_blocked`), so a DID on one could never
-/// resolve; an IP literal is refused here so the issuer is a name whose
-/// certificate the resolver checks.
-fn is_public_host_name(domain: &str) -> bool {
-    let domain = domain.to_ascii_lowercase();
-    let host = domain
-        .split(['%', ':'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('.');
-    if host.parse::<std::net::IpAddr>().is_ok() || !host.contains('.') {
-        return false;
-    }
-    !["localhost", "local", "internal", "home.arpa"]
-        .iter()
-        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
 
 /// Parse `value` as an endpoint the registry fetches keys from or trusts
@@ -247,8 +155,6 @@ pub(crate) fn check_endpoint(name: &str, value: &str) -> Result<url::Url, String
 /// | `ExplicitDeny`  | any          | answered for anyone, as before (warns if set) |
 /// | `ExplicitAllow` | unset        | refused (`403`)                              |
 /// | `ExplicitAllow` | set          | need a bearer JWT (`aud` checked when `JWT_AUDIENCE` is set) |
-///
-/// `JWT_ISSUER` is an OpenID Connect issuer URL or a `did:webvh` DID.
 pub(crate) fn parse_query_access(
     acl_mode: &AccessListModeType,
     issuer: Option<&str>,
@@ -420,73 +326,6 @@ mod tests {
                 "{issuer}"
             );
         }
-    }
-
-    const DID_ISSUER: &str =
-        "did:webvh:QmdmPkUdYzbr9txmx8gM2rsHPgr5L6m3gHjJGAf4vUFoGE:issuer.example";
-
-    #[test]
-    fn a_did_webvh_issuer_is_accepted() {
-        for did in [
-            DID_ISSUER.to_string(),
-            format!("{DID_ISSUER}:dids:registry"),
-            "did:webvh:QmScid:issuer.example%3A8443".to_string(),
-        ] {
-            let access = private(Some(&did), Some("registry"), None).expect(&did);
-            let QueryAccess::BearerJwt(auth) = access else {
-                panic!("{did}: {access:?}");
-            };
-            assert_eq!(auth.issuer_did(), Some(did.as_str()));
-        }
-        // An OpenID Connect issuer is not a DID.
-        assert_eq!(JwtQueryAuth::new(ISSUER).issuer_did(), None);
-    }
-
-    #[test]
-    fn a_did_issuer_must_be_a_did_webvh_and_not_a_did_url() {
-        for did in [
-            "did:web:issuer.example",
-            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
-            "did:webvh:QmScid",
-            "did:webvh::issuer.example",
-            "did:",
-            &format!("{DID_ISSUER}#key-1"),
-            &format!("{DID_ISSUER}?versionId=1"),
-            &format!("{DID_ISSUER}/path"),
-        ] {
-            let err = private(Some(did), Some("registry"), None).expect_err(did);
-            assert!(err.contains("JWT_ISSUER"), "{did}: {err}");
-        }
-    }
-
-    #[test]
-    fn a_did_issuer_must_name_a_public_host() {
-        for did in [
-            "did:webvh:QmScid:localhost",
-            "did:webvh:QmScid:localhost%3A8000",
-            "did:webvh:QmScid:LOCALHOST.",
-            "did:webvh:QmScid:svc.localhost",
-            "did:webvh:QmScid:registry.local",
-            "did:webvh:QmScid:api.internal",
-            "did:webvh:QmScid:home.arpa",
-            "did:webvh:QmScid:registry",
-            "did:webvh:QmScid:127.0.0.1",
-            "did:webvh:QmScid:203.0.113.7%3A8443",
-        ] {
-            let err = private(Some(did), Some("registry"), None).expect_err(did);
-            assert!(err.contains("JWT_ISSUER"), "{did}: {err}");
-        }
-    }
-
-    #[test]
-    fn a_did_issuer_takes_no_jwks_url() {
-        let err = private(
-            Some(DID_ISSUER),
-            Some("registry"),
-            Some("https://keys.example.com/jwks"),
-        )
-        .expect_err("keys come from the DID document");
-        assert!(err.contains("JWT_JWKS_URL"), "{err}");
     }
 
     #[test]
