@@ -312,9 +312,8 @@ fn log_task_exit(name: &str, result: &TaskResult) {
 /// a host may build `ServerConfig` itself):
 ///
 /// - empty: no layer. Browsers then allow same-origin requests only.
-/// - `["*"]`: any origin, method and header. Browsers do not count
-///   `Authorization` among the headers `*` allows, so a page calling a
-///   private registry with a bearer token needs its origin listed.
+/// - `["*"]`: any origin, method and header. Refused on a registry whose
+///   REST queries need a bearer token: list the origins instead.
 /// - origins: those origins, `GET`/`POST`/`OPTIONS` and the `content-type`
 ///   and `authorization` headers (the bearer token of a private registry),
 ///   which is all the registry's routes take.
@@ -376,11 +375,13 @@ fn build_router(registry: &crate::TrustRegistry) -> Result<Router, BoxError> {
             crate::configs::QueryAccess::BearerJwt(_)
         )
     {
-        warn!(
+        // A wildcard on authenticated routes is refused rather than warned
+        // about: it would never work for a page (browsers do not send
+        // `Authorization` under it) and only widens what the routes expose.
+        return Err(BoxError::from(
             "CORS_ALLOWED_ORIGINS=* on a registry whose REST queries need a bearer token: \
-             browsers do not send Authorization under a wildcard, so no page can query it. \
-             List the origins instead"
-        );
+             list the origins that may query it instead",
+        ));
     }
     let routes = registry
         .health_router()

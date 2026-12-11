@@ -59,6 +59,13 @@ const ALLOWED_ALGORITHMS: [Algorithm; 9] = [
     Algorithm::EdDSA,
 ];
 
+/// The `typ` header values a token may carry, compared case-insensitively
+/// (RFC 7515 section 4.1.9: `application/` may be left out). Explicit typing
+/// (RFC 8725 section 3.11) keeps a JWT the issuer minted for another purpose,
+/// such as a logout token or a DPoP proof, from passing as an access token.
+/// No `typ` at all is accepted, as most issuers send none or `JWT`.
+const ALLOWED_TYPES: [&str; 3] = ["jwt", "at+jwt", "application/at+jwt"];
+
 /// The largest discovery or JWKS document read. Real ones are a few KiB; the
 /// bound keeps a misbehaving endpoint from filling memory.
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -257,6 +264,13 @@ impl JwtVerifier {
                 header.alg
             )));
         }
+        if let Some(typ) = header.typ.as_deref()
+            && !ALLOWED_TYPES.iter().any(|t| typ.eq_ignore_ascii_case(t))
+        {
+            return Err(Refusal::Invalid(format!(
+                "token type {typ:?} is not accepted"
+            )));
+        }
         let key = self
             .keys
             .decoding_key(header.kid.as_deref(), header.alg)
@@ -351,20 +365,32 @@ impl PublishedKeys {
         kid: Option<&str>,
         alg: Algorithm,
     ) -> Result<DecodingKey, Refusal> {
-        if let Some((keys, age)) = self.usable()
-            && let Some(key) = select(&keys, kid, alg)
+        let held = self.usable();
+        if let Some((keys, age)) = &held
+            && let Some(key) = select(keys, kid, alg)
         {
-            if age >= self.timing.max_age {
+            if *age >= self.timing.max_age {
                 // Due for a fetch: answer from the keys held and fetch in the
                 // background, so this request does not wait for the issuer.
                 drop(self.spawn_refresh());
             }
             return Ok(key.key.clone());
         }
-        // Not among the keys held: a key the issuer rotated in, or no keys
-        // yet. Fetch them, or wait for the fetch under way, at most once per
-        // `min_refresh`.
-        self.refresh().await;
+        if held.is_some() {
+            // Keys are held and none fits: a key the issuer rotated in, or a
+            // made-up key id. Fetch, at most once per `min_refresh`, and wait
+            // only for a fetch this request started. Waiting on one already
+            // under way would let anyone sending made-up key ids hold request
+            // slots for as long as the issuer is slow to answer.
+            if let Some(fetch) = self.spawn_refresh() {
+                // A panic in the fetch is logged by the runtime.
+                drop(fetch.await);
+            }
+        } else {
+            // No keys yet, or too old to use: nothing can be checked without
+            // a fetch, so wait for one, or for the one under way.
+            self.refresh().await;
+        }
         let Some((keys, _)) = self.usable() else {
             return Err(Refusal::KeysUnavailable);
         };
@@ -624,21 +650,28 @@ fn is_signing_key(jwk: &Jwk) -> bool {
 }
 
 /// The key among `keys` that verifies `alg` and has the id `kid`. A token
-/// without a `kid` is matched only when exactly one key fits, never by trying
-/// each in turn.
+/// without a `kid`, or naming one no key has, is matched only to the single
+/// key that fits and publishes no `kid` of its own (some issuers publish one
+/// key without an id and still name one in their tokens), never by trying
+/// each key in turn.
 fn select<'k>(
     keys: &'k [PublishedKey],
     kid: Option<&str>,
     alg: Algorithm,
 ) -> Option<&'k PublishedKey> {
-    let mut fits = keys.iter().filter(|key| key.algorithms.contains(&alg));
+    let fits = || keys.iter().filter(move |key| key.algorithms.contains(&alg));
     match kid {
-        Some(kid) => fits.find(|key| key.kid.as_deref() == Some(kid)),
-        None => {
-            let only = fits.next()?;
-            fits.next().is_none().then_some(only)
-        }
+        Some(kid) => fits()
+            .find(|key| key.kid.as_deref() == Some(kid))
+            .or_else(|| single(fits().filter(|key| key.kid.is_none()))),
+        None => single(fits()),
     }
+}
+
+/// The one item of `items`, if there is exactly one.
+fn single<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let only = items.next()?;
+    items.next().is_none().then_some(only)
 }
 
 /// Whether `jwk` can verify `alg`: the key type and curve match it, and a key
@@ -1457,6 +1490,8 @@ mod tests {
                 .with_audience(AUDIENCE)
                 .with_jwks_url("http://keys.example.com"),
             JwtQueryAuth::new("https://login.example.com").with_audience(" "),
+            JwtQueryAuth::new("https://login.example.com").with_audience("trust-registry "),
+            JwtQueryAuth::new(" https://login.example.com").with_audience(AUDIENCE),
             JwtQueryAuth::new("https://login.example.com"),
         ] {
             let built = TrustRegistry::builder(config(QueryAccess::BearerJwt(auth.clone())))
@@ -1746,5 +1781,73 @@ mod tests {
         assert!(select(&keys, Some("c"), Algorithm::EdDSA).is_none());
         assert!(select(&keys, Some("a"), Algorithm::ES256).is_none());
         assert!(select(&keys, None, Algorithm::EdDSA).is_none(), "two fit");
+    }
+
+    #[test]
+    fn a_key_id_falls_back_only_to_a_single_key_without_one() {
+        let unnamed = || {
+            let mut jwk = SigningKey::ed25519("x").jwk;
+            jwk.as_object_mut().expect("object").remove("kid");
+            PublishedKey::from_jwk(&parse(jwk)).expect("usable")
+        };
+        let named =
+            || PublishedKey::from_jwk(&parse(SigningKey::ed25519("a").jwk)).expect("usable");
+
+        let keys = vec![unnamed()];
+        assert!(select(&keys, Some("1"), Algorithm::EdDSA).is_some());
+        assert!(select(&keys, Some("1"), Algorithm::ES256).is_none());
+        // A named key still wins, and its id is not borrowed by another.
+        let keys = vec![named(), unnamed()];
+        let key = select(&keys, Some("a"), Algorithm::EdDSA).expect("selected");
+        assert_eq!(key.kid.as_deref(), Some("a"));
+        assert!(select(&keys, Some("b"), Algorithm::EdDSA).is_some_and(|k| k.kid.is_none()));
+        // Two unnamed keys: no guessing.
+        let keys = vec![unnamed(), unnamed()];
+        assert!(select(&keys, Some("1"), Algorithm::EdDSA).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_token_of_another_type_is_refused() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let verifier = verifier(issuer.auth(), Duration::ZERO);
+        let typed = |typ: &str| {
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("ed-1".into());
+            header.typ = Some(typ.into());
+            ed.sign_with(&header, &issuer.claims())
+        };
+        for typ in ["JWT", "at+jwt", "application/at+JWT"] {
+            assert_eq!(verifier.verify(&typed(typ)).await, Ok(()), "{typ}");
+        }
+        for typ in ["logout+jwt", "dpop+jwt", "secevent+jwt"] {
+            assert!(
+                matches!(verifier.verify(&typed(typ)).await, Err(Refusal::Invalid(_))),
+                "{typ}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_made_up_key_id_does_not_wait_on_a_fetch_under_way() {
+        let ed = SigningKey::ed25519("ed-1");
+        let issuer = Issuer::start(&[&ed]).await;
+        let verifier = verifier(issuer.auth(), Duration::ZERO);
+        assert_eq!(verifier.verify(&ed.sign(&issuer.claims())).await, Ok(()));
+
+        issuer.answer(Jwks::Slow(Duration::from_secs(2)));
+        let made_up = SigningKey::ed25519("made-up").sign(&issuer.claims());
+        // The first starts a fetch and waits for it; while it runs, the next
+        // is answered at once from the keys held.
+        let first = verifier.verify(&made_up);
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::timeout(Duration::from_millis(500), verifier.verify(&made_up)).await
+        };
+        let (_, second) = tokio::join!(first, second);
+        assert!(
+            matches!(second, Ok(Err(Refusal::Invalid(_)))),
+            "answered without waiting: {second:?}"
+        );
     }
 }

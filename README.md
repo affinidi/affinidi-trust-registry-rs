@@ -303,7 +303,10 @@ the issuer with the client-credentials grant. The token is accepted when:
 
 - it is signed with one of the issuer's published keys (RSA, ECDSA P-256 or
   P-384, or Ed25519; HMAC and `none` are refused), and its header names that
-  key's `kid` (or the issuer publishes only one key of its type);
+  key's `kid` (or names none, or one no key has, and the issuer publishes
+  exactly one key of its type without a `kid`);
+- its header has no `typ`, or `JWT` or `at+jwt`: another type (a logout
+  token, a DPoP proof) is refused;
 - its `iss` is exactly `JWT_ISSUER`, its `aud` contains `JWT_AUDIENCE`, it
   has an `exp` that has not passed and no `nbf` in the future (60 seconds of
   clock skew allowed).
@@ -313,6 +316,14 @@ start, since any unexpired token the issuer signs, including one it minted for
 another service, would be accepted. The registry does not check the token's
 subject or scopes: which callers get a token for `JWT_AUDIENCE` is the
 issuer's decision, so restrict it at the issuer (last column below).
+
+An OpenID Connect ID token carries the client it was issued to in its `aud`,
+and most issuers type it `JWT`, as they do access tokens. So when
+`JWT_AUDIENCE` is a client ID, make sure no one can sign in to that client
+interactively: a user who could would get an ID token the registry accepts.
+The registry's own client should have no redirect URIs and no interactive
+flow (Keycloak: Standard flow off; Entra ID: no redirect URIs on the
+registry's app registration).
 
 Common issuers:
 
@@ -329,7 +340,9 @@ exactly, trailing `/` included, and a discovered `jwks_uri` must be `https`.
 Redirects are not followed, and a document over 64 KiB is refused. The
 registry fetches the keys at startup, again in the background at the first
 query after an hour, and when a token names a key it does not hold (a key
-rotation), at most once every 30 seconds. If a fetch fails, the keys fetched
+rotation), at most once every 30 seconds; only the query that started that
+fetch waits for it, and others naming an unknown key are refused at once
+while it runs. If a fetch fails, the keys fetched
 before stay in use, for up to 24 hours; after that, or until a first fetch
 succeeds, queries with a token are answered `503` with `Retry-After: 30`.
 
@@ -348,6 +361,10 @@ why (wrong `iss` or `aud`, expired, unknown `kid`).
 
 On a public registry the `JWT_*` variables have no effect, and startup logs a
 warning if they are set. With `ENABLE_REST=false` they are not used either.
+A registry whose REST queries need a token does not start with
+`CORS_ALLOWED_ORIGINS=*`: list the origins of the pages that query it.
+`JWT_*` values are compared exactly, so leading or trailing whitespace in one
+a host sets itself stops the build.
 
 A browser page calling a private registry must be on an origin listed in
 `CORS_ALLOWED_ORIGINS`: browsers do not count `Authorization` among the

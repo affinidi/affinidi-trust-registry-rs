@@ -6,7 +6,8 @@
 //! not go through the mediator, so a private registry (`ExplicitAllow`) must
 //! not answer them for anyone who can reach the port. A private registry either
 //! asks the caller for a bearer JWT from an issuer the operator trusts
-//! (`JWT_ISSUER`, and `JWT_AUDIENCE` when set), or, with no issuer, refuses
+//! (`JWT_ISSUER`, for the audience `JWT_AUDIENCE`, which is then required),
+//! or, with no issuer, refuses
 //! every REST query. A public registry (`ExplicitDeny`) answers them as before.
 
 use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
@@ -26,9 +27,9 @@ pub enum QueryAccess {
     /// No one: a private registry with no way to authenticate a REST caller.
     /// The routes answer `403`.
     Refused,
-    /// Callers that present a bearer JWT issued by this issuer (for this
-    /// audience, when one is set). Anything else is answered `401`, or `503`
-    /// while the issuer's keys cannot be had.
+    /// Callers that present a bearer JWT issued by this issuer for this
+    /// audience (required). Anything else is answered `401`, or `503` while
+    /// the issuer's keys cannot be had.
     BearerJwt(JwtQueryAuth),
 }
 
@@ -89,6 +90,22 @@ impl JwtQueryAuth {
     /// every query later. Also run when the registry is built, so a host that
     /// builds this directly gets the same checks.
     pub fn validate(&self) -> Result<(), String> {
+        // Tokens and discovery documents are compared with these values
+        // exactly, so one with stray whitespace would pass here and match
+        // nothing later.
+        for (name, value) in [
+            ("JWT_ISSUER", Some(&self.issuer)),
+            ("JWT_AUDIENCE", self.audience.as_ref()),
+            ("JWT_JWKS_URL", self.jwks_url.as_ref()),
+        ] {
+            if let Some(value) = value
+                && value.trim() != value
+            {
+                return Err(format!(
+                    "{name} must not have leading or trailing whitespace (got {value:?})"
+                ));
+            }
+        }
         let issuer = check_endpoint("JWT_ISSUER", &self.issuer)?;
         if issuer.query().is_some() || issuer.fragment().is_some() {
             return Err(format!(
@@ -96,7 +113,7 @@ impl JwtQueryAuth {
                 self.issuer
             ));
         }
-        match self.audience.as_deref().map(str::trim) {
+        match self.audience.as_deref() {
             None => {
                 return Err(
                     "JWT_AUDIENCE must be set with JWT_ISSUER: without it, any token \

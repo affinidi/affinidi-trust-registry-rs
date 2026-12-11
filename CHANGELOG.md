@@ -75,6 +75,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   over DIDComm (`acl_mode` `ExplicitAllow`, the messaging SDK's default) with
   REST on and `query_access` left `Public` answers REST queries for anyone;
   `build()` logs a warning for it.
+  `ACL_MODE` is now read even with `ENABLE_DIDCOMM=false`: an invalid value,
+  ignored before, stops startup, and `ExplicitAllow` left in `.env` from an
+  earlier setup makes a REST-only registry refuse every query until
+  `JWT_ISSUER` is set or the mode is removed. `CORS_ALLOWED_ORIGINS=*` stops
+  startup when REST queries need a bearer token.
   `http::error::AppError` is now `#[non_exhaustive]` and has three new
   variants: `Unauthorized`, `Forbidden` and `ServiceUnavailable`.
 
