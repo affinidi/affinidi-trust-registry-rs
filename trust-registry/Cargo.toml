@@ -43,6 +43,7 @@ sha256.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
+jsonwebtoken.workspace = true
 
 # --- Optional backends -------------------------------------------------------
 # Everything below is gated by a feature so a host embedding the registry as a
@@ -115,6 +116,8 @@ trust-tasks-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Ed25519 keys for the bearer tokens the query-gate tests mint.
+aws-lc-rs.workspace = true
 # `provision_client::test_helpers`, for the `trust-registry setup` tests.
 vta-sdk = { workspace = true, features = ["provision-client", "test-support"] }
 serial_test.workspace = true

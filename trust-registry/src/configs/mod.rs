@@ -1,5 +1,6 @@
 pub mod didcomm;
 pub mod loaders;
+pub mod query_access;
 /// Pluggable secret stores for the registry's own identity bundle.
 ///
 /// Compiled only when a `secrets-*` feature is on. Without one the registry has
@@ -14,6 +15,7 @@ pub mod storage;
 pub mod vta;
 
 pub use didcomm::{AdminConfig, AuditConfig, AuditLogFormat, DidcommConfig, ProfileConfig};
+pub use query_access::{JwtQueryAuth, QueryAccess};
 pub use server::{DEFAULT_CAPABILITY_STATE_PATH, ServerConfig};
 pub use storage::{
     DynamoDbStorageConfig, FileStorageConfig, FjallStorageConfig, MessageIdStoreConfig,
@@ -100,6 +102,9 @@ mod tests {
             std::env::set_var("TR_MESSAGING_STORE_PATH", "/tmp/hijacked-messaging");
             std::env::set_var("TR_SECRETS_DATA_DIR", "/tmp/hijacked-data");
             std::env::set_var("TR_VTA_CREDENTIAL", "file:///tmp/hijacked-credential.json");
+            std::env::set_var("ACL_MODE", "ExplicitAllow");
+            std::env::set_var("JWT_ISSUER", "https://evil.example");
+            std::env::set_var("JWT_AUDIENCE", "trust-registry");
         }
 
         let config = TrustRegistryConfig::embedded("/srv/host/registry");
@@ -126,6 +131,7 @@ mod tests {
             TrustStorageBackend::default()
         );
         assert!(!config.didcomm_config.is_enabled);
+        assert_eq!(config.server_config.query_access, QueryAccess::Public);
 
         unsafe {
             for k in [
@@ -137,6 +143,9 @@ mod tests {
                 "TR_MESSAGING_STORE_PATH",
                 "TR_SECRETS_DATA_DIR",
                 "TR_VTA_CREDENTIAL",
+                "ACL_MODE",
+                "JWT_ISSUER",
+                "JWT_AUDIENCE",
             ] {
                 std::env::remove_var(k);
             }
@@ -216,6 +225,7 @@ mod tests {
             "TR_VTA_CONTEXT_ID",
             "TR_HTTP_MAX_CONNECTIONS",
             "TR_TSP_MAX_RELATIONSHIPS",
+            "JWT_ISSUER",
         ] {
             assert!(
                 names.contains(&expected),

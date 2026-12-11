@@ -74,6 +74,11 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tempfile = "3.27.0"
 serde = "1.0.229"
 thiserror = "2.0.21"
+# Bearer-token checks on a private registry's REST query routes. The aws-lc-rs
+# provider only, the one already in the graph (rustls, vti-common): enabling
+# `rust_crypto` as well would make jsonwebtoken panic at its first use, as it
+# cannot choose a provider when both are compiled in.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 serde_derive = { version = "1.0.229" }
 serde_json = { version = "1.0.154" }
 sha256 = "1.6.0"
@@ -120,6 +125,9 @@ redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
 tikv-jemallocator = "0.7"
 
 # Test dependencies
+# Signing keys for the bearer tokens the tests mint: the same provider
+# jsonwebtoken uses.
+aws-lc-rs = "1.19.0"
 reqwest = { version = "0.13.5", features = ["json"] }
 serial_test = "4.0.1"
 tower = { version = "0.5.3", features = ["util"] }

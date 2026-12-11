@@ -86,6 +86,9 @@ where
     /// [`TrustRegistry::query_task_handler`], so its replay record and reply
     /// signer are built once rather than per request.
     pub(crate) query_tasks: trust_tasks::TaskHandler,
+    /// Who may ask the query routes, built once from
+    /// `server_config.query_access` (it holds the bearer-token key cache).
+    pub(crate) query_gate: Arc<http::query_auth::QueryGate>,
 }
 
 impl<R: TrustRecordRepository + ?Sized> fmt::Debug for SharedData<R> {
@@ -105,6 +108,7 @@ where
             config: self.config.clone(),
             repository: Arc::clone(&self.repository),
             query_tasks: self.query_tasks.clone(),
+            query_gate: Arc::clone(&self.query_gate),
         }
     }
 }

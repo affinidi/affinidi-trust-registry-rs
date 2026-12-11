@@ -312,9 +312,11 @@ fn log_task_exit(name: &str, result: &TaskResult) {
 /// a host may build `ServerConfig` itself):
 ///
 /// - empty: no layer. Browsers then allow same-origin requests only.
-/// - `["*"]`: any origin, method and header.
+/// - `["*"]`: any origin, method and header. Refused on a registry whose
+///   REST queries need a bearer token: list the origins instead.
 /// - origins: those origins, `GET`/`POST`/`OPTIONS` and the `content-type`
-///   header, which is all the registry's routes take.
+///   and `authorization` headers (the bearer token of a private registry),
+///   which is all the registry's routes take.
 fn build_cors_layer(allowed_origins: &[String]) -> Result<Option<CorsLayer>, BoxError> {
     crate::configs::server::validate_cors_origins(allowed_origins)
         .map_err(|e| format!("CORS_ALLOWED_ORIGINS: {e}"))?;
@@ -347,7 +349,10 @@ fn build_cors_layer(allowed_origins: &[String]) -> Result<Option<CorsLayer>, Box
                 axum::http::Method::POST,
                 axum::http::Method::OPTIONS,
             ])
-            .allow_headers([axum::http::header::CONTENT_TYPE]),
+            .allow_headers([
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::AUTHORIZATION,
+            ]),
     ))
 }
 
@@ -362,7 +367,22 @@ fn build_cors_layer(allowed_origins: &[String]) -> Result<Option<CorsLayer>, Box
 /// ([`crate::http::limits`]) and the CORS layer, all of which a host owns for
 /// itself.
 fn build_router(registry: &crate::TrustRegistry) -> Result<Router, BoxError> {
-    let cors = build_cors_layer(&registry.config.server_config.cors_allowed_origins)?;
+    let server_config = &registry.config.server_config;
+    let cors = build_cors_layer(&server_config.cors_allowed_origins)?;
+    if server_config.cors_allowed_origins == ["*"]
+        && matches!(
+            server_config.query_access,
+            crate::configs::QueryAccess::BearerJwt(_)
+        )
+    {
+        // A wildcard on authenticated routes is refused rather than warned
+        // about: it would never work for a page (browsers do not send
+        // `Authorization` under it) and only widens what the routes expose.
+        return Err(BoxError::from(
+            "CORS_ALLOWED_ORIGINS=* on a registry whose REST queries need a bearer token: \
+             list the origins that may query it instead",
+        ));
+    }
     let routes = registry
         .health_router()
         .merge(registry.probe_router())
@@ -815,6 +835,45 @@ mod tests {
             preflight(build_cors_layer(&list).unwrap(), "https://other.example").await,
             None
         );
+    }
+
+    /// A page on a listed origin can send the bearer token a private
+    /// registry asks for.
+    #[tokio::test]
+    async fn cors_list_allows_the_authorization_header() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let layer = build_cors_layer(&origins(&["https://app.example.com"]))
+            .unwrap()
+            .expect("a layer");
+        let router = Router::new()
+            .route("/x", axum::routing::post(|| async { "ok" }))
+            .layer(layer);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/x")
+                    .header("origin", "https://app.example.com")
+                    .header("access-control-request-method", "POST")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization,content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let allowed = response
+            .headers()
+            .get("access-control-allow-headers")
+            .map(|v| v.to_str().unwrap().to_ascii_lowercase())
+            .unwrap_or_default();
+        assert!(allowed.contains("authorization"), "{allowed}");
+        assert!(allowed.contains("content-type"), "{allowed}");
     }
 
     /// An entry that could never match is refused at startup, not dropped

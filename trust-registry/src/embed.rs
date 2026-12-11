@@ -63,14 +63,17 @@ use crate::capabilities::{
     CapabilityDefinition, CapabilitySet, CapabilityStateStore, DispatcherHandle,
     FileCapabilityStore, import_state_file,
 };
+use crate::configs::QueryAccess;
 use crate::configs::TrustRegistryConfig;
 use crate::dedup::{MemoryMessageIdStore, MessageIdStore};
 use crate::didcomm::listener::DidCommSource;
 use crate::health::{RegistryHealth, WriteStatus};
 use crate::http::application_routes;
+use crate::http::query_auth::QueryGate;
 use crate::storage::repository::{TrustRecordAdminRepository, TrustRecordRepository};
 use crate::trust_tasks::{ReplySigner, TaskHandler};
 use crate::{BoxError, SharedData, server::ServerHandle};
+use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
 
 /// A Trust Registry assembled but not yet serving.
 ///
@@ -94,6 +97,9 @@ pub struct TrustRegistry {
     /// The one read-only Trust Task handler, shared the same way by the HTTP
     /// surface and [`query_task_handler`](Self::query_task_handler).
     pub(crate) query_tasks: TaskHandler,
+    /// Who may ask the HTTP query routes; shared by every
+    /// [`router`](Self::router), with its bearer-token key cache.
+    pub(crate) query_gate: Arc<QueryGate>,
 }
 
 impl TrustRegistry {
@@ -128,12 +134,14 @@ impl TrustRegistry {
     ///   or fold [`health`](Self::health) into the host's own endpoint;
     /// - `/livez` and `/readyz` — available separately as
     ///   [`probe_router`](Self::probe_router);
-    /// - request time, concurrency and connection limits — every route here
-    ///   is unauthenticated, so a host exposing them must bound requests
-    ///   itself, as [`crate::http::limits`] does for the standalone service.
+    /// - request time, concurrency and connection limits — a host exposing
+    ///   these routes must bound requests itself, as [`crate::http::limits`]
+    ///   does for the standalone service.
     ///
     /// The request body limit (`server_config.http_limits.max_body_bytes`) is
-    /// applied to these routes.
+    /// applied to these routes, and the query routes are behind the gate
+    /// `server_config.query_access` configures: open, closed, or a bearer JWT
+    /// from a configured issuer. `/.well-known/did.json` is always open.
     ///
     /// Note `/.well-known/did.json` is only meaningful at the server root; a
     /// host nesting the registry under a prefix should serve the registry's DID
@@ -297,6 +305,7 @@ impl TrustRegistry {
             config: self.config.clone(),
             repository: self.repository.clone() as Arc<dyn TrustRecordRepository>,
             query_tasks: self.query_tasks.clone(),
+            query_gate: self.query_gate.clone(),
         }
     }
 
@@ -537,6 +546,36 @@ impl TrustRegistryBuilder {
             )
         })?;
 
+        // Before anything is spawned, so a bad bearer-token setting stops the
+        // build without leaving background tasks behind.
+        let query_access = &self.config.server_config.query_access;
+        if self.config.didcomm_config.is_enabled
+            && self.config.didcomm_config.acl_mode == AccessListModeType::ExplicitAllow
+            && self.config.didcomm_config.transport_flags.rest
+            && *query_access == QueryAccess::Public
+        {
+            // Only a host building the config itself gets here: the
+            // environment loader derives both from the same `ACL_MODE`. Not
+            // an error: `ExplicitAllow` is the messaging SDK's default, so a
+            // host that turns DIDComm on lands here without choosing it.
+            warn!(
+                "the registry is private over DIDComm (ACL_MODE ExplicitAllow) but answers \
+                 REST queries for anyone: set `server_config.query_access` to \
+                 `QueryAccess::Refused` or `QueryAccess::BearerJwt` to keep them private"
+            );
+        }
+        let query_gate = if self.config.didcomm_config.transport_flags.rest
+            || *query_access == QueryAccess::Public
+        {
+            QueryGate::new(query_access).await?
+        } else {
+            // REST is not served (`ENABLE_REST=false`): nothing to warn about
+            // or fetch keys for. Should a host mount the routes anyway, a
+            // private registry refuses them.
+            QueryGate::Closed
+        };
+        let query_gate = Arc::new(query_gate);
+
         let available = self
             .capabilities
             .map(Ok)
@@ -692,6 +731,7 @@ impl TrustRegistryBuilder {
             didcomm_source,
             tasks,
             query_tasks,
+            query_gate,
         })
     }
 }

@@ -60,6 +60,28 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `didcomm::handlers::trqp::QUERY_AUTHORIZATION_RESPONSE_MESSAGE_TYPE`,
   `TrustRecordQuery::from_ids`, `TrustRecord::with_recognized` and
   `ClaimToken::from_stored`.
+- **A private registry no longer answers REST queries for anyone** (see
+  Security). An operator running `ACL_MODE=ExplicitAllow` with REST on must
+  set `JWT_ISSUER` and `JWT_AUDIENCE` for REST callers to keep
+  being answered, and those callers must then send
+  `Authorization: Bearer <JWT>`; until then `POST /authorization`,
+  `POST /recognition` and `POST /trust-tasks` answer `403`. For an embedder,
+  `ServerConfig` has a new public field, `query_access` (default
+  `QueryAccess::Public`, so a registry built from
+  `TrustRegistryConfig::embedded` is unchanged), with the new types
+  `configs::QueryAccess` and `configs::JwtQueryAuth` (both
+  `#[non_exhaustive]`; build one with `JwtQueryAuth::new` and set its
+  audience with `with_audience`, which is required). A config that is private
+  over DIDComm (`acl_mode` `ExplicitAllow`, the messaging SDK's default) with
+  REST on and `query_access` left `Public` answers REST queries for anyone;
+  `build()` logs a warning for it.
+  `ACL_MODE` is now read even with `ENABLE_DIDCOMM=false`: an invalid value,
+  ignored before, stops startup, and `ExplicitAllow` left in `.env` from an
+  earlier setup makes a REST-only registry refuse every query until
+  `JWT_ISSUER` is set or the mode is removed. `CORS_ALLOWED_ORIGINS=*` stops
+  startup when REST queries need a bearer token.
+  `http::error::AppError` is now `#[non_exhaustive]` and has three new
+  variants: `Unauthorized`, `Forbidden` and `ServiceUnavailable`.
 
 ### Added
 
@@ -69,10 +91,31 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Security
 
+- **p521 0.14.1 (RUSTSEC-2026-0662).** The lock moves from 0.14.0, whose
+  prehash signing APIs can leak the private key, to the fixed release, with
+  ecdsa 0.17.1. serde moves from the yanked 1.0.229 to 1.0.230.
 - **curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).** The lock moves from 5.0.0,
   which `vta-sdk`, `ed25519-dalek`, `hpke` and `x25519-dalek` pull in, to the
   fixed release. pin-project-lite moves from the yanked 0.2.17 to 0.2.19.
   Both were failing the `audit` job on every branch.
+- **`ACL_MODE=ExplicitAllow` now protects the REST query routes, not only
+  DIDComm and TSP.** The mode was applied at the mediator only, so a private
+  registry still answered `POST /authorization`, `POST /recognition` and the
+  `POST /trust-tasks` queries for anyone who could reach its port. A private
+  registry now refuses them (`403`), or, with `JWT_ISSUER`, answers only
+  callers that send `Authorization: Bearer <JWT>`. The token must be signed by
+  one of the issuer's published keys (from its OpenID Connect discovery
+  document, or `JWT_JWKS_URL`), with an asymmetric algorithm only. It must
+  carry that `iss`, the `JWT_AUDIENCE` `aud` (required: an issuer without an
+  audience stops startup), an `exp` that has not passed and no `nbf` in
+  the future; anything else is answered `401`, and every token `503` while the
+  issuer's keys cannot be had (never fetched, or not for 24 hours). `ACL_MODE`
+  is read for this even with DIDComm off. A public registry (`ExplicitDeny`,
+  the default) answers REST queries as before. `/.well-known/did.json` and the
+  health endpoints stay public. With explicit `CORS_ALLOWED_ORIGINS`, browsers
+  may now send the `authorization` header. The README says which channels
+  `ACL_MODE` covers: [REST queries in private
+  mode](README.md#rest-queries-in-private-mode).
 
 ### Added
 
