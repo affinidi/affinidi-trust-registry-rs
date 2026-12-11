@@ -554,12 +554,14 @@ impl TrustRegistryBuilder {
             && *query_access == QueryAccess::Public
         {
             // Only a host building the config itself gets here: the
-            // environment loader derives both from the same `ACL_MODE`.
-            return Err(BoxError::from(
-                "the registry is private over DIDComm (ACL_MODE ExplicitAllow) but would answer \
+            // environment loader derives both from the same `ACL_MODE`. Not
+            // an error: `ExplicitAllow` is the messaging SDK's default, so a
+            // host that turns DIDComm on lands here without choosing it.
+            warn!(
+                "the registry is private over DIDComm (ACL_MODE ExplicitAllow) but answers \
                  REST queries for anyone: set `server_config.query_access` to \
-                 `QueryAccess::Refused` or `QueryAccess::BearerJwt`, or turn REST off",
-            ));
+                 `QueryAccess::Refused` or `QueryAccess::BearerJwt` to keep them private"
+            );
         }
         let query_gate = if self.config.didcomm_config.transport_flags.rest
             || *query_access == QueryAccess::Public

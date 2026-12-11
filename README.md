@@ -760,8 +760,10 @@ The query routes answer anyone unless the host sets
 JwtQueryAuth}`): `QueryAccess::Refused`, or
 `QueryAccess::BearerJwt(JwtQueryAuth::new(issuer).with_audience(audience))`
 for the bearer-token check of [private mode](#rest-queries-in-private-mode).
-The default is `Public` whatever `didcomm_config.acl_mode` says, and a registry
-built with DIDComm enabled, `ExplicitAllow` and public queries logs a warning.
+The default is `Public` whatever `didcomm_config.acl_mode` says. A registry
+built with DIDComm and REST enabled and `acl_mode` `ExplicitAllow` (the
+messaging SDK's default) is private over DIDComm but **public over REST** until
+the host sets `query_access`; `build()` logs a warning for that combination.
 With `BearerJwt`, `build()` checks the settings (a bad URL fails the build) and
 fetches the issuer's keys over HTTPS (up to 5 seconds per document); a failed
 fetch does not fail the build. The gate covers the routes `router()` serves:

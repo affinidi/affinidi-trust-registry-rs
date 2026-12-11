@@ -71,14 +71,18 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `TrustRegistryConfig::embedded` is unchanged), with the new types
   `configs::QueryAccess` and `configs::JwtQueryAuth` (both
   `#[non_exhaustive]`; build one with `JwtQueryAuth::new` and set its
-  audience with `with_audience`, which is required). `build()` refuses a
-  config that is private over DIDComm (`ACL_MODE` `ExplicitAllow`) with REST
-  on and `query_access` left `Public`.
+  audience with `with_audience`, which is required). A config that is private
+  over DIDComm (`acl_mode` `ExplicitAllow`, the messaging SDK's default) with
+  REST on and `query_access` left `Public` answers REST queries for anyone;
+  `build()` logs a warning for it.
   `http::error::AppError` is now `#[non_exhaustive]` and has three new
   variants: `Unauthorized`, `Forbidden` and `ServiceUnavailable`.
 
 ### Security
 
+- **p521 0.14.1 (RUSTSEC-2026-0662).** The lock moves from 0.14.0, whose
+  prehash signing APIs can leak the private key, to the fixed release, with
+  ecdsa 0.17.1. serde moves from the yanked 1.0.229 to 1.0.230.
 - **curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).** The lock moves from 5.0.0,
   which `vta-sdk`, `ed25519-dalek`, `hpke` and `x25519-dalek` pull in, to the
   fixed release. pin-project-lite moves from the yanked 0.2.17 to 0.2.19.
