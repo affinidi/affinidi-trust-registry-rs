@@ -61,6 +61,12 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `TrustRecordQuery::from_ids`, `TrustRecord::with_recognized` and
   `ClaimToken::from_stored`.
 
+### Added
+
+- **`trust-registry --version` / `-V`.** Prints `trust-registry <version>` and
+  exits 0 without starting the server, as `setup-trust-registry --version`
+  already did. Every other invocation is unchanged.
+
 ### Security
 
 - **curve25519-dalek 5.1.0 (RUSTSEC-2026-0620).** The lock moves from 5.0.0,
