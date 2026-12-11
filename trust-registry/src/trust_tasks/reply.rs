@@ -42,14 +42,18 @@ impl std::fmt::Debug for ReplySigner {
 /// The cryptosuite a key of `key_type` signs with, or `None` for a key that
 /// cannot sign a Trust Task (an X25519 key-agreement key, say).
 ///
-/// The suite follows from the key; nothing else chooses it. ML-DSA:
+/// The suite follows from the key; nothing else chooses it. ML-DSA, one
+/// suite per parameter set:
 ///
-/// - ML-DSA-44 signs `mldsa44-jcs-2024` (W3C Quantum-Resistant
-///   Cryptosuites).
-/// - ML-DSA-65 has a W3C suite, `mldsa65-jcs-2024`, but the
-///   affinidi-data-integrity this registry builds against (0.10) does not
-///   implement it, so such a key signs no reply yet.
-/// - ML-DSA-87 has no Data Integrity suite at all, and none is invented here.
+/// - ML-DSA-44 signs `mldsa44-jcs-2024` and ML-DSA-65 `mldsa65-jcs-2024`
+///   (W3C Quantum-Resistant Cryptosuites);
+/// - ML-DSA-87 signs `mldsa87-jcs-2024`, which the W3C suites do not define:
+///   affinidi-data-integrity defines it after them (JCS, SHA-512, base58btc)
+///   and makes it the suite of an ML-DSA-87 key.
+///
+/// Known limit: an `mldsa65-jcs-2024` proof carries a base64url `proofValue`,
+/// which trust-tasks-proof's verifier (0.44 – 0.46) does not yet admit, so a
+/// requester verifying through it refuses such a reply until it does.
 ///
 /// A key with no suite is passed over: [`ReplySigner::from_profile`] goes on
 /// to the profile's next signing key.
@@ -58,9 +62,8 @@ fn suite_for(key_type: KeyType) -> Option<CryptoSuite> {
         KeyType::Ed25519 => Some(CryptoSuite::EddsaJcs2022),
         KeyType::P256 | KeyType::P384 => Some(CryptoSuite::EcdsaJcs2019),
         KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
-        // TODO(TDK): `CryptoSuite::MlDsa65Jcs2024` once affinidi-data-integrity
-        // ships it.
-        KeyType::MlDsa65 | KeyType::MlDsa87 => None,
+        KeyType::MlDsa65 => Some(CryptoSuite::MlDsa65Jcs2024),
+        KeyType::MlDsa87 => Some(CryptoSuite::MlDsa87Jcs2024),
         _ => None,
     }
 }
@@ -135,58 +138,110 @@ mod tests {
         assert_eq!(signer.verification_method(), format!("{did}#key-1"));
     }
 
-    /// ML-DSA-44 signs `mldsa44-jcs-2024`, and the reply verifies.
+    /// Each ML-DSA parameter set signs with its own suite, and the reply
+    /// verifies against the key: through trust-tasks-proof's verifier for
+    /// ML-DSA-44 and -87, and through affinidi-data-integrity directly for
+    /// ML-DSA-65, whose base64url `proofValue` trust-tasks-proof does not yet
+    /// admit.
     #[tokio::test]
     #[allow(deprecated)] // the 0.1 record type names the document
-    async fn an_ml_dsa_44_key_signs_replies_with_mldsa44_jcs_2024() {
+    async fn an_ml_dsa_key_signs_replies_with_its_parameter_sets_suite() {
+        use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, did_vm::DidKeyResolver};
         use trust_tasks_proof::affinidi::Verifier;
         use trust_tasks_rs::{Payload as _, ProofVerifier as _};
 
-        let throwaway = Secret::generate_ml_dsa_44(None, Some(&[4; 32]));
-        let public = throwaway.get_public_keymultibase().expect("multikey");
-        let did = format!("did:key:{public}");
-        let mut key = throwaway;
-        key.id = format!("{did}#{public}");
+        for (throwaway, suite, admitted) in [
+            (
+                Secret::generate_ml_dsa_44(None, Some(&[4; 32])),
+                "mldsa44-jcs-2024",
+                true,
+            ),
+            (
+                Secret::generate_ml_dsa_65(None, Some(&[5; 32])),
+                "mldsa65-jcs-2024",
+                false,
+            ),
+            (
+                Secret::generate_ml_dsa_87(None, Some(&[6; 32])),
+                "mldsa87-jcs-2024",
+                true,
+            ),
+        ] {
+            let public = throwaway.get_public_keymultibase().expect("multikey");
+            let did = format!("did:key:{public}");
+            let mut key = throwaway;
+            key.id = format!("{did}#{public}");
 
-        let signer = ReplySigner::new(key).expect("ML-DSA-44 signs");
-        let mut doc = TrustTask::new(
-            "reply-1",
-            crate::trust_tasks::payloads::RecordPutRequest::type_uri(),
-            serde_json::json!({}),
-        );
-        doc.issuer = Some(did);
-        let signed = signer.sign(&doc).await.expect("signed");
+            let signer = ReplySigner::new(key).expect("ML-DSA signs");
+            let mut doc = TrustTask::new(
+                "reply-1",
+                crate::trust_tasks::payloads::RecordPutRequest::type_uri(),
+                serde_json::json!({}),
+            );
+            doc.issuer = Some(did);
+            let signed = signer.sign(&doc).await.expect("signed");
 
-        let proof = signed.proof.as_ref().expect("a proof");
-        assert_eq!(proof.cryptosuite, "mldsa44-jcs-2024");
-        Verifier::for_did_key()
-            .verify(&signed)
-            .await
-            .expect("the reply verifies");
+            let proof = signed.proof.as_ref().expect("a proof");
+            assert_eq!(proof.cryptosuite, suite);
+
+            let mut unsigned = serde_json::to_value(&signed).unwrap();
+            let proof: DataIntegrityProof =
+                serde_json::from_value(unsigned.as_object_mut().unwrap().remove("proof").unwrap())
+                    .unwrap();
+            proof
+                .verify(&unsigned, &DidKeyResolver, VerifyOptions::new())
+                .await
+                .unwrap_or_else(|e| panic!("{suite}: {e}"));
+
+            let through_trust_tasks_proof = Verifier::for_did_key().verify(&signed).await;
+            assert_eq!(
+                through_trust_tasks_proof.is_ok(),
+                admitted,
+                "{suite}: {through_trust_tasks_proof:?}"
+            );
+        }
     }
 
-    /// ML-DSA-65 has no suite in this release and ML-DSA-87 has none at all:
-    /// neither signs a reply, and the profile's next signing key does.
+    /// The suite is the key's parameter set's, never another's.
     #[test]
-    fn ml_dsa_65_and_87_keys_are_passed_over_for_replies() {
+    fn each_ml_dsa_parameter_set_has_its_own_suite() {
         assert_eq!(
             suite_for(KeyType::MlDsa44),
             Some(CryptoSuite::MlDsa44Jcs2024)
         );
-        assert_eq!(suite_for(KeyType::MlDsa65), None);
-        assert_eq!(suite_for(KeyType::MlDsa87), None);
+        assert_eq!(
+            suite_for(KeyType::MlDsa65),
+            Some(CryptoSuite::MlDsa65Jcs2024)
+        );
+        assert_eq!(
+            suite_for(KeyType::MlDsa87),
+            Some(CryptoSuite::MlDsa87Jcs2024)
+        );
+    }
 
+    /// An ML-DSA key read from an RFC 9964 AKP `privateKeyJwk`, as a profile
+    /// bundle may deliver it, signs replies like a generated one.
+    #[test]
+    fn an_ml_dsa_secret_from_an_akp_jwk_signs_replies() {
         let did = "did:web:registry.example";
-        let mut ml_dsa_65 = Secret::generate_ml_dsa_65(None, Some(&[5; 32]));
-        ml_dsa_65.id = format!("{did}#key-0");
-        let mut ml_dsa_87 = Secret::generate_ml_dsa_87(None, Some(&[6; 32]));
-        ml_dsa_87.id = format!("{did}#key-1");
-        let mut ed25519 = Secret::generate_ed25519(None, Some(&[7; 32]));
-        ed25519.id = format!("{did}#key-2");
+        for generated in [
+            Secret::generate_ml_dsa_44(Some(&format!("{did}#key-1")), Some(&[7; 32])),
+            Secret::generate_ml_dsa_65(Some(&format!("{did}#key-1")), Some(&[8; 32])),
+            Secret::generate_ml_dsa_87(Some(&format!("{did}#key-1")), Some(&[9; 32])),
+        ] {
+            let jwk = generated.to_ml_dsa_jwk().expect("an AKP JWK");
+            let read: Secret = serde_json::from_value(serde_json::json!({
+                "id": format!("{did}#key-1"),
+                "type": "JsonWebKey2020",
+                "privateKeyJwk": jwk,
+            }))
+            .expect("an AKP privateKeyJwk secret");
+            assert_eq!(read.get_key_type(), generated.get_key_type());
 
-        let signer =
-            ReplySigner::from_profile(did, &[ml_dsa_65, ml_dsa_87, ed25519]).expect("a signer");
-        assert_eq!(signer.verification_method(), format!("{did}#key-2"));
+            let signer = ReplySigner::from_profile(did, &[read]).expect("a signer");
+            assert_eq!(signer.verification_method(), format!("{did}#key-1"));
+            assert_eq!(Some(signer.suite), suite_for(generated.get_key_type()));
+        }
     }
 
     #[test]

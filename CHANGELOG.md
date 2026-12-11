@@ -141,6 +141,28 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
   An embedder matching exhaustively on `KeyType` sees its three `MlDsa*`
   variants once this crate is in its build.
+- **ML-DSA-65 and ML-DSA-87 sign and verify under their own suites.** The
+  TDK floors move to affinidi-data-integrity 0.10.1 (`mldsa65-jcs-2024`,
+  `mldsa65-rdfc-2024`, and `mldsa87-jcs-2024`, a TDK-defined suite: ML-DSA-87,
+  JCS, SHA-512, base58btc), affinidi-secrets-resolver 0.7.2, affinidi-crypto
+  0.5.2, affinidi-did-common 0.6.2 and affinidi-messaging-sdk 0.54.5.
+  - Replies: an ML-DSA-65 key signs `mldsa65-jcs-2024` and an ML-DSA-87 key
+    `mldsa87-jcs-2024`; neither is passed over any more. The suite is the
+    key's; nothing else chooses it.
+  - Writes: an `mldsa87-jcs-2024` proof by an ML-DSA-87 `did:key` verifies.
+    A proof under another parameter set's suite is refused in every pairing.
+  - Profile secrets: an ML-DSA key may be given as an RFC 9964 AKP
+    `privateKeyJwk`; it is published as the same Multikey and signs replies
+    like a generated one.
+  - Still refused, until a trust-tasks-proof release lifts them (each pinned
+    by a test that fails when it does): an `mldsa65-jcs-2024` write, whose
+    base64url `proofValue` trust-tasks-proof's verifier (≤ 0.46) does not
+    admit — so a requester verifying through it refuses an ML-DSA-65 reply
+    too — and an ML-DSA key of a `did:web` / `did:webvh` writer, Multikey or
+    AKP `publicKeyJwk` alike, since `CachedDidResolver` maps no ML-DSA
+    multicodec. An ML-DSA `did:key` still resolves through the registry's
+    offline bridge: affinidi-did-common 0.6.2's `did:key` resolution refuses
+    the ML-DSA multicodecs too.
 
 ## 0.32.0 (2026-11-25)
 

@@ -40,8 +40,8 @@ pub enum KeyPurpose {
 /// with the `mldsa-44-pub` / `mldsa-65-pub` / `mldsa-87-pub` multicodecs
 /// (0x1210 / 0x1211 / 0x1212). Publishing a key is not a claim that every
 /// binding can use it: the W3C Quantum-Resistant Cryptosuites define Data
-/// Integrity suites for ML-DSA-44 and ML-DSA-65 only, and TSP binds only
-/// ML-DSA-65. A peer picks the key its binding defines; the parameter set is
+/// Integrity suites for ML-DSA-44 and ML-DSA-65 only (ML-DSA-87's
+/// `mldsa87-jcs-2024` is TDK-defined), and TSP binds only ML-DSA-65. A peer picks the key its binding defines; the parameter set is
 /// fixed by the key, never by a header.
 pub fn key_purpose(key_type: KeyType) -> Option<KeyPurpose> {
     match key_type {
@@ -585,6 +585,32 @@ mod tests {
             assert_eq!(doc["authentication"], signing);
             assert_eq!(doc["assertionMethod"], signing);
             assert_eq!(doc["keyAgreement"], json!([format!("{did}#key-2")]));
+        }
+    }
+
+    /// An ML-DSA secret delivered as an RFC 9964 AKP `privateKeyJwk` is
+    /// published exactly as a generated one: the same Multikey.
+    #[test]
+    fn an_ml_dsa_secret_from_an_akp_jwk_is_published_as_its_multikey() {
+        let did = "did:web:example.com";
+        for generated in [
+            Secret::generate_ml_dsa_44(Some(&format!("{did}#key-1")), Some(&[11; 32])),
+            Secret::generate_ml_dsa_65(Some(&format!("{did}#key-1")), Some(&[12; 32])),
+            Secret::generate_ml_dsa_87(Some(&format!("{did}#key-1")), Some(&[13; 32])),
+        ] {
+            let read: Secret = serde_json::from_value(json!({
+                "id": format!("{did}#key-1"),
+                "type": "JsonWebKey2020",
+                "privateKeyJwk": generated.to_ml_dsa_jwk().unwrap(),
+            }))
+            .unwrap();
+            let methods = build_verification_methods_for(did, &[read]).unwrap();
+            assert_eq!(methods[0].0["type"], "Multikey");
+            assert_eq!(
+                methods[0].0["publicKeyMultibase"],
+                generated.get_public_keymultibase().unwrap()
+            );
+            assert!(matches!(methods[0].1, KeyPurpose::Signing));
         }
     }
 
