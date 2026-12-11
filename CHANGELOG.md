@@ -74,6 +74,31 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   fixed release. pin-project-lite moves from the yanked 0.2.17 to 0.2.19.
   Both were failing the `audit` job on every branch.
 
+### Added
+
+- **ML-DSA (FIPS 204) keys.** `trust-registry` now builds
+  `trust-tasks-proof` with `ml-dsa`, which compiles the ML-DSA key types and
+  the `mldsa44-*-2024` Data Integrity suites into the TDK crates it uses.
+  - The registry's DID document publishes ML-DSA-44, -65 and -87 keys from
+    its profile as Multikeys (multicodecs 0x1210 / 0x1211 / 0x1212) under
+    `authentication` and `assertionMethod`, never `keyAgreement`.
+  - A write signed `mldsa44-jcs-2024` by an ML-DSA-44 `did:key` verifies,
+    through the resolver-backed verifier as through the degraded `did:key`
+    one: an ML-DSA `did:key` is resolved offline, since the resolver cache
+    cannot resolve one yet.
+  - A profile whose first signing key is ML-DSA-44 signs replies
+    `mldsa44-jcs-2024`. ML-DSA-65 and ML-DSA-87 keys sign no reply and are
+    passed over for the profile's next signing key.
+  - Refused, as before: `mldsa65-*` proofs (affinidi-data-integrity 0.10 does
+    not implement the suite), any `mldsa87-*` proof (the W3C
+    Quantum-Resistant Cryptosuites define none), a proof whose suite does not
+    match its key's type or parameter set, and an ML-DSA key of a `did:web` /
+    `did:webvh` writer (trust-tasks-proof 0.44's resolver maps no ML-DSA
+    multicodec).
+
+  An embedder matching exhaustively on `KeyType` sees its three `MlDsa*`
+  variants once this crate is in its build.
+
 ## 0.32.0 (2026-11-25)
 
 

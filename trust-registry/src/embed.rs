@@ -524,8 +524,9 @@ impl TrustRegistryBuilder {
     pub async fn build(self) -> Result<TrustRegistry, BoxError> {
         if ReplySigner::for_config(&self.config).is_none() {
             warn!(
-                "the registry profile carries no signing key for {}: replies will go out \
-                 unsigned, and a requester that checks proofs will not accept them",
+                "the registry profile carries no key that signs a Data Integrity proof \
+                 (Ed25519, P-256 or ML-DSA-44) for {}: replies will go out unsigned, and a \
+                 requester that checks proofs will not accept them",
                 self.config.didcomm_config.profile_config.did
             );
         }
