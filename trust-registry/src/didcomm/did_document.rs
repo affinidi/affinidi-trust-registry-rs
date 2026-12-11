@@ -31,12 +31,23 @@ pub enum KeyPurpose {
 /// The purpose a key of `key_type` serves, or `None` when the registry does
 /// not publish keys of that type.
 ///
-/// Ed25519 signs; X25519 agrees keys; P-256 and secp256k1 can do both. An
-/// X25519 key under `authentication`, or an Ed25519 key under `keyAgreement`,
-/// would let a peer pick a key that cannot perform the operation.
+/// Ed25519 and ML-DSA sign; X25519 agrees keys; P-256 and secp256k1 can do
+/// both. An X25519 key under `authentication`, or an Ed25519 or ML-DSA key
+/// under `keyAgreement`, would let a peer pick a key that cannot perform the
+/// operation.
+///
+/// All three ML-DSA parameter sets (FIPS 204) are published, as Multikeys
+/// with the `mldsa-44-pub` / `mldsa-65-pub` / `mldsa-87-pub` multicodecs
+/// (0x1210 / 0x1211 / 0x1212). Publishing a key is not a claim that every
+/// binding can use it: the W3C Quantum-Resistant Cryptosuites define Data
+/// Integrity suites for ML-DSA-44 and ML-DSA-65 only, and TSP binds only
+/// ML-DSA-65. A peer picks the key its binding defines; the parameter set is
+/// fixed by the key, never by a header.
 pub fn key_purpose(key_type: KeyType) -> Option<KeyPurpose> {
     match key_type {
-        KeyType::Ed25519 => Some(KeyPurpose::Signing),
+        KeyType::Ed25519 | KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
+            Some(KeyPurpose::Signing)
+        }
         KeyType::P256 | KeyType::Secp256k1 => Some(KeyPurpose::SigningOrAgreement),
         KeyType::X25519 => Some(KeyPurpose::KeyAgreement),
         _ => None,
@@ -523,6 +534,57 @@ mod tests {
                 methods[0].0["publicKeyMultibase"],
                 generated.get_public_keymultibase().unwrap()
             );
+        }
+    }
+
+    /// Each ML-DSA parameter set is published as a Multikey under its own
+    /// multicodec (`mldsa-44-pub` 0x1210, `mldsa-65-pub` 0x1211,
+    /// `mldsa-87-pub` 0x1212), as a signing key only: under `authentication`
+    /// and `assertionMethod`, never `keyAgreement`.
+    #[test]
+    fn ml_dsa_keys_are_published_as_signing_multikeys() {
+        let did = "did:web:example.com";
+        for (generated, codec) in [
+            (
+                Secret::generate_ml_dsa_44(Some(&format!("{did}#key-1")), Some(&[1; 32])),
+                0x1210,
+            ),
+            (
+                Secret::generate_ml_dsa_65(Some(&format!("{did}#key-1")), Some(&[2; 32])),
+                0x1211,
+            ),
+            (
+                Secret::generate_ml_dsa_87(Some(&format!("{did}#key-1")), Some(&[3; 32])),
+                0x1212,
+            ),
+        ] {
+            // Through JSON, as a profile bundle delivers it.
+            let parsed: Secret =
+                serde_json::from_value(serde_json::to_value(&generated).unwrap()).unwrap();
+            let secrets = vec![parsed, x25519(&format!("{did}#key-2"))];
+            let doc = build_did_document_value(
+                did,
+                &secrets,
+                "did:web:m",
+                None,
+                TransportFlags::default(),
+            )
+            .unwrap();
+
+            let method = &doc["verificationMethod"][0];
+            assert_eq!(method["type"], "Multikey");
+            let multibase = method["publicKeyMultibase"].as_str().unwrap();
+            assert_eq!(multibase, generated.get_public_keymultibase().unwrap());
+            // Read back as a peer reads it.
+            let parsed: affinidi_tdk::did_common::verification_method::VerificationMethod =
+                serde_json::from_value(method.clone()).unwrap();
+            let (published_codec, _) = parsed.decode_public_key().unwrap();
+            assert_eq!(published_codec, codec, "{:?}", generated.get_key_type());
+
+            let signing = json!([format!("{did}#key-1")]);
+            assert_eq!(doc["authentication"], signing);
+            assert_eq!(doc["assertionMethod"], signing);
+            assert_eq!(doc["keyAgreement"], json!([format!("{did}#key-2")]));
         }
     }
 

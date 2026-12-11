@@ -19,7 +19,10 @@ affinidi-tdk.workspace = true
 affinidi-did-common.workspace = true
 trust-tasks-rs.workspace = true
 # See the workspace Cargo.toml: only for the types the messaging SDK takes.
-trust-tasks-proof.workspace = true
+# `ml-dsa` compiles the ML-DSA key types (FIPS 204) into affinidi-crypto and
+# the `mldsa44-*-2024` Data Integrity suites into affinidi-data-integrity, so
+# the registry can publish ML-DSA keys and verify ML-DSA proofs.
+trust-tasks-proof = { workspace = true, features = ["ml-dsa"] }
 trust-tasks-https.workspace = true
 trust-tasks-didcomm.workspace = true
 async-trait.workspace = true

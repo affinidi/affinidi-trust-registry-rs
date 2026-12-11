@@ -29,7 +29,7 @@ use affinidi_tdk::did_resolver::DIDCacheClient;
 use async_trait::async_trait;
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{
-    CachedDidResolver, ProofPurpose, ProofPurposeResolver, Verifier,
+    AffinidiDidKeyResolver, CachedDidResolver, ProofPurpose, ProofPurposeResolver, Verifier,
 };
 use trust_tasks_rs::{DynProofVerifier, RejectReason, TrustTask, erase_verifier};
 
@@ -76,6 +76,23 @@ impl AuthenticationKeyResolver {
     }
 }
 
+/// Whether `vm` names a `did:key` whose key is ML-DSA (any parameter set).
+///
+/// Decoding the key costs the square of its length; [`Verifier`] bounds the
+/// verification method by the proof's cryptosuite before any resolver sees
+/// it.
+fn is_ml_dsa_did_key(vm: &str) -> bool {
+    use affinidi_tdk::secrets_resolver::secrets::KeyType;
+
+    vm.starts_with("did:key:")
+        && affinidi_tdk::data_integrity::did_vm::resolve_did_key(vm).is_ok_and(|key| {
+            matches!(
+                key.key_type,
+                KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+            )
+        })
+}
+
 #[async_trait]
 impl ProofPurposeResolver for AuthenticationKeyResolver {
     async fn resolve_vm_for_purpose(
@@ -83,6 +100,29 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
         vm: &str,
         _purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError> {
+        // An ML-DSA `did:key` is resolved offline, by the same `did:key` rules
+        // the degraded verifier applies (its only verification method is
+        // `did:key:<id>#<id>`, authorised for `authentication`).
+        // [`CachedDidResolver`] cannot resolve one: the resolver cache's
+        // `did:key` method (affinidi-did-common 0.6) refuses the ML-DSA
+        // multicodecs, and trust-tasks-proof 0.44 maps none of them to a key
+        // type. Every other key, and every other DID method, goes through it
+        // as before.
+        //
+        // The resolved key fixes the parameter set; the Data Integrity
+        // verifier then refuses a cryptosuite that does not match it
+        // (`KeyTypeMismatch`), and one it does not implement
+        // (`mldsa65-*` until affinidi-data-integrity ships it; `mldsa87-*`,
+        // which no specification defines).
+        //
+        // TODO(TDK): drop this once trust-tasks-proof's `CachedDidResolver`
+        // maps the ML-DSA multicodecs and the resolver cache resolves an
+        // ML-DSA `did:key`.
+        if is_ml_dsa_did_key(vm) {
+            return AffinidiDidKeyResolver
+                .resolve_vm_for_purpose(vm, ProofPurpose::Authentication)
+                .await;
+        }
         self.keys
             .resolve_vm_for_purpose(vm, ProofPurpose::Authentication)
             .await
@@ -513,6 +553,166 @@ pub(crate) mod tests {
             verify_write_proof(&verifier, None, &doc).await,
             Err(RejectReason::MalformedRequest { .. })
         ));
+    }
+
+    // --- ML-DSA -------------------------------------------------------------
+
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
+
+    /// A `did:key` for `generated`, and the secret renamed to its own
+    /// verification method.
+    fn did_key_of(generated: Secret) -> (Secret, String) {
+        let public = generated.get_public_keymultibase().expect("multikey");
+        let did = format!("did:key:{public}");
+        let mut key = generated;
+        key.id = format!("{did}#{public}");
+        (key, did)
+    }
+
+    /// A `registry/record/put` naming `issuer`, signed by `key` under `suite`.
+    /// `key.id` is the proof's verification method, whatever key it is.
+    async fn signed_put(issuer: &str, key: &Secret, suite: CryptoSuite) -> TrustTask<Value> {
+        let mut doc = TrustTask::new("put-1", RecordPutRequest::type_uri(), serde_json::json!({}));
+        doc.issuer = Some(issuer.to_string());
+        let signed = sign_trust_task(
+            &serde_json::to_value(&doc).unwrap(),
+            key,
+            SignOptions::new()
+                .with_proof_purpose(WRITE_PROOF_PURPOSE)
+                .with_cryptosuite(suite),
+        )
+        .await
+        .expect("signed");
+        serde_json::from_value(signed).unwrap()
+    }
+
+    /// `doc` with its proof's `cryptosuite` replaced by `suite`, as a sender
+    /// naming another algorithm would send it.
+    fn relabelled(doc: &TrustTask<Value>, suite: &str) -> TrustTask<Value> {
+        let mut value = serde_json::to_value(doc).unwrap();
+        value["proof"]["cryptosuite"] = Value::String(suite.to_string());
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The registry's resolver-backed verifier, over a resolver that resolves
+    /// classical `did:key`s as the resolver cache does.
+    fn registry_verifier() -> Arc<dyn DynProofVerifier> {
+        let resolver = AuthenticationKeyResolver::over(Arc::new(AffinidiDidKeyResolver));
+        erase_verifier(Verifier::with_resolver(Arc::new(resolver)))
+    }
+
+    async fn refusal_reason(
+        verifier: &Arc<dyn DynProofVerifier>,
+        doc: &TrustTask<Value>,
+    ) -> String {
+        match verify_write_proof(verifier, None, doc).await {
+            Err(RejectReason::ProofInvalid { reason }) => reason,
+            other => panic!("expected proofInvalid, got {other:?}"),
+        }
+    }
+
+    /// ML-DSA-44: a write signed `mldsa44-jcs-2024` by an ML-DSA-44 `did:key`
+    /// verifies through the registry's resolver-backed verifier, which
+    /// resolves the key offline. The network resolver behind it would refuse
+    /// the DID (here: not found), so passing proves it is never asked.
+    #[tokio::test]
+    async fn an_ml_dsa_44_write_verifies_without_the_network_resolver() {
+        let (key, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[44; 32])));
+        let doc = signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await;
+
+        verify_write_proof(&verifier_failing_with(not_found()), None, &doc)
+            .await
+            .expect("an ML-DSA-44 write verifies");
+        verify_write_proof(&erase_verifier(Verifier::for_did_key()), None, &doc)
+            .await
+            .expect("and so does it while the resolver is degraded");
+    }
+
+    /// The same document, altered after signing, is refused: the bridge
+    /// resolves the key, it does not skip the signature check.
+    #[tokio::test]
+    async fn a_tampered_ml_dsa_44_write_is_refused() {
+        let (key, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[45; 32])));
+        let mut doc = signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await;
+        doc.id = "put-2".to_string();
+        assert!(matches!(
+            verify_write_proof(&registry_verifier(), None, &doc).await,
+            Err(RejectReason::ProofInvalid { .. })
+        ));
+    }
+
+    /// A proof naming `key`'s verification method under `suite`, over a
+    /// signature by another (ML-DSA-44) key: only the suite and the named key
+    /// are read before these refusals, never the signature.
+    async fn naming(key: Secret, suite: &str) -> TrustTask<Value> {
+        let (named, did) = did_key_of(key);
+        let (mut signer, _) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[46; 32])));
+        signer.id = named.id.clone();
+        let doc = signed_put(&did, &signer, CryptoSuite::MlDsa44Jcs2024).await;
+        relabelled(&doc, suite)
+    }
+
+    /// ML-DSA-65: the registry builds against an affinidi-data-integrity
+    /// without `mldsa65-jcs-2024`, so a proof under that suite is refused as
+    /// unsupported, not accepted on the strength of its name.
+    #[tokio::test]
+    async fn an_ml_dsa_65_write_is_refused_until_its_suite_is_supported() {
+        let doc = naming(
+            Secret::generate_ml_dsa_65(None, Some(&[65; 32])),
+            "mldsa65-jcs-2024",
+        )
+        .await;
+        let reason = refusal_reason(&registry_verifier(), &doc).await;
+        assert!(reason.contains("mldsa65-jcs-2024"), "{reason}");
+    }
+
+    /// ML-DSA-87: no Data Integrity suite exists for it, so a proof claiming
+    /// one is refused as unsupported.
+    #[tokio::test]
+    async fn an_ml_dsa_87_data_integrity_proof_is_refused_as_unsupported() {
+        let doc = naming(
+            Secret::generate_ml_dsa_87(None, Some(&[87; 32])),
+            "mldsa87-jcs-2024",
+        )
+        .await;
+        let reason = refusal_reason(&registry_verifier(), &doc).await;
+        assert!(reason.contains("mldsa87-jcs-2024"), "{reason}");
+    }
+
+    /// The parameter set is the key's: an ML-DSA-65 or ML-DSA-87 key named by
+    /// an `mldsa44-jcs-2024` proof is refused.
+    #[tokio::test]
+    async fn an_ml_dsa_key_under_another_parameter_sets_suite_is_refused() {
+        for key in [
+            Secret::generate_ml_dsa_65(None, Some(&[48; 32])),
+            Secret::generate_ml_dsa_87(None, Some(&[49; 32])),
+        ] {
+            let doc = naming(key, "mldsa44-jcs-2024").await;
+            let reason = refusal_reason(&registry_verifier(), &doc).await;
+            assert!(reason.contains("does not match cryptosuite"), "{reason}");
+        }
+    }
+
+    /// A mismatched `alg`: the suite a proof names does not choose the
+    /// algorithm. An Ed25519 key's proof relabelled `mldsa44-jcs-2024`, and an
+    /// ML-DSA-44 key's relabelled `eddsa-jcs-2022`, are both refused.
+    #[tokio::test]
+    async fn a_proof_naming_another_algorithm_than_its_key_is_refused() {
+        let (ed25519, did) = did_key_of(Secret::generate_ed25519(None, Some(&[51; 32])));
+        let doc = relabelled(
+            &signed_put(&did, &ed25519, CryptoSuite::EddsaJcs2022).await,
+            "mldsa44-jcs-2024",
+        );
+        let reason = refusal_reason(&registry_verifier(), &doc).await;
+        assert!(reason.contains("does not match cryptosuite"), "{reason}");
+
+        let (ml_dsa, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[52; 32])));
+        let doc = relabelled(
+            &signed_put(&did, &ml_dsa, CryptoSuite::MlDsa44Jcs2024).await,
+            "eddsa-jcs-2022",
+        );
+        refusal_reason(&registry_verifier(), &doc).await;
     }
 
     fn document(authentication: Value) -> Document {
