@@ -7,8 +7,9 @@
 //! the same for REST, which does not pass through the mediator. With an issuer
 //! configured, a caller must present `Authorization: Bearer <JWT>`. The token
 //! must be signed by one of the issuer's published keys and carry the
-//! configured `iss`, a current `exp`, no future `nbf` and, when an audience is
-//! configured, that `aud`. Without an issuer, every REST query is refused.
+//! configured `iss` and `aud`, a current `exp` and no future `nbf`. Without an
+//! issuer, every REST query is refused; an issuer without an audience stops
+//! startup.
 //! `/.well-known/did.json`, `/health` and the probes are not behind the gate:
 //! they say nothing about the records.
 //!
@@ -113,16 +114,9 @@ impl QueryGate {
                 let verifier = JwtVerifier::new(auth.clone(), KeyTiming::default())?;
                 info!(
                     issuer = %auth.issuer,
-                    audience = auth.audience.as_deref().unwrap_or("(not checked)"),
+                    audience = auth.audience.as_deref().unwrap_or_default(),
                     "REST queries need a bearer JWT from the configured issuer"
                 );
-                if auth.audience.is_none() {
-                    warn!(
-                        "JWT_AUDIENCE is not set: REST queries accept any unexpired token \
-                         JWT_ISSUER signs, including one it issued for another service. Set \
-                         JWT_AUDIENCE to the audience the issuer puts in this registry's tokens"
-                    );
-                }
                 verifier.keys.refresh().await;
                 Ok(Self::Bearer(Box::new(verifier)))
             }
@@ -272,17 +266,15 @@ impl JwtVerifier {
         // cannot pick another (no `none`, no RSA/HMAC confusion).
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&self.auth.issuer]);
-        match &self.auth.audience {
-            Some(audience) => {
-                validation.set_audience(&[audience]);
-                validation.set_required_spec_claims(&["exp", "iss", "aud"]);
-            }
-            // Warned about at startup ([`QueryGate::new`]).
-            None => {
-                validation.validate_aud = false;
-                validation.set_required_spec_claims(&["exp", "iss"]);
-            }
-        }
+        // `JwtQueryAuth::validate` refuses a setting without an audience; a
+        // verifier built without one anyway accepts no token.
+        let audience = self
+            .auth
+            .audience
+            .as_deref()
+            .ok_or_else(|| Refusal::Invalid("no audience is configured".to_string()))?;
+        validation.set_audience(&[audience]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
         jsonwebtoken::decode::<Claims>(token, &key, &validation)
@@ -1458,65 +1450,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_an_audience_any_audience_is_accepted_but_nothing_else_is_relaxed() {
-        let ed = SigningKey::ed25519("ed-1");
-        let issuer = Issuer::start(&[&ed]).await;
-        let auth = JwtQueryAuth::new(issuer.url.clone());
-        let router = registry(QueryAccess::BearerJwt(auth)).await;
-        let claims = issuer.claims();
-        for (case, aud) in [
-            ("ours", json!(AUDIENCE)),
-            ("another service's", json!("other-service")),
-            ("several", json!(["a", "b"])),
-            ("none", Value::Null),
-        ] {
-            let token = ed.sign(&with_claim(claims.clone(), "aud", aud));
-            let answer = ask(&router, "/authorization", &[&bearer(&token)]).await;
-            assert_eq!(answer.status, StatusCode::OK, "{case}: {}", answer.body);
-            assert_eq!(answer.body["authorized"], true, "{case}");
-        }
-        // The other checks still hold.
-        for (case, token) in [
-            (
-                "expired",
-                ed.sign(&with_claim(claims.clone(), "exp", json!(now() - 600))),
-            ),
-            (
-                "no exp",
-                ed.sign(&with_claim(claims.clone(), "exp", Value::Null)),
-            ),
-            (
-                "not yet valid",
-                ed.sign(&with_claim(claims.clone(), "nbf", json!(now() + 600))),
-            ),
-            (
-                "another issuer",
-                ed.sign(&with_claim(
-                    claims.clone(),
-                    "iss",
-                    json!("https://evil.example"),
-                )),
-            ),
-            (
-                "no issuer",
-                ed.sign(&with_claim(claims.clone(), "iss", Value::Null)),
-            ),
-            (
-                "signed by another key",
-                SigningKey::ed25519("ed-1").sign(&claims),
-            ),
-        ] {
-            let answer = ask(&router, "/authorization", &[&bearer(&token)]).await;
-            assert_token_refused(&answer, case);
-        }
-    }
-
-    #[tokio::test]
     async fn a_bearer_setting_a_host_builds_is_checked_at_build() {
         for auth in [
-            JwtQueryAuth::new("http://login.example.com"),
-            JwtQueryAuth::new("https://login.example.com").with_jwks_url("http://keys.example.com"),
+            JwtQueryAuth::new("http://login.example.com").with_audience(AUDIENCE),
+            JwtQueryAuth::new("https://login.example.com")
+                .with_audience(AUDIENCE)
+                .with_jwks_url("http://keys.example.com"),
             JwtQueryAuth::new("https://login.example.com").with_audience(" "),
+            JwtQueryAuth::new("https://login.example.com"),
         ] {
             let built = TrustRegistry::builder(config(QueryAccess::BearerJwt(auth.clone())))
                 .repository(Arc::new(LocalStorage::new()))

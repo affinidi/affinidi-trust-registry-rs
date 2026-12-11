@@ -52,18 +52,19 @@ pub struct JwtQueryAuth {
     /// The token's `iss`, exactly. An `https` URL (`http` only on a loopback
     /// host, for local testing), with no query or fragment.
     pub issuer: String,
-    /// The token's `aud` must contain this value. When unset, `aud` is not
-    /// checked, so a token the issuer minted for any other service is
-    /// accepted here too; the registry warns about that at startup.
+    /// The token's `aud` must contain this value. Required:
+    /// [`validate`](Self::validate) refuses a setting without one, since a
+    /// token the issuer minted for any other service would be accepted too.
     pub audience: Option<String>,
     /// Where to fetch the signing keys, instead of discovering them.
     pub jwks_url: Option<String>,
 }
 
 impl JwtQueryAuth {
-    /// Tokens from `issuer`, for any audience and with keys discovered from
-    /// the issuer, until [`with_audience`](Self::with_audience) and
-    /// [`with_jwks_url`](Self::with_jwks_url) say otherwise.
+    /// Tokens from `issuer`, with keys discovered from the issuer until
+    /// [`with_jwks_url`](Self::with_jwks_url) says otherwise. The audience
+    /// must be set with [`with_audience`](Self::with_audience): the registry
+    /// does not start without one.
     pub fn new(issuer: impl Into<String>) -> Self {
         Self {
             issuer: issuer.into(),
@@ -95,12 +96,16 @@ impl JwtQueryAuth {
                 self.issuer
             ));
         }
-        if self
-            .audience
-            .as_deref()
-            .is_some_and(|audience| audience.trim().is_empty())
-        {
-            return Err("JWT_AUDIENCE must not be empty when it is set".to_string());
+        match self.audience.as_deref().map(str::trim) {
+            None => {
+                return Err(
+                    "JWT_AUDIENCE must be set with JWT_ISSUER: without it, any token \
+                     JWT_ISSUER signs, for any service, would be accepted"
+                        .to_string(),
+                );
+            }
+            Some("") => return Err("JWT_AUDIENCE must not be empty".to_string()),
+            Some(_) => {}
         }
         if let Some(url) = &self.jwks_url {
             check_endpoint("JWT_JWKS_URL", url)?;
@@ -154,7 +159,7 @@ pub(crate) fn check_endpoint(name: &str, value: &str) -> Result<url::Url, String
 /// |-----------------|--------------|----------------------------------------------|
 /// | `ExplicitDeny`  | any          | answered for anyone, as before (warns if set) |
 /// | `ExplicitAllow` | unset        | refused (`403`)                              |
-/// | `ExplicitAllow` | set          | need a bearer JWT (`aud` checked when `JWT_AUDIENCE` is set) |
+/// | `ExplicitAllow` | set          | need a bearer JWT for `JWT_AUDIENCE` (startup fails without it) |
 pub(crate) fn parse_query_access(
     acl_mode: &AccessListModeType,
     issuer: Option<&str>,
@@ -261,29 +266,27 @@ mod tests {
     }
 
     #[test]
-    fn an_issuer_without_an_audience_does_not_check_the_audience() {
+    fn an_issuer_without_an_audience_stops_startup() {
         for audience in [None, Some(""), Some("  ")] {
-            assert_eq!(
-                private(Some(ISSUER), audience, None),
-                Ok(QueryAccess::BearerJwt(JwtQueryAuth {
-                    issuer: ISSUER.to_string(),
-                    audience: None,
-                    jwks_url: None,
-                })),
-                "{audience:?}"
+            let err = private(Some(ISSUER), audience, None).expect_err("no audience");
+            assert!(
+                err.starts_with("JWT_AUDIENCE must be set"),
+                "{audience:?}: {err}"
             );
         }
     }
 
     #[test]
-    fn a_blank_audience_set_directly_is_refused() {
-        let auth = JwtQueryAuth {
-            issuer: ISSUER.to_string(),
-            audience: Some(" ".to_string()),
-            jwks_url: None,
-        };
-        let err = auth.validate().expect_err("blank audience");
-        assert!(err.contains("JWT_AUDIENCE"), "{err}");
+    fn a_missing_or_blank_audience_set_directly_is_refused() {
+        for audience in [None, Some(" ".to_string())] {
+            let auth = JwtQueryAuth {
+                issuer: ISSUER.to_string(),
+                audience,
+                jwks_url: None,
+            };
+            let err = auth.validate().expect_err("no audience");
+            assert!(err.starts_with("JWT_AUDIENCE"), "{err}");
+        }
     }
 
     #[test]

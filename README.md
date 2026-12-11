@@ -304,24 +304,23 @@ the issuer with the client-credentials grant. The token is accepted when:
 - it is signed with one of the issuer's published keys (RSA, ECDSA P-256 or
   P-384, or Ed25519; HMAC and `none` are refused), and its header names that
   key's `kid` (or the issuer publishes only one key of its type);
-- its `iss` is exactly `JWT_ISSUER`, its `aud` contains `JWT_AUDIENCE` (when
-  set), it has an `exp` that has not passed and no `nbf` in the future (60
-  seconds of clock skew allowed).
+- its `iss` is exactly `JWT_ISSUER`, its `aud` contains `JWT_AUDIENCE`, it
+  has an `exp` that has not passed and no `nbf` in the future (60 seconds of
+  clock skew allowed).
 
-Set `JWT_AUDIENCE`. Without it the registry starts, but does not check `aud`
-and logs a warning at startup: any unexpired token the issuer signs is then
-accepted, including one it minted for another service. The registry does not
-check the token's subject or scopes either: which callers get a token for
-`JWT_AUDIENCE` is the issuer's decision, so use an issuer, or an audience, that
-only this registry's callers get tokens for.
+`JWT_AUDIENCE` is required with `JWT_ISSUER`: without it the registry does not
+start, since any unexpired token the issuer signs, including one it minted for
+another service, would be accepted. The registry does not check the token's
+subject or scopes: which callers get a token for `JWT_AUDIENCE` is the
+issuer's decision, so restrict it at the issuer (last column below).
 
 Common issuers:
 
-| Issuer | `JWT_ISSUER` | `JWT_AUDIENCE` |
-| ------ | ------------ | -------------- |
-| Keycloak | `https://<host>/realms/<realm>` | the registry's client ID; add an Audience mapper to the callers' client, since Keycloak does not put it in `aud` by default |
-| Auth0 | `https://<tenant>.auth0.com/` (with the trailing `/`) | the API's Identifier |
-| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | the registry app's client ID, with the app set to issue v2 access tokens |
+| Issuer | `JWT_ISSUER` | `JWT_AUDIENCE` | Who can get a token for it |
+| ------ | ------------ | -------------- | -------------------------- |
+| Keycloak | `https://<host>/realms/<realm>` | the registry's client ID; add an Audience mapper to the callers' client, since Keycloak does not put it in `aud` by default | only clients that have the Audience mapper: add it to the callers' clients and no others |
+| Auth0 | `https://<tenant>.auth0.com/` (with the trailing `/`) | the API's Identifier | authorize only the callers' applications for the API (Machine to Machine Applications), and enable RBAC for user tokens |
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | the registry app's client ID, with the app set to issue v2 access tokens | require user assignment on the registry's enterprise application, and grant its app roles only to the callers |
 
 The keys come from the issuer's discovery document,
 `<JWT_ISSUER>/.well-known/openid-configuration` (its `jwks_uri`), or from
@@ -1501,7 +1500,7 @@ none of these variables reach it.
 | `LISTEN_ADDRESS` | Socket address the REST/TRQP HTTP server (and `/health`) binds to. Ignored when `ENABLE_REST=false`. | default: `0.0.0.0:3232` |
 | `CORS_ALLOWED_ORIGINS` | Origins allowed to call the HTTP API from a browser: a comma-separated list of origins exactly as browsers send them (`https://app.example.com`, `http://localhost:3000`; no path or trailing `/`), or `*` for any origin. Unset or empty: no cross-origin access (same-origin only). An entry that is not an origin stops startup. With a list, `GET`, `POST` and `OPTIONS` and the `content-type` and `authorization` headers are allowed. | default: none (same-origin only) |
 | `JWT_ISSUER` | With `ACL_MODE=ExplicitAllow`, the OpenID Connect issuer whose bearer JWTs admit a caller to the REST query routes; unset, a private registry refuses every REST query (`403`). Must equal the tokens' `iss`, and the discovery document's `issuer`, exactly (trailing `/` included); an `https` URL (`http` only on a loopback host) with no credentials, query or fragment. A value that breaks these rules stops startup. No effect on a public registry or with `ENABLE_REST=false`. See [REST queries in private mode](#rest-queries-in-private-mode). | default: unset |
-| `JWT_AUDIENCE` | The value a token's `aud` must contain. Unset, `aud` is not checked and startup logs a warning: any token `JWT_ISSUER` signs is accepted, including one it minted for another service. No effect without `JWT_ISSUER`. | default: unset (recommended: set it) |
+| `JWT_AUDIENCE` | The value a token's `aud` must contain. Required with `JWT_ISSUER` on a private registry: unset or blank, startup fails, since any token `JWT_ISSUER` signs, including one it minted for another service, would be accepted. No effect without `JWT_ISSUER`. | required with `JWT_ISSUER` |
 | `JWT_JWKS_URL` | Where to fetch the issuer's signing keys (a JWKS), instead of its discovery document's `jwks_uri`. `https` (`http` only on a loopback host). | default: discovered from `JWT_ISSUER` |
 | `TR_CAPABILITY_STATE` | File capability enablement state is persisted in, with the CSV, in-memory and fjall backends (one process; never share it between two). With Redis or DynamoDB the state is kept in the record backend instead, and this file, if present, is merged into the shared state (adding only enablements it has never held) and then renamed to `<file>.imported`. Relative paths are relative to the working directory. | default: `./.trust-registry/capabilities.json` |
 | `TR_CAPABILITY_REFRESH_SECS` | With Redis or DynamoDB, how often each replica re-reads the shared capability state in the background, so its dispatcher handles converge on other replicas' changes. Capability tasks re-read it before they are authorised whatever this is. A positive whole number. | default: `5` |

@@ -62,7 +62,7 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `ClaimToken::from_stored`.
 - **A private registry no longer answers REST queries for anyone** (see
   Security). An operator running `ACL_MODE=ExplicitAllow` with REST on must
-  set `JWT_ISSUER` (and, recommended, `JWT_AUDIENCE`) for REST callers to keep
+  set `JWT_ISSUER` and `JWT_AUDIENCE` for REST callers to keep
   being answered, and those callers must then send
   `Authorization: Bearer <JWT>`; until then `POST /authorization`,
   `POST /recognition` and `POST /trust-tasks` answer `403`. For an embedder,
@@ -70,7 +70,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `QueryAccess::Public`, so a registry built from
   `TrustRegistryConfig::embedded` is unchanged), with the new types
   `configs::QueryAccess` and `configs::JwtQueryAuth` (both
-  `#[non_exhaustive]`; build one with `JwtQueryAuth::new`).
+  `#[non_exhaustive]`; build one with `JwtQueryAuth::new` and set its
+  audience with `with_audience`, which is required). `build()` refuses a
+  config that is private over DIDComm (`ACL_MODE` `ExplicitAllow`) with REST
+  on and `query_access` left `Public`.
   `http::error::AppError` is now `#[non_exhaustive]` and has three new
   variants: `Unauthorized`, `Forbidden` and `ServiceUnavailable`.
 
@@ -88,8 +91,8 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   callers that send `Authorization: Bearer <JWT>`. The token must be signed by
   one of the issuer's published keys (from its OpenID Connect discovery
   document, or `JWT_JWKS_URL`), with an asymmetric algorithm only. It must
-  carry that `iss`, the `JWT_AUDIENCE` `aud` when one is set (unset, `aud` is
-  not checked and startup warns), an `exp` that has not passed and no `nbf` in
+  carry that `iss`, the `JWT_AUDIENCE` `aud` (required: an issuer without an
+  audience stops startup), an `exp` that has not passed and no `nbf` in
   the future; anything else is answered `401`, and every token `503` while the
   issuer's keys cannot be had (never fetched, or not for 24 hours). `ACL_MODE`
   is read for this even with DIDComm off. A public registry (`ExplicitDeny`,

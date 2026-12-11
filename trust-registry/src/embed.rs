@@ -548,6 +548,19 @@ impl TrustRegistryBuilder {
         // Before anything is spawned, so a bad bearer-token setting stops the
         // build without leaving background tasks behind.
         let query_access = &self.config.server_config.query_access;
+        if self.config.didcomm_config.is_enabled
+            && self.config.didcomm_config.acl_mode == AccessListModeType::ExplicitAllow
+            && self.config.didcomm_config.transport_flags.rest
+            && *query_access == QueryAccess::Public
+        {
+            // Only a host building the config itself gets here: the
+            // environment loader derives both from the same `ACL_MODE`.
+            return Err(BoxError::from(
+                "the registry is private over DIDComm (ACL_MODE ExplicitAllow) but would answer \
+                 REST queries for anyone: set `server_config.query_access` to \
+                 `QueryAccess::Refused` or `QueryAccess::BearerJwt`, or turn REST off",
+            ));
+        }
         let query_gate = if self.config.didcomm_config.transport_flags.rest
             || *query_access == QueryAccess::Public
         {
@@ -559,17 +572,6 @@ impl TrustRegistryBuilder {
             QueryGate::Closed
         };
         let query_gate = Arc::new(query_gate);
-        if self.config.didcomm_config.is_enabled
-            && self.config.didcomm_config.acl_mode == AccessListModeType::ExplicitAllow
-            && *query_access == QueryAccess::Public
-        {
-            // Only a host building the config itself gets here: the
-            // environment loader derives both from the same `ACL_MODE`.
-            warn!(
-                "the registry is private over DIDComm (ACL_MODE ExplicitAllow) but answers \
-                 REST queries for anyone: set `server_config.query_access` to keep them private"
-            );
-        }
 
         let available = self
             .capabilities

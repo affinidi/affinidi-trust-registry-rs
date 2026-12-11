@@ -194,18 +194,12 @@ mod tests {
                 jwks_url: None,
             }))
         );
-        // No audience: accepted, the `aud` claim is not checked (warned).
-        assert_eq!(
-            query_access_with(&[
-                ("ACL_MODE", "ExplicitAllow"),
-                ("JWT_ISSUER", "https://id.example"),
-            ]),
-            Ok(QueryAccess::BearerJwt(JwtQueryAuth {
-                issuer: "https://id.example".into(),
-                audience: None,
-                jwks_url: None,
-            }))
-        );
+        let err = query_access_with(&[
+            ("ACL_MODE", "ExplicitAllow"),
+            ("JWT_ISSUER", "https://id.example"),
+        ])
+        .expect_err("an issuer without an audience");
+        assert!(err.starts_with("JWT_AUDIENCE must be set"), "{err}");
         let err = query_access_with(&[("ACL_MODE", "Private")]).expect_err("a typo");
         assert!(err.contains("ACL_MODE"), "{err}");
     }
@@ -255,6 +249,7 @@ mod tests {
         let err = load(&[
             ("ACL_MODE", "ExplicitAllow"),
             ("JWT_ISSUER", "http://id.example"),
+            ("JWT_AUDIENCE", "trust-registry"),
         ])
         .await
         .expect_err("plain http");
