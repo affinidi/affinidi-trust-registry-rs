@@ -134,9 +134,14 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
                 DataIntegrityError::Resolver(message)
                     if classify_resolver_error(message) == ResolutionFailure::Transient =>
                 {
+                    // Debug formatting: `vm` is the sender's, and the resolver's
+                    // message may quote it, so control characters are escaped
+                    // rather than written into the log (CWE-117).
                     tracing::warn!(
-                        "resolving {vm} for a Trust Task proof failed transiently ({message}); \
-                         answering unavailable so the sender retries"
+                        verification_method = ?vm,
+                        reason = ?message,
+                        "resolving a Trust Task proof's verification method failed \
+                         transiently; answering unavailable so the sender retries"
                     );
                     DataIntegrityError::Resolver(RESOLUTION_UNAVAILABLE.to_string())
                 }
@@ -887,6 +892,51 @@ pub(crate) mod tests {
             verify_write_proof(&verifier, None, &tampered).await,
             Err(RejectReason::ProofInvalid { .. })
         ));
+    }
+
+    /// A `did:peer:2` carrying two ML-DSA keys is refused by the resolver
+    /// cache's size guard before it is parsed or resolved, and nothing is
+    /// cached; a write naming it is refused as `proofInvalid`, not answered
+    /// `unavailable`, so the sender is not invited to retry. The cache leaves
+    /// one ML-DSA key per DID uncounted (affinidi-did-resolver-cache-sdk
+    /// 0.10.4); 0.10.3 left up to `max_did_parts` uncounted, so anyone could
+    /// mint distinct DIDs of many unchecked 2592-byte keys and cost the
+    /// registry decoding and cache memory before any proof was checked.
+    #[tokio::test]
+    async fn a_did_peer_2_with_two_ml_dsa_keys_is_refused_before_resolution() {
+        use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
+
+        let generated = Secret::generate_ml_dsa_87(None, Some(&[74; 32]));
+        let multikey = generated.get_public_keymultibase().expect("multikey");
+        let x25519 = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        let did = format!("did:peer:2.V{multikey}.V{multikey}.E{x25519}");
+        let mut key = generated;
+        key.id = format!("{did}#key-1");
+
+        let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("a resolver cache");
+        let err = client.resolve(&did).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "{err}");
+        // Refused by the size guard, not by parsing: keys no parse would
+        // accept, in the same shape, are refused the same way.
+        let junk = format!("z{}", "0".repeat(multikey.len() - 1));
+        let err = client
+            .resolve(&format!("did:peer:2.V{junk}.V{junk}.E{x25519}"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds the limit"), "{err}");
+        let cache = client.get_cache();
+        cache.run_pending_tasks().await;
+        assert_eq!(cache.entry_count(), 0);
+
+        let verifier = erase_verifier(Verifier::with_resolver(Arc::new(
+            AuthenticationKeyResolver::new(Arc::new(client)),
+        )));
+        let doc = signed_put(&did, &key, CryptoSuite::MlDsa87Jcs2024).await;
+        let reason = refusal_reason(&verifier, &doc).await;
+        assert!(reason.contains("exceeds the limit"), "{reason}");
     }
 
     /// A mismatched `alg`: the suite a proof names does not choose the
