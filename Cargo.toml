@@ -42,10 +42,11 @@ affinidi-messaging-core = "0.1.15"
 affinidi-did-common = "0.6.3"
 # Floors only, reached through affinidi-tdk and trust-tasks-proof: 0.10.1 is
 # the first affinidi-data-integrity with `mldsa65-jcs-2024` and
-# `mldsa87-jcs-2024` (0.10.2 signs `mldsa44-*` `proofValue` as base64url, per
-# the W3C suites), and 0.7.2 the first affinidi-secrets-resolver that reads
-# an ML-DSA secret from an RFC 9964 AKP `privateKeyJwk`.
-affinidi-data-integrity = { version = "0.10.2", default-features = false }
+# `mldsa87-jcs-2024`, and 0.7.2 the first affinidi-secrets-resolver that reads
+# an ML-DSA secret from an RFC 9964 AKP `privateKeyJwk`. Held at 0.10.1: 0.10.2
+# signs `mldsa44-*` with a base64url `proofValue` that trust-tasks-proof
+# <= 0.46.0 refuses; it moves with trust-tasks-proof 0.46.1.
+affinidi-data-integrity = { version = "0.10.1", default-features = false }
 # Feature only: the resolver cache affinidi-tdk re-exports as
 # `affinidi_tdk::did_resolver`. 0.10.3 is the first with `ml-dsa`.
 affinidi-did-resolver-cache-sdk = { version = "0.10.3", default-features = false }

@@ -115,11 +115,10 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
         // verifier then refuses a cryptosuite that does not match it
         // (`KeyTypeMismatch`): ML-DSA-44 verifies only `mldsa44-jcs-2024`,
         // ML-DSA-65 only `mldsa65-jcs-2024`, ML-DSA-87 only
-        // `mldsa87-jcs-2024`. An `mldsa65-jcs-2024` proof, and an
-        // `mldsa44-jcs-2024` proof as affinidi-data-integrity 0.10.2 signs it,
-        // are still refused before any resolver sees them: their `proofValue`
-        // is base64url (`u`), and trust-tasks-proof's [`Verifier`] (<= 0.46.0)
-        // admits only base58btc (`z`) for the `mldsa*` suites.
+        // `mldsa87-jcs-2024`. An `mldsa65-jcs-2024` proof is still refused
+        // before any resolver sees it: its `proofValue` is base64url (`u`),
+        // and trust-tasks-proof's [`Verifier`] admits only base58btc (`z`)
+        // for the `mldsa*` suites.
         //
         // TODO(TDK): drop this once the registry is on a trust-tasks-proof
         // whose `CachedDidResolver` maps the ML-DSA multicodecs (0.46.1).
@@ -600,25 +599,6 @@ pub(crate) mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    /// `doc` with its proof's `proofValue` re-encoded as base58btc (`z`), as
-    /// affinidi-data-integrity 0.10.1 and earlier wrote an `mldsa44-*` proof.
-    /// The encoding is not signed, so the proof is the same proof.
-    fn as_base58btc(doc: &TrustTask<Value>) -> TrustTask<Value> {
-        use base64::Engine as _;
-
-        let mut value = serde_json::to_value(doc).unwrap();
-        let proof_value = value["proof"]["proofValue"].as_str().unwrap().to_string();
-        let encoded = proof_value
-            .strip_prefix('u')
-            .expect("a base64url proofValue");
-        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded)
-            .unwrap();
-        value["proof"]["proofValue"] =
-            Value::String(affinidi_encoding::encode_base58btc(&signature));
-        serde_json::from_value(value).unwrap()
-    }
-
     /// The registry's resolver-backed verifier, over a resolver that resolves
     /// classical `did:key`s as the resolver cache does.
     fn registry_verifier() -> Arc<dyn DynProofVerifier> {
@@ -636,16 +616,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// ML-DSA-44: a write signed `mldsa44-jcs-2024` by an ML-DSA-44 `did:key`,
-    /// its `proofValue` base58btc as affinidi-data-integrity 0.10.1 and
-    /// earlier write it, verifies through the registry's resolver-backed
-    /// verifier, which resolves the key offline. The network resolver behind
-    /// it would refuse the DID (here: not found), so passing proves it is
-    /// never asked.
+    /// ML-DSA-44: a write signed `mldsa44-jcs-2024` by an ML-DSA-44 `did:key`
+    /// verifies through the registry's resolver-backed verifier, which
+    /// resolves the key offline. The network resolver behind it would refuse
+    /// the DID (here: not found), so passing proves it is never asked.
     #[tokio::test]
     async fn an_ml_dsa_44_write_verifies_without_the_network_resolver() {
         let (key, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[44; 32])));
-        let doc = as_base58btc(&signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await);
+        let doc = signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await;
 
         verify_write_proof(&verifier_failing_with(not_found()), None, &doc)
             .await
@@ -660,32 +638,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_tampered_ml_dsa_44_write_is_refused() {
         let (key, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[45; 32])));
-        let mut doc = as_base58btc(&signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await);
+        let mut doc = signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await;
         doc.id = "put-2".to_string();
-        let reason = refusal_reason(&registry_verifier(), &doc).await;
-        assert!(!reason.contains("base58btc"), "{reason}");
-    }
-
-    /// Known limit, pinned: an `mldsa44-jcs-2024` write as affinidi-data-
-    /// integrity 0.10.2 signs it, with a base64url (`u`) `proofValue` per W3C
-    /// Quantum-Resistant Cryptosuites v1.0, is refused: trust-tasks-proof's
-    /// [`Verifier`] (0.44 – 0.46.0) bounds it as base58btc (`z`). This lifts
-    /// with trust-tasks-proof 0.46.1, which admits both; this test then
-    /// fails, and becomes an accept test.
-    #[tokio::test]
-    async fn a_base64url_ml_dsa_44_write_is_refused_until_trust_tasks_proof_admits_it() {
-        let (key, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[43; 32])));
-        let doc = signed_put(&did, &key, CryptoSuite::MlDsa44Jcs2024).await;
-        let proof_value = doc.proof.as_ref().unwrap().proof_value.clone();
-        assert!(proof_value.starts_with('u'), "{proof_value:.8}");
-
-        for verifier in [
-            verifier_failing_with(not_found()),
-            erase_verifier(Verifier::for_did_key()),
-        ] {
-            let reason = refusal_reason(&verifier, &doc).await;
-            assert!(reason.contains("base58btc"), "{reason}");
-        }
+        assert!(matches!(
+            verify_write_proof(&registry_verifier(), None, &doc).await,
+            Err(RejectReason::ProofInvalid { .. })
+        ));
     }
 
     /// A proof naming `key`'s verification method under `suite`, over a
@@ -695,7 +653,7 @@ pub(crate) mod tests {
         let (named, did) = did_key_of(key);
         let (mut signer, _) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[46; 32])));
         signer.id = named.id.clone();
-        let doc = as_base58btc(&signed_put(&did, &signer, CryptoSuite::MlDsa44Jcs2024).await);
+        let doc = signed_put(&did, &signer, CryptoSuite::MlDsa44Jcs2024).await;
         relabelled(&doc, suite)
     }
 

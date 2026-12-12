@@ -136,9 +136,6 @@ serial_test.workspace = true
 tower.workspace = true
 # Paused-clock tests (`tokio::time::advance`).
 tokio = { workspace = true, features = ["test-util"] }
-# Re-encodes an `mldsa44-*` proofValue as base58btc, as affinidi-data-integrity
-# 0.10.1 and earlier wrote it. The copy the TDK crates already resolve.
-affinidi-encoding = "0.2.1"
 
 [[bin]]
 name = "trust-registry"

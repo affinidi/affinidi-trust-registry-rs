@@ -181,22 +181,18 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Changed
 
-- **TDK floors: affinidi-did-resolver-cache-sdk 0.10.3, affinidi-did-common
-  0.6.3, affinidi-data-integrity 0.10.2; affinidi-tsp 0.6.1 in the lockfile.**
-  affinidi-did-resolver-cache-sdk 0.10.3 also moves the lockfile to
-  affinidi-did-webs 0.16, affinidi-keri 0.9, did-scid 0.6.2 and didwebvh-rs
-  0.8.6.
-  - affinidi-data-integrity 0.10.2 signs `mldsa44-jcs-2024` with a base64url
-    (`u`) `proofValue`, as W3C Quantum-Resistant Cryptosuites v1.0 requires,
-    instead of base58btc (`z`). A registry whose profile signs replies with an
-    ML-DSA-44 key now sends them that way, and a requester verifying through
-    trust-tasks-proof ≤ 0.46.0 refuses them until it moves to 0.46.1, which
-    admits both encodings.
-  - Writes: an `mldsa44-jcs-2024` proof with a `z` `proofValue` (from a
-    sender on affinidi-data-integrity ≤ 0.10.1) still verifies; one with a
-    `u` `proofValue` (a sender on 0.10.2) is refused by trust-tasks-proof
-    0.44's verifier, as `mldsa65-jcs-2024` already was (pinned by a test that
-    fails when it is admitted).
+- **TDK floors: affinidi-did-resolver-cache-sdk 0.10.3 and affinidi-did-common
+  0.6.3; affinidi-tsp 0.6.1 in the lockfile.** affinidi-did-resolver-cache-sdk
+  0.10.3 also moves the lockfile to affinidi-did-webs 0.16, affinidi-keri 0.9,
+  did-scid 0.6.2 and didwebvh-rs 0.8.6.
+  - affinidi-data-integrity stays at 0.10.1. Its 0.10.2 signs
+    `mldsa44-jcs-2024` with a base64url (`u`) `proofValue`, as W3C
+    Quantum-Resistant Cryptosuites v1.0 requires, which trust-tasks-proof
+    ≤ 0.46.0 (this registry's verifier, and its requesters') refuses: an
+    ML-DSA-44 reply would stop verifying. Follow-up: that encoding moves in
+    together with trust-tasks-proof 0.46.1 (trust-tasks-rs 0.45 line), which
+    admits both encodings and maps ML-DSA keys in `CachedDidResolver`, in a
+    separate change.
 
 ## 0.32.0 (2026-11-25)
 
