@@ -644,7 +644,17 @@ impl TrustRegistryBuilder {
 
         let verifier = match self.verifier {
             Some(v) => v,
-            None => crate::trust_tasks::build_verifier(&health, &shutdown).await,
+            None => {
+                // An admin's did:scid version floor must outlive a restart, or
+                // its former host could serve the log from before a key
+                // rotation. A floor file that cannot be read stops the start.
+                let floors = crate::trust_tasks::ScidFloors::load(
+                    self.config.server_config.scid_floor_state_path(),
+                    &self.config.didcomm_config.admin_config.admin_dids,
+                )
+                .map_err(BoxError::from)?;
+                crate::trust_tasks::build_verifier_with_floors(&health, &shutdown, floors).await
+            }
         };
 
         let message_id_config = self.config.storage_config.message_id_config;

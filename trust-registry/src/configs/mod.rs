@@ -58,6 +58,7 @@ impl TrustRegistryConfig {
         Self {
             server_config: ServerConfig {
                 capability_state_path: Some(data_dir.join("capabilities.json")),
+                scid_floor_state_path: Some(data_dir.join("scid-floors.json")),
                 ..Default::default()
             },
             storage_config: StorageConfig::default(),
@@ -97,6 +98,7 @@ mod tests {
             std::env::set_var("LISTEN_ADDRESS", "10.0.0.1:9999");
             std::env::set_var("CORS_ALLOWED_ORIGINS", "https://evil.example");
             std::env::set_var("TR_CAPABILITY_STATE", "/tmp/hijacked.json");
+            std::env::set_var("TR_SCID_FLOOR_STATE", "/tmp/hijacked-floors.json");
             std::env::set_var("TR_STORAGE_BACKEND", "redis");
             std::env::set_var("ENABLE_DIDCOMM", "true");
             std::env::set_var("TR_MESSAGING_STORE_PATH", "/tmp/hijacked-messaging");
@@ -127,6 +129,10 @@ mod tests {
             std::path::PathBuf::from("/srv/host/registry/capabilities.json")
         );
         assert_eq!(
+            config.server_config.scid_floor_state_path(),
+            std::path::PathBuf::from("/srv/host/registry/scid-floors.json")
+        );
+        assert_eq!(
             config.storage_config.storage_backend,
             TrustStorageBackend::default()
         );
@@ -138,6 +144,7 @@ mod tests {
                 "LISTEN_ADDRESS",
                 "CORS_ALLOWED_ORIGINS",
                 "TR_CAPABILITY_STATE",
+                "TR_SCID_FLOOR_STATE",
                 "TR_STORAGE_BACKEND",
                 "ENABLE_DIDCOMM",
                 "TR_MESSAGING_STORE_PATH",
