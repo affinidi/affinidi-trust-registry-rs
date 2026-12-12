@@ -51,9 +51,11 @@ impl std::fmt::Debug for ReplySigner {
 ///   affinidi-data-integrity defines it after them (JCS, SHA-512, base58btc)
 ///   and makes it the suite of an ML-DSA-87 key.
 ///
-/// Known limit: an `mldsa65-jcs-2024` proof carries a base64url `proofValue`,
-/// which trust-tasks-proof's verifier (0.44 – 0.46) does not yet admit, so a
-/// requester verifying through it refuses such a reply until it does.
+/// Known limit: an `mldsa65-jcs-2024` proof, and since affinidi-data-integrity
+/// 0.10.2 an `mldsa44-jcs-2024` one, carries a base64url `proofValue` (as the
+/// W3C suites require), which trust-tasks-proof's verifier (0.44 – 0.46.0)
+/// does not yet admit, so a requester verifying through it refuses such a
+/// reply until it does (0.46.1 admits both).
 ///
 /// A key with no suite is passed over: [`ReplySigner::from_profile`] goes on
 /// to the profile's next signing key.
@@ -140,9 +142,9 @@ mod tests {
 
     /// Each ML-DSA parameter set signs with its own suite, and the reply
     /// verifies against the key: through trust-tasks-proof's verifier for
-    /// ML-DSA-44 and -87, and through affinidi-data-integrity directly for
-    /// ML-DSA-65, whose base64url `proofValue` trust-tasks-proof does not yet
-    /// admit.
+    /// ML-DSA-87, and through affinidi-data-integrity directly for ML-DSA-44
+    /// and -65, whose base64url `proofValue` trust-tasks-proof (<= 0.46.0)
+    /// does not yet admit.
     #[tokio::test]
     #[allow(deprecated)] // the 0.1 record type names the document
     async fn an_ml_dsa_key_signs_replies_with_its_parameter_sets_suite() {
@@ -154,7 +156,7 @@ mod tests {
             (
                 Secret::generate_ml_dsa_44(None, Some(&[4; 32])),
                 "mldsa44-jcs-2024",
-                true,
+                false,
             ),
             (
                 Secret::generate_ml_dsa_65(None, Some(&[5; 32])),

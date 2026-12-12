@@ -336,3 +336,114 @@ async fn closing_an_owned_connection_is_bounded() {
     .await
     .expect("bounded");
 }
+
+/// A `did:peer:2` with `key` (multibase) under `V` and a fresh X25519 key
+/// under `E`; the X25519 secret is named `#key-2`, as the DID resolves it.
+fn peer_did(
+    signing_multibase: String,
+) -> (String, affinidi_tdk::secrets_resolver::secrets::Secret) {
+    use affinidi_tdk::did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+    let mut x25519 = Secret::generate_x25519(None, None).unwrap();
+    let keys = [
+        PeerCreateKey::from_multibase(PeerKeyPurpose::Verification, signing_multibase),
+        PeerCreateKey::from_multibase(
+            PeerKeyPurpose::Encryption,
+            x25519.get_public_keymultibase().unwrap(),
+        ),
+    ];
+    let (did, _) = DID::generate_peer(&keys, None).unwrap();
+    let did = did.to_string();
+    x25519.id = format!("{did}#key-2");
+    (did, x25519)
+}
+
+/// A DIDComm message signed with an ML-DSA key and authcrypted, from a
+/// `did:peer:2` holding that key, unpacks and verifies through an ATM with the
+/// registry's (default) unpack policy, which resolves the sender through the
+/// resolver cache. Such a DID is over 1800 characters, past the cache's
+/// 1000-byte `max_did_size_in_bytes`: it resolves only with the cache's
+/// `ml-dsa` feature, which does not count an ML-DSA key the DID carries.
+#[tokio::test]
+async fn an_ml_dsa_signed_message_from_a_did_peer_unpacks_and_verifies() {
+    use affinidi_tdk::affinidi_crypto::jose::key_agreement::{
+        Curve, PrivateKeyAgreement, PublicKeyAgreement,
+    };
+    use affinidi_tdk::didcomm::jwe::encrypt::authcrypt;
+    use affinidi_tdk::didcomm::jws::{sign::sign_ml_dsa, verify::MlDsaParameterSet};
+    use affinidi_tdk::secrets_resolver::{SecretsResolver, secrets::Secret};
+
+    let tdk = TDKSharedState::new(
+        TDKConfig::builder()
+            .with_load_environment(false)
+            .build()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let registry_ed25519 = Secret::generate_ed25519(None, None);
+    let (registry_did, registry_x25519) =
+        peer_did(registry_ed25519.get_public_keymultibase().unwrap());
+    tdk.secrets_resolver().insert(registry_x25519.clone()).await;
+    let atm = ATM::new(ATMConfig::builder().build().unwrap(), Arc::new(tdk))
+        .await
+        .unwrap();
+
+    for (set, seed) in [
+        (MlDsaParameterSet::MlDsa44, [44u8; 32]),
+        (MlDsaParameterSet::MlDsa65, [65u8; 32]),
+        (MlDsaParameterSet::MlDsa87, [87u8; 32]),
+    ] {
+        let signing = match set {
+            MlDsaParameterSet::MlDsa44 => Secret::generate_ml_dsa_44(None, Some(&seed)),
+            MlDsaParameterSet::MlDsa65 => Secret::generate_ml_dsa_65(None, Some(&seed)),
+            _ => Secret::generate_ml_dsa_87(None, Some(&seed)),
+        };
+        let (did, sender_x25519) = peer_did(signing.get_public_keymultibase().unwrap());
+        assert!(did.len() > 1000, "{set}: {}", did.len());
+        let signer_kid = format!("{did}#key-1");
+
+        let payload = json!({
+            "id": format!("mldsa-{}", seed[0]),
+            "type": "https://didcomm.org/test/1.0/msg",
+            "from": did,
+            "to": [registry_did],
+            "body": {},
+        })
+        .to_string();
+        let seal = |signed: String| {
+            authcrypt(
+                signed.as_bytes(),
+                &sender_x25519.id,
+                &PrivateKeyAgreement::from_raw_bytes(
+                    Curve::X25519,
+                    sender_x25519.get_private_bytes(),
+                )
+                .unwrap(),
+                &[(
+                    registry_x25519.id.as_str(),
+                    &PublicKeyAgreement::from_raw_bytes(
+                        Curve::X25519,
+                        registry_x25519.get_public_bytes(),
+                    )
+                    .unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+
+        let jwe = seal(sign_ml_dsa(payload.as_bytes(), &signer_kid, set, &seed).unwrap());
+        let (message, meta) = atm
+            .unpack(&jwe)
+            .await
+            .unwrap_or_else(|e| panic!("{set}: {e}"));
+        assert_eq!(message.from.as_deref(), Some(did.as_str()));
+        assert!(meta.authenticated && meta.non_repudiation, "{set}");
+        assert_eq!(meta.sign_from.as_deref(), Some(signer_kid.as_str()));
+
+        // Signed by another key of the same parameter set, as this DID's key.
+        let forged = seal(sign_ml_dsa(payload.as_bytes(), &signer_kid, set, &[1; 32]).unwrap());
+        assert!(atm.unpack(&forged).await.is_err(), "{set}");
+    }
+}

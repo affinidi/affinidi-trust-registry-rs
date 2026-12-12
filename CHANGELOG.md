@@ -163,6 +163,40 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
     multicodec. An ML-DSA `did:key` still resolves through the registry's
     offline bridge: affinidi-did-common 0.6.2's `did:key` resolution refuses
     the ML-DSA multicodecs too.
+- **ML-DSA `did:key` and `did:peer` senders resolve.** `trust-registry` turns
+  on affinidi-did-resolver-cache-sdk's `ml-dsa` feature (0.10.3, over
+  affinidi-did-common 0.6.3) on the resolver cache affinidi-tdk re-exports.
+  An ML-DSA `did:key` or `did:peer:0`, and a `did:peer:2` with an ML-DSA key
+  under a signing purpose, resolve locally; the cache's 1000-byte
+  `max_did_size_in_bytes` does not count an ML-DSA key the DID carries (such a
+  DID is 1804 characters or more) and still counts every other byte.
+  - A DIDComm message signed with an ML-DSA key and authcrypted, from a
+    `did:peer:2` holding that key and an X25519 key, now unpacks and verifies
+    (before, the sender's DID was refused as oversized).
+  - Trust Task writes: the resolver cache now resolves an ML-DSA `did:key`,
+    but trust-tasks-proof 0.44's `CachedDidResolver` still maps no ML-DSA
+    multicodec, so the offline `did:key` bridge stays (pinned by a test that
+    fails when it can go). A `did:web` / `did:webvh` writer's ML-DSA key is
+    still refused.
+
+### Changed
+
+- **TDK floors: affinidi-did-resolver-cache-sdk 0.10.3, affinidi-did-common
+  0.6.3, affinidi-data-integrity 0.10.2; affinidi-tsp 0.6.1 in the lockfile.**
+  affinidi-did-resolver-cache-sdk 0.10.3 also moves the lockfile to
+  affinidi-did-webs 0.16, affinidi-keri 0.9, did-scid 0.6.2 and didwebvh-rs
+  0.8.6.
+  - affinidi-data-integrity 0.10.2 signs `mldsa44-jcs-2024` with a base64url
+    (`u`) `proofValue`, as W3C Quantum-Resistant Cryptosuites v1.0 requires,
+    instead of base58btc (`z`). A registry whose profile signs replies with an
+    ML-DSA-44 key now sends them that way, and a requester verifying through
+    trust-tasks-proof ≤ 0.46.0 refuses them until it moves to 0.46.1, which
+    admits both encodings.
+  - Writes: an `mldsa44-jcs-2024` proof with a `z` `proofValue` (from a
+    sender on affinidi-data-integrity ≤ 0.10.1) still verifies; one with a
+    `u` `proofValue` (a sender on 0.10.2) is refused by trust-tasks-proof
+    0.44's verifier, as `mldsa65-jcs-2024` already was (pinned by a test that
+    fails when it is admitted).
 
 ## 0.32.0 (2026-11-25)
 

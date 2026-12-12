@@ -27,6 +27,14 @@ trust-tasks-proof = { workspace = true, features = ["ml-dsa"] }
 # `mldsa87-jcs-2024` suites, and ML-DSA secrets read from an AKP JWK.
 affinidi-data-integrity = { workspace = true, features = ["ml-dsa"] }
 affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
+# `ml-dsa` on the resolver cache affinidi-tdk re-exports (one copy, so the
+# feature reaches it): an ML-DSA `did:key` or `did:peer` resolves, its key not
+# counted against the cache's 1000-byte `max_did_size_in_bytes`. The messaging
+# SDK resolves the sender of a signed DIDComm message through this cache. The
+# Trust Task proof verifier does too, but its `CachedDidResolver`
+# (trust-tasks-proof 0.44) maps no ML-DSA key yet, so an ML-DSA `did:key`
+# writer still goes through the offline bridge in `trust_tasks::proof`.
+affinidi-did-resolver-cache-sdk = { workspace = true, features = ["ml-dsa"] }
 trust-tasks-https.workspace = true
 trust-tasks-didcomm.workspace = true
 async-trait.workspace = true
@@ -128,6 +136,9 @@ serial_test.workspace = true
 tower.workspace = true
 # Paused-clock tests (`tokio::time::advance`).
 tokio = { workspace = true, features = ["test-util"] }
+# Re-encodes an `mldsa44-*` proofValue as base58btc, as affinidi-data-integrity
+# 0.10.1 and earlier wrote it. The copy the TDK crates already resolve.
+affinidi-encoding = "0.2.1"
 
 [[bin]]
 name = "trust-registry"
