@@ -34,6 +34,7 @@ use trust_tasks_proof::affinidi::{
 use trust_tasks_rs::{DynProofVerifier, RejectReason, TrustTask, erase_verifier};
 
 use crate::trust_tasks::descriptor::descriptor;
+use crate::trust_tasks::scid_floors::ScidFloors;
 
 /// The only `proofPurpose` a registry write may carry (VTI-KEY-106).
 pub const WRITE_PROOF_PURPOSE: &str = "authentication";
@@ -341,14 +342,37 @@ impl DynProofVerifier for RegistryVerifier {
     }
 }
 
-/// Build the resolver-backed verifier, accepting only keys the signer lists
-/// under `authentication`.
-async fn resolver_verifier() -> Result<Arc<dyn DynProofVerifier>, String> {
+/// Build the resolver cache the verifier resolves through. With `floors`, the
+/// admins' stored did:scid version floors are seeded into it before it
+/// resolves anything, and kept up to date until `shutdown`.
+async fn resolver_client(
+    floors: Option<&ScidFloors>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<DIDCacheClient, String> {
     use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
 
     let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(floors) = floors.filter(|floors| !floors.is_empty()) {
+        let seeded = floors.seed(&client);
+        let _writer = floors.persist(&client, shutdown.clone());
+        tracing::info!(
+            seeded,
+            path = %floors.path().display(),
+            "did:scid admin version floors seeded"
+        );
+    }
+    Ok(client)
+}
+
+/// Build the resolver-backed verifier, accepting only keys the signer lists
+/// under `authentication`.
+async fn resolver_verifier_with(
+    floors: Option<ScidFloors>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<Arc<dyn DynProofVerifier>, String> {
+    let client = resolver_client(floors.as_ref(), &shutdown).await?;
     let resolver = Arc::new(AuthenticationKeyResolver::new(Arc::new(client)));
     Ok(erase_verifier(Verifier::with_resolver(resolver)))
 }
@@ -364,12 +388,39 @@ async fn resolver_verifier() -> Result<Arc<dyn DynProofVerifier>, String> {
 /// cancelled; the full verifier is swapped in the moment it does.
 ///
 /// This verifier builds its own resolver cache; it does not share the one the
-/// DIDComm stack holds.
+/// DIDComm stack holds. It keeps no did:scid version floors across a restart:
+/// a registry with did:scid admins uses [`build_verifier_with_floors`].
 pub async fn build_verifier(
     health: &Arc<crate::health::RegistryHealth>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Arc<dyn DynProofVerifier> {
-    build_verifier_with(resolver_verifier, health, shutdown).await
+    let writer_shutdown = shutdown.clone();
+    build_verifier_with(
+        move || resolver_verifier_with(None, writer_shutdown.clone()),
+        health,
+        shutdown,
+    )
+    .await
+}
+
+/// [`build_verifier`], with the admins' did:scid version floors kept across a
+/// restart: `floors` are seeded into the resolver before it verifies anything,
+/// and each newer version or new source the resolver verifies for an admin's
+/// did:scid is written back to the floor file (see [`ScidFloors`]). Without
+/// them, after a restart an admin's former host could serve the log from
+/// before a key rotation, and the rotated-out key would sign writes again.
+pub async fn build_verifier_with_floors(
+    health: &Arc<crate::health::RegistryHealth>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    floors: ScidFloors,
+) -> Arc<dyn DynProofVerifier> {
+    let writer_shutdown = shutdown.clone();
+    build_verifier_with(
+        move || resolver_verifier_with(Some(floors.clone()), writer_shutdown.clone()),
+        health,
+        shutdown,
+    )
+    .await
 }
 
 async fn build_verifier_with<F, Fut>(
@@ -809,6 +860,71 @@ pub(crate) mod tests {
             let reason = refusal_reason(&verifier, &doc).await;
             assert!(reason.contains("unsupported multicodec 0x1212"), "{reason}");
         }
+    }
+
+    /// An admin's did:scid version floor outlives a restart. The version the
+    /// resolver verified before the restart is in the new resolver before it
+    /// resolves anything, so the admin's former host cannot serve the log from
+    /// before a key rotation to an empty resolver. Without the floor file, a
+    /// fresh resolver knows nothing about the admin.
+    #[tokio::test]
+    async fn an_admins_did_scid_floor_survives_a_restart() {
+        use affinidi_tdk::did_resolver::network_resolvers::{ScidSourceRecord, ScidVersion};
+        use tokio_util::sync::CancellationToken;
+        const ADMIN: &str = "did:scid:vh:1:QmRestartAdmin";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scid-floors.json");
+        let admin_dids = vec![format!("{ADMIN}?src=admin.example.com")];
+
+        // Before the restart: the resolver has verified version 5 of the
+        // admin's log, and then found it at a new host.
+        let running = CancellationToken::new();
+        let floors = ScidFloors::load(&path, &admin_dids).unwrap();
+        let before = resolver_client(Some(&floors), &running).await.unwrap();
+        before.scid_sources().seed(&ScidSourceRecord {
+            did: ADMIN.to_string(),
+            sources: Vec::new(),
+            version: Some(ScidVersion {
+                number: 5,
+                id: "5-QmAfterRotation".to_string(),
+            }),
+        });
+        assert!(
+            before
+                .scid_sources()
+                .add_source(&format!("{ADMIN}?src=moved.example.com"))
+        );
+        let mut written = false;
+        for _ in 0..100 {
+            if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("5-QmAfterRotation")) {
+                written = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            written,
+            "the admin's floor was not written before the restart"
+        );
+        running.cancel();
+
+        // A resolver with no floor file is what the registry had before.
+        let empty = resolver_client(None, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(empty.scid_sources().record(ADMIN).is_none());
+
+        // After the restart: the registry's resolver starts from the floor.
+        let restarted = ScidFloors::load(&path, &admin_dids).unwrap();
+        let after = resolver_client(Some(&restarted), &CancellationToken::new())
+            .await
+            .unwrap();
+        let record = after
+            .scid_sources()
+            .record(ADMIN)
+            .expect("the admin's record after the restart");
+        assert_eq!(record.version.map(|v| v.number), Some(5));
+        assert!(record.sources.iter().any(|s| s == "moved.example.com"));
     }
 
     /// Why the `did:key` bridge above stays: affinidi-did-common 0.6.2's

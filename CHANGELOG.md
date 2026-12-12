@@ -91,6 +91,20 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Security
 
+- **did:scid admins' version floors survive a restart.** The resolver refuses
+  a did:scid log older than one it has verified, but kept that in memory, so
+  after a restart an admin's former host could serve the log from before a
+  key rotation, and the rotated-out key would sign writes again. The registry
+  now keeps the floor of each did:scid admin in `TR_SCID_FLOOR_STATE`
+  (`ServerConfig::scid_floor_state_path`; default
+  `./.trust-registry/scid-floors.json`, and `scid-floors.json` in the data
+  directory of `TrustRegistryConfig::embedded`). It seeds the floors, and the
+  sources of admin DIDs configured with `?src=`, into the verifier's resolver
+  before it verifies anything, writes each newer version or new source back,
+  and refuses to start when the file cannot be read. A host that builds the
+  verifier itself uses the new `build_verifier_with_floors`; `build_verifier`
+  keeps no floors.
+
 - **p521 0.14.1 (RUSTSEC-2026-0662).** The lock moves from 0.14.0, whose
   prehash signing APIs can leak the private key, to the fixed release, with
   ecdsa 0.17.1. serde moves from the yanked 1.0.229 to 1.0.230.

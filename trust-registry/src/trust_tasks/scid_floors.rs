@@ -1,0 +1,483 @@
+//! did:scid version floors for the registry's admins that survive a restart.
+//!
+//! A did:scid identity is the bare DID; the `?src=` it is presented with is
+//! only a locator. The resolver refuses a log older than one it has verified
+//! for that identity, and checks an unknown source against the sources it
+//! knows, but it keeps that record in memory. A log that has moved still names
+//! its former host in its early entries, so after a restart that host could
+//! serve the pre-move log, signed with a key the controller has since rotated
+//! away, to an empty resolver. The rotated-out key of an admin would then sign
+//! registry writes again.
+//!
+//! So the registry keeps the resolver's record of each admin's did:scid in a
+//! file and seeds it back at boot:
+//!
+//! - [`ScidFloors::load`] reads the file before the verifier is built. A file
+//!   that cannot be read stops the registry: starting without the floors would
+//!   accept the very logs they refuse.
+//! - [`ScidFloors::seed`] merges the stored records into the verifier's
+//!   resolver before it verifies anything, with the sources of admin DIDs that
+//!   are configured with `?src=`. A seeded version raises the floor and never
+//!   lowers it.
+//! - [`ScidFloors::persist`] hooks the resolver, so a newer version or a new
+//!   source for an admin's did:scid is written as it is verified, and sweeps
+//!   the resolver's records every [`SWEEP_INTERVAL`] for a change the hook
+//!   missed.
+//!
+//! Only admins' identities are kept: their keys authorise the registry's
+//! writes. The file holds at most one record per admin, each at most
+//! [`MAX_RECORD_BYTES`]. It is written whole, through a new temporary file
+//! (mode 0600) and a rename.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use affinidi_tdk::did_resolver::DIDCacheClient;
+use affinidi_tdk::did_resolver::network_resolvers::ScidSourceRecord;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// How often the writer re-reads the resolver's records and writes any admin
+/// record that changed since it last wrote the file.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// The largest serialised record stored or seeded. A record holds a DID, at
+/// most a few sources and one version, so a genuine one is far smaller.
+pub const MAX_RECORD_BYTES: usize = 4096;
+
+/// The largest floor file read. Larger is refused like a corrupt file.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Records waiting to be written. The resolver's listener runs on the
+/// resolving task and must not block, so it hands records over here and leaves
+/// one to the next sweep when the writer is this far behind.
+const PENDING_WRITES: usize = 256;
+
+/// The file's content.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FloorFile {
+    #[serde(default)]
+    records: Vec<ScidSourceRecord>,
+}
+
+/// The registry admins' did:scid version floors, kept in a file.
+#[derive(Debug, Clone)]
+pub struct ScidFloors {
+    path: PathBuf,
+    /// The admins' did:scid identities, as bare DIDs.
+    admins: Arc<BTreeSet<String>>,
+    /// The record stored for each admin, by bare DID, as read at load.
+    stored: Arc<BTreeMap<String, ScidSourceRecord>>,
+    /// The sources admin DIDs are configured with (`?src=`).
+    configured: Arc<Vec<ScidSourceRecord>>,
+}
+
+impl ScidFloors {
+    /// Reads the floors of the did:scid identities among `admin_dids` from the
+    /// file at `path`.
+    ///
+    /// A file that does not exist reads as empty. A file that cannot be read,
+    /// is larger than 1 MiB or is not valid is an error: the registry must not
+    /// start without the floors it kept. A stored record for an identity that
+    /// is not an admin, or larger than [`MAX_RECORD_BYTES`], is skipped.
+    pub fn load(path: impl Into<PathBuf>, admin_dids: &[String]) -> Result<Self, String> {
+        let path = path.into();
+        let admins: BTreeSet<String> = admin_dids
+            .iter()
+            .filter(|did| is_scid(did))
+            .map(|did| bare(did).to_string())
+            .collect();
+        let configured = admin_dids
+            .iter()
+            .filter(|did| is_scid(did))
+            .filter_map(|did| {
+                configured_src(did).map(|src| ScidSourceRecord {
+                    did: bare(did).to_string(),
+                    sources: vec![src.to_string()],
+                    version: None,
+                })
+            })
+            .collect();
+        let mut stored = BTreeMap::new();
+        if !admins.is_empty() {
+            for mut record in read_file(&path)? {
+                if !is_scid(&record.did) || !admins.contains(bare(&record.did)) {
+                    continue;
+                }
+                if record_size(&record) > MAX_RECORD_BYTES {
+                    tracing::warn!("stored did:scid admin floor is too large; skipped");
+                    continue;
+                }
+                record.did = bare(&record.did).to_string();
+                stored.insert(record.did.clone(), record);
+            }
+        }
+        Ok(Self {
+            path,
+            admins: Arc::new(admins),
+            stored: Arc::new(stored),
+            configured: Arc::new(configured),
+        })
+    }
+
+    /// The floor file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether any admin is a did:scid identity. With none, there is nothing
+    /// to keep.
+    pub fn is_empty(&self) -> bool {
+        self.admins.is_empty()
+    }
+
+    /// Seeds the stored records, then the configured admin sources, into the
+    /// resolver behind `client`. Returns how many stored records were seeded.
+    pub fn seed(&self, client: &DIDCacheClient) -> usize {
+        let book = client.scid_sources();
+        let seeded = self
+            .stored
+            .values()
+            .filter(|record| book.seed(record))
+            .count();
+        for record in self.configured.iter() {
+            book.seed(record);
+        }
+        seeded
+    }
+
+    /// Hooks `client` so every change to the record of an admin's did:scid is
+    /// written to the file, and sweeps the resolver's records every
+    /// [`SWEEP_INTERVAL`] for a change not yet written: one the hook left to
+    /// the sweep because the writer was behind, or one whose write failed. The
+    /// writer stops on `shutdown`. Returns `None`, and hooks nothing, when no
+    /// admin is a did:scid identity.
+    pub fn persist(
+        &self,
+        client: &DIDCacheClient,
+        shutdown: CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.persist_every(client, shutdown, SWEEP_INTERVAL)
+    }
+
+    fn persist_every(
+        &self,
+        client: &DIDCacheClient,
+        shutdown: CancellationToken,
+        sweep_interval: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.admins.is_empty() {
+            return None;
+        }
+        let (tx, mut rx) = mpsc::channel::<ScidSourceRecord>(PENDING_WRITES);
+        let admins = self.admins.clone();
+        client
+            .scid_sources()
+            .set_listener(Arc::new(move |record: &ScidSourceRecord| {
+                if admins.contains(bare(&record.did)) && tx.try_send(record.clone()).is_err() {
+                    tracing::warn!(
+                        "did:scid admin floor left to the next sweep: the writer is behind"
+                    );
+                }
+            }));
+        let client = client.clone();
+        let admins = self.admins.clone();
+        let path = self.path.clone();
+        let mut kept: BTreeMap<String, ScidSourceRecord> = (*self.stored).clone();
+        Some(tokio::spawn(async move {
+            let mut unsaved = false;
+            let mut sweep = tokio::time::interval(sweep_interval);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            sweep.tick().await;
+            loop {
+                let records = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    record = rx.recv() => match record {
+                        Some(record) => vec![record],
+                        None => break,
+                    },
+                    _ = sweep.tick() => client.scid_sources().records(),
+                };
+                for record in records {
+                    let did = bare(&record.did).to_string();
+                    if !admins.contains(&did) || kept.get(&did) == Some(&record) {
+                        continue;
+                    }
+                    if record_size(&record) > MAX_RECORD_BYTES {
+                        tracing::warn!("did:scid admin floor is too large to keep; not written");
+                        continue;
+                    }
+                    kept.insert(did, record);
+                    unsaved = true;
+                }
+                if unsaved {
+                    let records: Vec<ScidSourceRecord> = kept.values().cloned().collect();
+                    match write_file(&path, &records) {
+                        Ok(()) => unsaved = false,
+                        Err(e) => tracing::warn!(
+                            "did:scid admin floors not saved; retried at the next sweep: {e}"
+                        ),
+                    }
+                }
+            }
+        }))
+    }
+}
+
+fn is_scid(did: &str) -> bool {
+    did.starts_with("did:scid:")
+}
+
+/// The identity of a did:scid DID URL: the DID without its query or fragment.
+fn bare(did: &str) -> &str {
+    did.split(['?', '#']).next().unwrap_or(did)
+}
+
+/// The `src` a did:scid admin DID is configured with, if any.
+fn configured_src(did: &str) -> Option<&str> {
+    let (_, query) = did.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("src="))
+        .filter(|src| !src.is_empty())
+}
+
+fn record_size(record: &ScidSourceRecord) -> usize {
+    serde_json::to_vec(record).map_or(usize::MAX, |json| json.len())
+}
+
+fn read_file(path: &Path) -> Result<Vec<ScidSourceRecord>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read did:scid admin floors {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let mut text = String::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read did:scid admin floors {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!(
+            "did:scid admin floors {} are larger than {MAX_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    serde_json::from_str::<FloorFile>(&text)
+        .map(|file| file.records)
+        .map_err(|e| format!("did:scid admin floors {} are corrupt: {e}", path.display()))
+}
+
+fn write_file(path: &Path, records: &[ScidSourceRecord]) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let json = serde_json::to_vec_pretty(&FloorFile {
+        records: records.to_vec(),
+    })
+    .map_err(|e| e.to_string())?;
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", path.display()))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&tmp).and_then(|mut file| {
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
+    use affinidi_tdk::did_resolver::network_resolvers::ScidVersion;
+
+    const ADMIN: &str = "did:scid:vh:1:QmAdminScid";
+    const OTHER: &str = "did:scid:vh:1:QmOtherScid";
+
+    fn record(did: &str, number: u32) -> ScidSourceRecord {
+        ScidSourceRecord {
+            did: did.to_string(),
+            sources: vec!["admin.example.com".to_string()],
+            version: Some(ScidVersion {
+                number,
+                id: format!("{number}-QmHash{number}"),
+            }),
+        }
+    }
+
+    async fn resolver() -> DIDCacheClient {
+        DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("a resolver cache")
+    }
+
+    fn admins(dids: &[&str]) -> Vec<String> {
+        dids.iter().map(|d| d.to_string()).collect()
+    }
+
+    async fn until_written(path: &Path, want: impl Fn(&[ScidSourceRecord]) -> bool) -> bool {
+        for _ in 0..100 {
+            if let Ok(records) = read_file(path)
+                && want(&records)
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[test]
+    fn a_missing_file_reads_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let floors = ScidFloors::load(dir.path().join("floors.json"), &admins(&[ADMIN])).unwrap();
+        assert!(floors.stored.is_empty());
+        assert!(!floors.is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_or_oversized_file_stops_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let err = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+        std::fs::write(&path, vec![b' '; MAX_FILE_BYTES as usize + 1]).unwrap();
+        let err = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn only_admins_records_within_the_size_cap_are_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let mut oversized = record(&format!("{ADMIN}2"), 1);
+        oversized.sources = vec!["x".repeat(MAX_RECORD_BYTES); 2];
+        write_file(&path, &[record(ADMIN, 7), record(OTHER, 9), oversized]).unwrap();
+        let floors = ScidFloors::load(&path, &admins(&[ADMIN, &format!("{ADMIN}2")])).unwrap();
+        assert_eq!(floors.stored.keys().collect::<Vec<_>>(), vec![ADMIN]);
+    }
+
+    #[test]
+    fn no_did_scid_admin_reads_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let floors = ScidFloors::load(&path, &admins(&["did:key:z6MkAdmin"])).unwrap();
+        assert!(floors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("floors.json");
+        write_file(&path, &[record(ADMIN, 1)]).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_configured_source_of_an_admin_is_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = format!("{ADMIN}?src=admin.example.com");
+        let floors =
+            ScidFloors::load(dir.path().join("floors.json"), &admins(&[&configured])).unwrap();
+        let client = resolver().await;
+        floors.seed(&client);
+        assert_eq!(
+            client.scid_sources().sources(ADMIN),
+            vec!["admin.example.com".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verified_admin_version_is_written_and_others_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let floors = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap();
+        let client = resolver().await;
+        let shutdown = CancellationToken::new();
+        let writer = floors
+            .persist_every(&client, shutdown.clone(), Duration::from_millis(20))
+            .expect("a writer");
+        // What the resolver records once it has verified version 7 of each log.
+        client.scid_sources().seed(&record(ADMIN, 7));
+        client.scid_sources().seed(&record(OTHER, 9));
+        assert!(
+            until_written(&path, |records| records.iter().any(
+                |r| r.did == ADMIN && r.version.as_ref().map(|v| v.number) == Some(7)
+            ))
+            .await,
+            "the admin's floor was not written"
+        );
+        assert!(read_file(&path).unwrap().iter().all(|r| r.did != OTHER));
+        shutdown.cancel();
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_source_reported_by_the_resolver_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let floors = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap();
+        let client = resolver().await;
+        let shutdown = CancellationToken::new();
+        // A sweep far in the future: only the resolver's hook can write this.
+        let writer = floors
+            .persist_every(&client, shutdown.clone(), Duration::from_secs(3600))
+            .expect("a writer");
+        assert!(
+            client
+                .scid_sources()
+                .add_source(&format!("{ADMIN}?src=moved.example.com"))
+        );
+        assert!(
+            until_written(&path, |records| records.iter().any(
+                |r| r.did == ADMIN && r.sources.iter().any(|s| s == "moved.example.com")
+            ))
+            .await,
+            "the hook did not write the new source"
+        );
+        shutdown.cancel();
+        writer.await.unwrap();
+    }
+}
