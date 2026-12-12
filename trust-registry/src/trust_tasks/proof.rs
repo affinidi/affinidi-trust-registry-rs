@@ -103,12 +103,13 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
         // An ML-DSA `did:key` is resolved offline, by the same `did:key` rules
         // the degraded verifier applies (its only verification method is
         // `did:key:<id>#<id>`, authorised for `authentication`).
-        // [`CachedDidResolver`] cannot resolve one: the resolver cache's
-        // `did:key` method (affinidi-did-common 0.6.2's `resolve_key`) still
-        // refuses the ML-DSA multicodecs, and trust-tasks-proof's
-        // `codec_to_key_type` maps none of them to a key type. Every other
-        // key, and every other DID method, goes through it as before — so a
-        // did:web or did:webvh writer's ML-DSA key is refused until both do.
+        // [`CachedDidResolver`] cannot take one: the resolver cache now
+        // resolves it (affinidi-did-resolver-cache-sdk 0.10.3's `ml-dsa`, over
+        // affinidi-did-common 0.6.3), but trust-tasks-proof's
+        // `codec_to_key_type` (<= 0.46.0) maps no ML-DSA multicodec to a key
+        // type. Every other key, and every other DID method, goes through it
+        // as before — so a did:web or did:webvh writer's ML-DSA key is refused
+        // until trust-tasks-proof maps them (0.46.1 does).
         //
         // The resolved key fixes the parameter set; the Data Integrity
         // verifier then refuses a cryptosuite that does not match it
@@ -119,9 +120,8 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
         // and trust-tasks-proof's [`Verifier`] admits only base58btc (`z`)
         // for the `mldsa*` suites.
         //
-        // TODO(TDK): drop this once trust-tasks-proof's `CachedDidResolver`
-        // maps the ML-DSA multicodecs and the resolver cache resolves an
-        // ML-DSA `did:key`.
+        // TODO(TDK): drop this once the registry is on a trust-tasks-proof
+        // whose `CachedDidResolver` maps the ML-DSA multicodecs (0.46.1).
         if is_ml_dsa_did_key(vm) {
             return AffinidiDidKeyResolver
                 .resolve_vm_for_purpose(vm, ProofPurpose::Authentication)
@@ -811,24 +811,82 @@ pub(crate) mod tests {
         }
     }
 
-    /// Why the `did:key` bridge above stays: affinidi-did-common 0.6.2's
-    /// `did:key` resolution (what the resolver cache uses) still refuses an
-    /// ML-DSA key. When it starts returning one, this fails — then check
-    /// trust-tasks-proof's mapping and drop the bridge.
-    #[test]
-    fn did_common_still_refuses_an_ml_dsa_did_key() {
-        for generated in [
-            Secret::generate_ml_dsa_44(None, Some(&[70; 32])),
-            Secret::generate_ml_dsa_65(None, Some(&[71; 32])),
-            Secret::generate_ml_dsa_87(None, Some(&[72; 32])),
+    /// The resolver cache resolves an ML-DSA `did:key` (1804 to 3552
+    /// characters, over its 1000-byte `max_did_size_in_bytes`) to the key it
+    /// carries: affinidi-did-resolver-cache-sdk's `ml-dsa` feature, which the
+    /// registry turns on.
+    ///
+    /// Why the `did:key` bridge above stays all the same: trust-tasks-proof's
+    /// `CachedDidResolver` (<= 0.46.0) maps no ML-DSA multicodec to a key type,
+    /// so it refuses the key the cache returns. When it stops refusing, this
+    /// fails — then drop the bridge.
+    #[tokio::test]
+    async fn the_cache_resolves_an_ml_dsa_did_key_that_cached_did_resolver_cannot_map() {
+        use affinidi_tdk::did_common::document::DocumentExt as _;
+        use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
+
+        let client = Arc::new(
+            DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .expect("a resolver cache"),
+        );
+        for (generated, codec) in [
+            (Secret::generate_ml_dsa_44(None, Some(&[70; 32])), "0x1210"),
+            (Secret::generate_ml_dsa_65(None, Some(&[71; 32])), "0x1211"),
+            (Secret::generate_ml_dsa_87(None, Some(&[72; 32])), "0x1212"),
         ] {
-            let (_, did) = did_key_of(generated);
-            let resolved = did
-                .parse::<affinidi_did_common::DID>()
-                .map_err(|e| e.to_string())
-                .and_then(|did| did.resolve().map_err(|e| e.to_string()));
-            assert!(resolved.is_err(), "{did} resolved: drop the bridge");
+            let multikey = generated.get_public_keymultibase().expect("multikey");
+            let (key, did) = did_key_of(generated);
+            assert!(did.len() > 1000, "{}", did.len());
+
+            let resolved = client
+                .resolve(&did)
+                .await
+                .expect("an ML-DSA did:key resolves");
+            assert!(is_authentication_method(&resolved.doc, &key.id));
+            let method = resolved
+                .doc
+                .get_verification_method(&key.id)
+                .expect("its verification method");
+            assert_eq!(
+                method.property_set["publicKeyMultibase"],
+                multikey.as_str(),
+                "{did}"
+            );
+
+            let refused = CachedDidResolver::new(client.clone())
+                .resolve_vm_for_purpose(&key.id, ProofPurpose::Authentication)
+                .await
+                .expect_err("drop the bridge: CachedDidResolver maps ML-DSA keys");
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&format!("unsupported multicodec {codec}")),
+                "{refused}"
+            );
         }
+    }
+
+    /// End to end over the registry's own resolver cache: a write signed by
+    /// an ML-DSA-87 `did:key` verifies through the verifier the registry
+    /// builds, and the same write altered after signing is refused.
+    #[tokio::test]
+    async fn an_ml_dsa_did_key_write_verifies_through_the_registrys_resolver() {
+        let verifier = resolver_verifier()
+            .await
+            .expect("the resolver-backed verifier");
+        let (key, did) = did_key_of(Secret::generate_ml_dsa_87(None, Some(&[73; 32])));
+        let doc = signed_put(&did, &key, CryptoSuite::MlDsa87Jcs2024).await;
+        verify_write_proof(&verifier, None, &doc)
+            .await
+            .expect("an ML-DSA-87 did:key write verifies");
+
+        let mut tampered = doc;
+        tampered.id = "put-2".to_string();
+        assert!(matches!(
+            verify_write_proof(&verifier, None, &tampered).await,
+            Err(RejectReason::ProofInvalid { .. })
+        ));
     }
 
     /// A mismatched `alg`: the suite a proof names does not choose the
