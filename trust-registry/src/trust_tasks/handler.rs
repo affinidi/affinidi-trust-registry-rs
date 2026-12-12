@@ -136,7 +136,13 @@ pub fn leave_queued(outcome: &Result<TrustTask<Value>, ErrorResponse>, reply_sen
 }
 
 fn write_freshness() -> FreshnessPolicy {
-    FreshnessPolicy::consequential().with_max_age(WRITE_ACCEPTANCE_WINDOW)
+    // A write's own `expiresAt` must not keep it acceptable for longer than the record of
+    // accepted ids remembers it (`dedup::DEFAULT_TTL`): a captured write could otherwise be
+    // replayed once its id is dropped, for example to undo a later revocation. The library
+    // honours `expiresAt` up to 30 days by default, so clamp it to the write window.
+    FreshnessPolicy::consequential()
+        .with_max_age(WRITE_ACCEPTANCE_WINDOW)
+        .with_expiry_horizon(WRITE_ACCEPTANCE_WINDOW)
 }
 
 fn required_authority(value: Option<&Value>, what: &str) -> Result<Option<String>, RejectReason> {
@@ -2861,6 +2867,19 @@ mod tests {
         assert_eq!(code, "expired");
     }
 
+    /// The producer's `expiresAt` cannot stretch a write's acceptance past the window: a write
+    /// issued before the window, still unexpired by its own `expiresAt`, is refused.
+    #[tokio::test]
+    async fn a_write_whose_own_expiry_lies_past_the_window_is_refused_once_the_window_closes() {
+        let code = refused_code(|doc| {
+            let issued = Utc::now() - WRITE_ACCEPTANCE_WINDOW - chrono::TimeDelta::minutes(2);
+            doc["issuedAt"] = json!(issued);
+            doc["expiresAt"] = json!(issued + chrono::TimeDelta::days(29));
+        })
+        .await;
+        assert_eq!(code, "expired");
+    }
+
     #[tokio::test]
     async fn a_write_issued_in_the_future_is_refused() {
         let code = refused_code(|doc| {
@@ -3128,6 +3147,30 @@ mod tests {
     fn the_replay_record_outlives_the_acceptance_window() {
         let retention = chrono::TimeDelta::from_std(crate::dedup::DEFAULT_TTL).expect("fits");
         assert!(retention >= WRITE_ACCEPTANCE_WINDOW + trust_tasks_rs::DEFAULT_SKEW);
+    }
+
+    /// However late a write's own `expiresAt`, the write stops being acceptable before the
+    /// record of accepted ids drops its id, so a replay after that finds it expired.
+    #[test]
+    fn no_write_stays_acceptable_after_its_replay_record_is_dropped() {
+        let issued = Utc::now();
+        let mut doc = unsigned(
+            Some("did:example:writer"),
+            put_payload("did:example:writer"),
+        );
+        doc.issued_at = Some(issued);
+        doc.expires_at = Some(issued + chrono::TimeDelta::days(29));
+        let retention = chrono::TimeDelta::from_std(crate::dedup::DEFAULT_TTL).expect("fits");
+
+        let acceptable_until = write_freshness()
+            .record_expiry(&doc, issued)
+            .expect("a bounded write");
+
+        assert!(
+            acceptable_until <= issued + retention,
+            "{acceptable_until} is past {}",
+            issued + retention
+        );
     }
 
     // --- Reads -------------------------------------------------------------
