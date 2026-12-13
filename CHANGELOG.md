@@ -91,6 +91,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Security
 
+- **A write's own `expiresAt` no longer keeps it acceptable past the write
+  window**: the registry accepted a write until its `expiresAt`, up to 30
+  days, but remembers accepted write ids for only about 7 minutes, so a
+  captured write could be replayed once its id was dropped, for example to
+  undo a later revocation. A write's `expiresAt` is now clamped to the same
+  5-minute window as its `issuedAt`.
+
 - **p521 0.14.1 (RUSTSEC-2026-0662).** The lock moves from 0.14.0, whose
   prehash signing APIs can leak the private key, to the fixed release, with
   ecdsa 0.17.1. serde moves from the yanked 1.0.229 to 1.0.230.
