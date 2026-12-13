@@ -8,14 +8,15 @@ yanked = "deny"
 # Keep it in step with `auditIgnore` in .github/workflows/checks.yaml.
 ignore = [
   # Accepted 2026-11-17, narrowed 2026-12-13: a status-only "unmaintained"
-  # advisory with no fixed release and no reported vulnerability. This
-  # workspace no longer uses chrono, and trql-client and a trust-registry
-  # built without `secrets-*` / `vta` resolve none. It still arrives through
-  # vti-secrets / vta-sdk (vti-common, on the affinidi-tdk 0.53 generation;
-  # `secrets-config` is a default feature) and, in tests only, through
-  # affinidi-messaging-test-mediator's mediator. Review when vti-secrets and
-  # vta-sdk ship a chrono-free release.
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Not used here; reached only through vti-secrets / vta-sdk (default `secrets-config`, `secrets-*`, `vta`) and the test mediator. Remove when those move off chrono." },
+  # advisory with no fixed release and no reported vulnerability. Only for
+  # the chrono that vta-sdk / vti-common bring in transitively: no crate of
+  # this workspace uses chrono, and trql-client and a trust-registry built
+  # without `secrets-*` / `vta` resolve none. vta-sdk 0.109 and vti-common
+  # 0.85 (under vti-secrets 0.58; `secrets-config` is a default feature) still
+  # depend on chrono directly, as does vta-sdk's affinidi-vc 0.3; in tests
+  # only, affinidi-messaging-test-mediator's mediator does too. Review when
+  # vta-sdk and vti-common ship a chrono-free release.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Only for vta-sdk / vti-common's transitive chrono (default `secrets-config`, `secrets-*`, `vta`) and the test mediator; not used by this workspace. Remove when those move off chrono." },
 ]
 
 [bans]

@@ -21,18 +21,18 @@ homepage = "https://affinidi.com/"
 
 [workspace.dependencies]
 
-affinidi-tdk = "0.56.0"
+affinidi-tdk = "0.55.0"
 # Must track the affinidi-messaging-sdk that affinidi-tdk itself pulls in. The
 # trust-registry and its tests name SDK types directly, and a feature only
 # unifies within one semver-compatible copy — a mismatched major/minor silently
 # gives two SDKs, and the feature lands on the one tdk does *not* re-export.
-# So affinidi-tdk, affinidi-messaging-sdk and trust-tasks-* move together.
-# They are the chrono-free generation (affinidi-tdk 0.56, std time types in
-# their APIs). vta-sdk / vti-secrets have no release on it yet: they stay on
-# the affinidi-tdk 0.53 generation they declare, a second copy that only the
-# `secrets-*` / `vta` features build (`secrets-config` is a default). No
-# affinidi-tdk or trust-tasks type passes between that copy and the registry;
-# only affinidi-secrets-resolver 0.7's `Secret`, which both share.
+# So affinidi-tdk, affinidi-messaging-sdk, trust-tasks-* and vta-sdk /
+# vti-secrets move together, to the set the chosen vta-sdk release declares.
+# They are the chrono-free TDK generation (affinidi-tdk 0.55, std time types in
+# its APIs); vta-sdk 0.109 / vti-secrets 0.58 (vti-common 0.85) are built on
+# it, so every build has one affinidi-tdk, one resolver cache and one
+# affinidi-data-integrity. (affinidi-tdk 0.56 differs only in did-webs 0.17 /
+# did-scid 0.8, which the registry does not use; VTI is on 0.55.)
 affinidi-messaging-sdk = "0.55.1"
 # The neutral transport types (`MessageTransport`, `Inbound`). The messaging
 # module receives through the SDK's `DidCommTransport`, which implements
@@ -41,12 +41,12 @@ affinidi-messaging-sdk = "0.55.1"
 # trait unifies.
 affinidi-messaging-core = "0.1.15"
 # did:scid identities compare by DID, not their `?src=` locator
-# (`scid::same_reference`). 0.6 is the line affinidi-tdk 0.56 is built on
+# (`scid::same_reference`). 0.6 is the line affinidi-tdk 0.55 is built on
 # (affinidi-crypto 0.5). 0.6.3 is the first that resolves an ML-DSA `did:key`
 # (with its `ml-dsa` feature, which affinidi-messaging-sdk turns on).
 affinidi-did-common = "0.6.3"
 # Floors only, reached through affinidi-tdk and trust-tasks-proof: 0.11 is the
-# affinidi-data-integrity line affinidi-tdk 0.56 and trust-tasks-proof 0.48
+# affinidi-data-integrity line affinidi-tdk 0.55 and trust-tasks-proof 0.48
 # are built on (`SignOptions::with_created` takes a `SystemTime`). Like 0.10.2
 # it signs `mldsa44-*` with a base64url (`u`) `proofValue`, per W3C
 # Quantum-Resistant Cryptosuites v1.0 (and verifies the base58btc `z` proofs
@@ -56,7 +56,7 @@ affinidi-did-common = "0.6.3"
 # replies.
 affinidi-data-integrity = { version = "0.11.0", default-features = false }
 # Feature only: the resolver cache affinidi-tdk re-exports as
-# `affinidi_tdk::did_resolver`. 0.11 is affinidi-tdk 0.56's line; it keeps
+# `affinidi_tdk::did_resolver`. 0.11 is affinidi-tdk 0.55's line; it keeps
 # 0.10.4's `ml-dsa` size-guard fix.
 affinidi-did-resolver-cache-sdk = { version = "0.11.1", default-features = false }
 affinidi-secrets-resolver = { version = "0.7.2", default-features = false }
@@ -73,9 +73,9 @@ trust-tasks-build = "0.4.0"
 # encodings (`u` and `z`), and its `CachedDidResolver` maps ML-DSA keys
 # (`ml-dsa` feature).
 trust-tasks-proof = "0.48.0"
-vti-secrets = { version = "0.51.0", default-features = false }
+vti-secrets = { version = "0.58.0", default-features = false }
 fjall = "3.1.13"
-vta-sdk = { version = "0.102.1", default-features = false }
+vta-sdk = { version = "0.109.0", default-features = false }
 trust-tasks-https = { version = "0.47.0", default-features = false }
 trust-tasks-tsp = "0.48.0"
 trust-tasks-didcomm = "0.48.0"

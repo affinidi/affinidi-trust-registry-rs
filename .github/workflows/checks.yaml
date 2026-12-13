@@ -46,8 +46,8 @@ jobs:
       rustflags: '-D warnings'
       # Kept in step with deny.toml's [advisories] ignore list: chrono
       # "unmaintained" (no vulnerability, no fixed release), reached only
-      # through vti-secrets / vta-sdk and the test mediator now that this
-      # workspace no longer uses it. Without this, cargo-audit files an issue.
+      # through vta-sdk / vti-common (transitively) and the test mediator now
+      # that this workspace no longer uses it. Without this, cargo-audit files an issue.
       auditIgnore: 'RUSTSEC-2026-0543'
   guards:
     # Cheap, build-free guards that protect the release pipeline: lockstep
