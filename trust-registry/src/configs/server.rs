@@ -5,6 +5,9 @@ use crate::http::limits::HttpLimits;
 
 const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:3232";
 pub const DEFAULT_CAPABILITY_STATE_PATH: &str = "./.trust-registry/capabilities.json";
+/// Where the admins' did:scid version floors are kept when
+/// `ServerConfig::scid_floor_state_path` is unset.
+pub const DEFAULT_SCID_FLOOR_STATE_PATH: &str = "./.trust-registry/scid-floors.json";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -23,6 +26,15 @@ pub struct ServerConfig {
     /// state file in whatever directory the host happens to run from, and two
     /// embedded registries in one process would silently share it.
     pub capability_state_path: Option<PathBuf>,
+    /// Where the version floors of admins that are did:scid identities are
+    /// kept, so a restart cannot bring back a log from before a key rotation
+    /// (see [`ScidFloors`](crate::trust_tasks::ScidFloors)).
+    ///
+    /// `None` means "use [`DEFAULT_SCID_FLOOR_STATE_PATH`]", relative to the
+    /// process working directory. Keep it on storage that survives a restart.
+    /// A host embedding the registry should set this explicitly, as for
+    /// `capability_state_path`.
+    pub scid_floor_state_path: Option<PathBuf>,
     /// How often a registry whose capability state is shared with other
     /// replicas (the Redis and DynamoDB backends) re-reads it in the
     /// background, so the dispatcher handles a host reads directly converge
@@ -47,6 +59,7 @@ impl Default for ServerConfig {
             listen_address: DEFAULT_LISTEN_ADDRESS.to_string(),
             cors_allowed_origins: Vec::new(),
             capability_state_path: None,
+            scid_floor_state_path: None,
             capability_refresh_interval: crate::capabilities::DEFAULT_REFRESH_INTERVAL,
             http_limits: HttpLimits::default(),
             query_access: QueryAccess::default(),
@@ -60,6 +73,13 @@ impl ServerConfig {
         self.capability_state_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_CAPABILITY_STATE_PATH))
+    }
+
+    /// The did:scid admin floor path to use, applying the default when unset.
+    pub fn scid_floor_state_path(&self) -> PathBuf {
+        self.scid_floor_state_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SCID_FLOOR_STATE_PATH))
     }
 }
 
@@ -81,6 +101,7 @@ impl Configs for ServerConfig {
             listen_address,
             cors_allowed_origins,
             capability_state_path: optional_env("TR_CAPABILITY_STATE").map(PathBuf::from),
+            scid_floor_state_path: optional_env("TR_SCID_FLOOR_STATE").map(PathBuf::from),
             capability_refresh_interval: std::time::Duration::from_secs(positive_env(
                 "TR_CAPABILITY_REFRESH_SECS",
                 crate::capabilities::DEFAULT_REFRESH_INTERVAL.as_secs(),

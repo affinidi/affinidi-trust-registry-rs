@@ -458,11 +458,14 @@ impl TrustRegistryBuilder {
 
     /// The Data-Integrity proof verifier for write proofs.
     ///
-    /// Defaults to [`crate::trust_tasks::build_verifier`], which is backed by
-    /// the Affinidi DID-resolver cache, and which, if that cache cannot be
-    /// built, verifies `did:key` issuers only while it retries in the
+    /// Defaults to [`crate::trust_tasks::build_verifier_with_floors`], which is
+    /// backed by the Affinidi DID-resolver cache, keeps the did:scid version
+    /// floors of the registry's admins across a restart, and, if that cache
+    /// cannot be built, verifies `did:key` issuers only while it retries in the
     /// background (reported on [`TrustRegistry::health`]). Pass a host's own
-    /// to share a resolver cache it already maintains.
+    /// to share a resolver cache it already maintains. The registry then loads
+    /// no floor file: a host with did:scid admins keeps their floors on its
+    /// own resolver cache, with [`crate::trust_tasks::ScidFloors`].
     pub fn verifier(mut self, verifier: Arc<dyn trust_tasks_rs::DynProofVerifier>) -> Self {
         self.verifier = Some(verifier);
         self
@@ -644,7 +647,17 @@ impl TrustRegistryBuilder {
 
         let verifier = match self.verifier {
             Some(v) => v,
-            None => crate::trust_tasks::build_verifier(&health, &shutdown).await,
+            None => {
+                // An admin's did:scid version floor must outlive a restart, or
+                // its former host could serve the log from before a key
+                // rotation. A floor file that cannot be read stops the start.
+                let floors = crate::trust_tasks::ScidFloors::load(
+                    self.config.server_config.scid_floor_state_path(),
+                    &self.config.didcomm_config.admin_config.admin_dids,
+                )
+                .map_err(BoxError::from)?;
+                crate::trust_tasks::build_verifier_with_floors(&health, &shutdown, floors).await
+            }
         };
 
         let message_id_config = self.config.storage_config.message_id_config;

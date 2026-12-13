@@ -18,6 +18,7 @@ pub mod payloads;
 pub mod proof;
 pub mod reply;
 pub mod router;
+pub mod scid_floors;
 // Fixtures for the per-transport query tests. Only the TSP binding's tests
 // consume these today, so this is gated on that feature to avoid dead code in
 // builds without it.
@@ -26,9 +27,10 @@ pub(crate) mod test_support;
 
 pub use handler::{TaskHandler, is_final_answer, leave_queued};
 pub use payloads::type_uris;
-pub use proof::{build_verifier, verify_write_proof};
+pub use proof::{build_verifier, build_verifier_with_floors, verify_write_proof};
 pub use reply::ReplySigner;
 pub use router::{
     RegistryDispatcher, TaskFuture, TaskOutcome, build_dispatcher, build_query_dispatcher,
     handle_document,
 };
+pub use scid_floors::ScidFloors;

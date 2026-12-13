@@ -91,6 +91,20 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Security
 
+- **did:scid admins' version floors survive a restart.** The resolver refuses
+  a did:scid log older than one it has verified, but kept that in memory, so
+  after a restart an admin's former host could serve the log from before a
+  key rotation, and the rotated-out key would sign writes again. The registry
+  now keeps the floor of each did:scid admin in `TR_SCID_FLOOR_STATE`
+  (`ServerConfig::scid_floor_state_path`; default
+  `./.trust-registry/scid-floors.json`, and `scid-floors.json` in the data
+  directory of `TrustRegistryConfig::embedded`). It seeds the floors, and the
+  sources of admin DIDs configured with `?src=`, into the verifier's resolver
+  before it verifies anything, writes each newer version or new source back,
+  and refuses to start when the file cannot be read. A host that builds the
+  verifier itself uses the new `build_verifier_with_floors`; `build_verifier`
+  keeps no floors.
+
 - **A write's own `expiresAt` no longer keeps it acceptable past the write
   window**: the registry accepted a write until its `expiresAt`, up to 30
   days, but remembers accepted write ids for only about 7 minutes, so a
