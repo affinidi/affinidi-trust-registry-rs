@@ -805,11 +805,25 @@ async fn report_connection_state(
     health: Arc<RegistryHealth>,
     alias: String,
 ) {
+    // When the last drop happened, so the recovery is logged with how long the
+    // registry could not receive: a drop alone in the log reads as an outage
+    // nobody can tell ended.
+    let mut dropped_at: Option<Instant> = None;
     loop {
         let current = *state.borrow_and_update();
         match current {
-            ConnState::Connected => health.mark_writes_ok(),
+            ConnState::Connected => {
+                if let Some(at) = dropped_at.take() {
+                    info!(
+                        "[profile = {alias}] the mediator connection is back after {:?}; \
+                         receiving again",
+                        at.elapsed()
+                    );
+                }
+                health.mark_writes_ok();
+            }
             ConnState::Disconnected => {
+                dropped_at.get_or_insert_with(Instant::now);
                 warn!("[profile = {alias}] the mediator connection dropped; reconnecting");
                 health.mark_writes_unavailable(
                     "the mediator connection dropped; reconnecting (see the registry's log)",

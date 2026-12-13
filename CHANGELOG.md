@@ -256,6 +256,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Changed
 
+- **A mediator reconnect is logged when it completes.** The delivery-layer
+  receive path logged only `the mediator connection dropped; reconnecting`,
+  so a drop that had already recovered read as an open outage. It now also
+  logs, at `info`, `the mediator connection is back after <duration>;
+  receiving again`. `/health` is unchanged: it already followed the
+  connection back to `ok`.
+
 - **TDK floors: affinidi-did-resolver-cache-sdk 0.10.4 and affinidi-did-common
   0.6.3; affinidi-tsp 0.6.1 in the lockfile.** affinidi-did-resolver-cache-sdk
   0.10.4 also moves the lockfile to affinidi-did-webs 0.16, affinidi-keri 0.9,
