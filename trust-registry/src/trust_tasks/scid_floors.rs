@@ -154,8 +154,8 @@ impl ScidFloors {
     /// Hooks `client` so every change to the record of an admin's did:scid is
     /// written to the file, and sweeps the resolver's records every
     /// [`SWEEP_INTERVAL`] for a change not yet written: one the hook left to
-    /// the sweep because the writer was behind, or one whose write failed. The
-    /// writer stops on `shutdown`. Returns `None`, and hooks nothing, when no
+    /// the sweep because the writer was behind, or one whose write failed. On
+    /// `shutdown` the writer sweeps once more, writes what changed, and stops. Returns `None`, and hooks nothing, when no
     /// admin is a did:scid identity.
     pub fn persist(
         &self,
@@ -195,13 +195,16 @@ impl ScidFloors {
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             sweep.tick().await;
             loop {
-                let records = tokio::select! {
-                    _ = shutdown.cancelled() => break,
+                // On shutdown, take every record the resolver holds, so a
+                // change still queued (or whose write failed) is written
+                // before the process exits rather than lost with it.
+                let (records, last) = tokio::select! {
+                    _ = shutdown.cancelled() => (client.scid_sources().records(), true),
                     record = rx.recv() => match record {
-                        Some(record) => vec![record],
-                        None => break,
+                        Some(record) => (vec![record], false),
+                        None => (client.scid_sources().records(), true),
                     },
-                    _ = sweep.tick() => client.scid_sources().records(),
+                    _ = sweep.tick() => (client.scid_sources().records(), false),
                 };
                 for record in records {
                     let did = bare(&record.did).to_string();
@@ -219,10 +222,16 @@ impl ScidFloors {
                     let records: Vec<ScidSourceRecord> = kept.values().cloned().collect();
                     match write_file(&path, &records) {
                         Ok(()) => unsaved = false,
+                        Err(e) if last => {
+                            tracing::error!("did:scid admin floors not saved at shutdown: {e}")
+                        }
                         Err(e) => tracing::warn!(
                             "did:scid admin floors not saved; retried at the next sweep: {e}"
                         ),
                     }
+                }
+                if last {
+                    break;
                 }
             }
         }))
@@ -452,6 +461,34 @@ mod tests {
         assert!(read_file(&path).unwrap().iter().all(|r| r.did != OTHER));
         shutdown.cancel();
         writer.await.unwrap();
+    }
+
+    /// A change still unwritten when the registry shuts down is written
+    /// before the writer stops: here the hook is replaced, so only the final
+    /// sweep at shutdown can see it.
+    #[tokio::test]
+    async fn an_unwritten_change_is_written_at_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let floors = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap();
+        let client = resolver().await;
+        let shutdown = CancellationToken::new();
+        let writer = floors
+            .persist_every(&client, shutdown.clone(), Duration::from_secs(3600))
+            .expect("a writer");
+        client
+            .scid_sources()
+            .set_listener(Arc::new(|_: &ScidSourceRecord| {}));
+        client.scid_sources().seed(&record(ADMIN, 8));
+        assert!(read_file(&path).unwrap().is_empty());
+        shutdown.cancel();
+        writer.await.unwrap();
+        assert!(
+            read_file(&path)
+                .unwrap()
+                .iter()
+                .any(|r| r.did == ADMIN && r.version.as_ref().map(|v| v.number) == Some(8))
+        );
     }
 
     #[tokio::test]
