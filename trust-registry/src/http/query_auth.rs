@@ -998,7 +998,7 @@ mod tests {
     }
 
     fn now() -> i64 {
-        chrono::Utc::now().timestamp()
+        affinidi_time::unix_seconds(affinidi_time::now())
     }
 
     /// `claims` with `field` set to `value`, or removed when `value` is null.

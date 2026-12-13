@@ -33,7 +33,7 @@ affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
 # counted against the cache's 1000-byte `max_did_size_in_bytes`. The messaging
 # SDK resolves the sender of a signed DIDComm message through this cache, and
 # so does the Trust Task proof verifier, whose `CachedDidResolver`
-# (trust-tasks-proof 0.46.1, `ml-dsa`) maps the ML-DSA key it returns.
+# (trust-tasks-proof 0.48, `ml-dsa`) maps the ML-DSA key it returns.
 affinidi-did-resolver-cache-sdk = { workspace = true, features = ["ml-dsa"] }
 trust-tasks-https.workspace = true
 trust-tasks-didcomm.workspace = true
@@ -41,7 +41,7 @@ async-trait.workspace = true
 futures.workspace = true
 anyhow.workspace = true
 base64.workspace = true
-chrono.workspace = true
+affinidi-time.workspace = true
 fluent-uri.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -73,7 +73,7 @@ serde_dynamo = { workspace = true, optional = true }
 # embedded registry takes its config from the host.
 dotenvy = { workspace = true, optional = true }
 
-didwebvh-rs = { version = "0.8.5", optional = true }
+didwebvh-rs = { version = "0.10.1", optional = true }
 trust-tasks-tsp = { workspace = true, optional = true }
 # Direct optional dep solely to enable the SDK's `tsp` feature (atm.tsp()) on the
 # shared affinidi-messaging-sdk instance; affinidi-tdk/tsp only pulls affinidi-tsp.

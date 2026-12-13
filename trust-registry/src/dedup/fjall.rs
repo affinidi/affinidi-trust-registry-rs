@@ -16,10 +16,9 @@
 //! are evicted, and any left over are dropped on open.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +34,11 @@ pub const KEYSPACE_NAME: &str = "message_ids";
 #[derive(Serialize, Deserialize)]
 struct Persisted {
     digest: String,
-    expires_at: DateTime<Utc>,
+    /// RFC 3339 in UTC with as many fractional digits as it needs: the text
+    /// chrono wrote here before, so outcomes persisted by an earlier release
+    /// still load.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
     outcome: StoredOutcome,
 }
 
@@ -272,6 +275,33 @@ mod tests {
     }
 
     crate::dedup::conformance::message_id_store_conformance_tests!(fjall_dedup, Some(fixture()));
+
+    /// An outcome persisted before the move from chrono to `SystemTime` (its
+    /// `expires_at` written by chrono, here with nanoseconds) loads to the
+    /// same instant, and is written back byte for byte.
+    #[test]
+    fn an_outcome_persisted_by_chrono_still_loads() {
+        let outcome = StoredOutcome::Completed(trust_tasks_rs::TrustTask::new(
+            "urn:uuid:reply",
+            "https://trusttasks.org/spec/registry/record/create/0.1#response"
+                .parse()
+                .unwrap(),
+            serde_json::json!({}),
+        ));
+        for text in ["2026-11-12T01:02:03.123456789Z", "2026-11-12T01:02:03Z"] {
+            let stored = serde_json::json!({
+                "digest": "d",
+                "expires_at": text,
+                "outcome": serde_json::to_value(&outcome).unwrap(),
+            });
+            let persisted: Persisted = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(
+                persisted.expires_at,
+                affinidi_time::parse_rfc3339(text).unwrap()
+            );
+            assert_eq!(serde_json::to_value(&persisted).unwrap(), stored);
+        }
+    }
 
     /// After a restart no claimant of the previous run is executing, so a
     /// document claimed but not completed is executed at once, not after the

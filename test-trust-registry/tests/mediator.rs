@@ -110,7 +110,7 @@ fn build_request(issuer: &str, recipient: &str) -> TrustTask<Value> {
     );
     doc.issuer = Some(issuer.to_string());
     doc.recipient = Some(recipient.to_string());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc
 }
 
@@ -233,7 +233,7 @@ async fn signed_put(client: &TestUser, recipient: &str, authority: &str) -> Trus
     );
     doc.issuer = Some(client.did.clone());
     doc.recipient = Some(recipient.to_string());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     let signer = client
         .secrets
         .iter()
@@ -648,7 +648,7 @@ fn authorization_reply(request: &TrustTask<Value>, authorized: bool) -> TrustTas
         .action(asked.action)
         .resource(asked.resource)
         .authorized(authorized)
-        .evaluated_at(chrono::Utc::now())
+        .evaluated_at(trust_tasks_rs::issued_at_now())
         .try_into()
         .expect("valid authorization response");
     request.respond_with(

@@ -27,8 +27,8 @@ use crate::domain::{
     Action, AuthorityId, Context, EntityId, RecordType, Resource, TrustRecord, TrustRecordBuilder,
 };
 use crate::storage::repository::TrustRecordQuery;
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
+use std::time::SystemTime;
 
 // --- Request / response types (from the published specs) --------------------
 
@@ -141,8 +141,8 @@ fn build_record(
     authorized: Option<bool>,
     context: Option<&Map<String, Value>>,
     record_type: RecordType,
-    valid_from: Option<DateTime<Utc>>,
-    valid_until: Option<DateTime<Utc>>,
+    valid_from: Option<SystemTime>,
+    valid_until: Option<SystemTime>,
 ) -> Result<TrustRecord, String> {
     // A written identifier must be one every TRQP surface can query, so it is
     // validated as a client-supplied value (refused as `malformedRequest`).
@@ -223,8 +223,8 @@ macro_rules! record_wire {
                     authorized: record.authorized_value(),
                     context: context_map(record),
                     record_type: record.record_type().clone().into(),
-                    valid_from: record.valid_from(),
-                    valid_until: record.valid_until(),
+                    valid_from: record.valid_from().map(crate::domain::wire_timestamp),
+                    valid_until: record.valid_until().map(crate::domain::wire_timestamp),
                 }
             }
         }
@@ -242,8 +242,8 @@ macro_rules! record_wire {
                     w.authorized,
                     w.context.as_ref(),
                     w.record_type.into(),
-                    w.valid_from,
-                    w.valid_until,
+                    w.valid_from.as_ref().map(|t| t.system_time()),
+                    w.valid_until.as_ref().map(|t| t.system_time()),
                 )
             }
         }
@@ -424,8 +424,8 @@ mod tests {
     const V1_BARE: &str = r#"{"action":"issue","authority_id":"did:example:authority","authorized":false,"entity_id":"did:example:entity","record_type":"authorization","resource":"vc"}"#;
     const V2_BARE: &str = r#"{"action":"issue","authorityId":"did:example:authority","authorized":false,"entityId":"did:example:entity","recordType":"authorization","resource":"vc"}"#;
 
-    fn instant(s: &str) -> DateTime<Utc> {
-        s.parse().expect("RFC 3339 instant")
+    fn instant(s: &str) -> SystemTime {
+        affinidi_time::parse_rfc3339(s).expect("RFC 3339 instant")
     }
 
     /// A recognition record with a context and a validity window.

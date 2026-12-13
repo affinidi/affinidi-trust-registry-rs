@@ -258,7 +258,7 @@ async fn trust_task<P: Payload>(config: &TestConfig, payload: P, sign: bool) -> 
     );
     doc.issuer = Some(config.client_did.clone());
     doc.recipient = Some(config.trust_registry_did.clone());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     if !sign {
         return doc;
     }

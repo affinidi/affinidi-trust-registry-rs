@@ -9,7 +9,8 @@
 //! [`TrqlError::is_retryable`] sorts them. The enum is `#[non_exhaustive]`:
 //! match the variants you act on and keep a catch-all arm.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use trust_tasks_rs::TrustTaskCode;
 
 use crate::transport::TransportKind;
@@ -55,7 +56,7 @@ pub enum TrqlError {
         /// Whether the registry marked the failure retryable.
         retryable: bool,
         /// Earliest retry instant, when the registry supplied one.
-        retry_after: Option<DateTime<Utc>>,
+        retry_after: Option<SystemTime>,
         /// Human-readable detail from the registry, if any.
         message: Option<String>,
     },

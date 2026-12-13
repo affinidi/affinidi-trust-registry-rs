@@ -1098,7 +1098,7 @@ mod tests {
         );
         unsigned.issuer = Some(admin.clone());
         unsigned.recipient = Some(ME.to_string());
-        unsigned.issued_at = Some(chrono::Utc::now());
+        unsigned.issued_at = Some(trust_tasks_rs::issued_at_now());
         let signed = sign_trust_task(
             &serde_json::to_value(&unsigned).expect("serialises"),
             &key,

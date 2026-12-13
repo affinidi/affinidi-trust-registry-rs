@@ -58,7 +58,6 @@ use affinidi_did_common::scid::{same_reference, strip_scid_src};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::{
     ConsistencyError, DynProofVerifier, ErrorResponse, FreshnessPolicy, RejectReason, TrustTask,
@@ -87,7 +86,7 @@ use crate::trust_tasks::{RegistryDispatcher, handle_document};
 /// retention ([`crate::dedup::DEFAULT_TTL`]) is this plus the skew and a
 /// minute of margin, so every document
 /// inside the window is remembered for as long as it could be accepted.
-pub const WRITE_ACCEPTANCE_WINDOW: chrono::TimeDelta = trust_tasks_rs::DEFAULT_MAX_AGE;
+pub const WRITE_ACCEPTANCE_WINDOW: std::time::Duration = trust_tasks_rs::DEFAULT_MAX_AGE;
 
 /// Whether [`TaskHandler::handle`]'s `outcome` is a final answer to its
 /// document: a response, or a refusal that will not change on a retry
@@ -335,7 +334,7 @@ struct WriteProgress {
     /// The authority the write acts under, once established.
     authority: Option<String>,
     /// The verified proof's verification method and `created` time.
-    proof: Option<(String, chrono::DateTime<Utc>)>,
+    proof: Option<(String, std::time::SystemTime)>,
     /// What the replay record did with the document, once consulted.
     disposition: Option<Disposition>,
 }
@@ -589,7 +588,7 @@ impl TaskHandler {
                 reason: "a write must carry a document identifier".to_string(),
             });
         }
-        doc.validate_freshness(Utc::now(), &write_freshness())
+        doc.validate_freshness(affinidi_time::now(), &write_freshness())
     }
 
     /// Apply the write-only preconditions the dispatcher does not enforce.
@@ -1018,7 +1017,7 @@ impl TaskHandler {
                 sender_did.map(str::to_string),
             ));
         }
-        if let Err(reason) = doc.validate_basic(Utc::now(), self.addressed_as(&doc)) {
+        if let Err(reason) = doc.validate_basic(affinidi_time::now(), self.addressed_as(&doc)) {
             return Err(doc.reject_with(new_id(), reason));
         }
         if !served {
@@ -1049,7 +1048,7 @@ impl TaskHandler {
                 sender_did.map(str::to_string),
             ));
         }
-        if let Err(reason) = doc.validate_basic(Utc::now(), self.addressed_as(&doc)) {
+        if let Err(reason) = doc.validate_basic(affinidi_time::now(), self.addressed_as(&doc)) {
             return Err(doc.reject_with(new_id(), reason));
         }
         if let Err(reason) = self.check_write_document(&doc) {
@@ -1062,10 +1061,12 @@ impl TaskHandler {
             return Err(doc.reject_with(new_id(), reason));
         }
         progress.proven_issuer = doc.issuer.clone();
-        progress.proof = doc
-            .proof
-            .as_ref()
-            .map(|proof| (proof.verification_method.clone(), proof.created));
+        progress.proof = doc.proof.as_ref().map(|proof| {
+            (
+                proof.verification_method.clone(),
+                proof.created.system_time(),
+            )
+        });
 
         // After the proof, so only an admin's write makes the store be read.
         if let Err(reason) = self.refresh_capabilities(doc.type_uri.slug()).await {
@@ -1210,7 +1211,7 @@ mod tests {
     use crate::audit::model::{AuditLog, AuditOperation, AuditRole, AuditStatus};
     use crate::capabilities::{MemoryCapabilityStore, git_trust};
     use crate::dedup::MemoryMessageIdStore;
-    use crate::domain::{Action, AuthorityId, EntityId, Resource};
+    use crate::domain::{Action, AuthorityId, EntityId, Resource, rfc3339, wire_timestamp};
     use crate::specs::git_trust::{grant::v0_1 as grant_spec, revoke::v0_1 as revoke_spec};
     use crate::specs::governance::capability::{
         disable::v0_1 as disable_spec, enable::v0_1 as enable_spec,
@@ -1227,6 +1228,7 @@ mod tests {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
     use serde_json::json;
     use std::sync::Mutex;
+    use std::time::Duration;
     use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
     use trust_tasks_rs::Payload as _;
     use uuid::Uuid;
@@ -1325,7 +1327,7 @@ mod tests {
     /// by `issuer`.
     fn addressed<P>(mut doc: TrustTask<P>, issuer: Option<&str>) -> TrustTask<P> {
         doc.recipient = Some(ME.to_string());
-        doc.issued_at = Some(Utc::now());
+        doc.issued_at = Some(trust_tasks_rs::issued_at_now());
         doc.issuer = issuer.map(str::to_string);
         doc
     }
@@ -1536,7 +1538,7 @@ mod tests {
             Some(proof.verification_method.as_str())
         );
         assert!(entry.verification_method.unwrap().starts_with(&did));
-        assert_eq!(entry.proof_created, Some(proof.created));
+        assert_eq!(entry.proof_created, Some(proof.created.system_time()));
     }
 
     /// A refused write still carries the digest, but no key is named for a
@@ -1950,7 +1952,7 @@ mod tests {
                     version: "0.1".to_string(),
                     enabled: true,
                     config: None,
-                    enabled_at: Utc::now(),
+                    enabled_at: affinidi_time::now(),
                     revision: 0,
                     change_id: None,
                 },
@@ -2860,8 +2862,9 @@ mod tests {
     #[tokio::test]
     async fn a_write_older_than_the_acceptance_window_is_refused() {
         let code = refused_code(|doc| {
-            doc["issuedAt"] =
-                json!(Utc::now() - WRITE_ACCEPTANCE_WINDOW - chrono::TimeDelta::minutes(2));
+            doc["issuedAt"] = json!(rfc3339(
+                affinidi_time::now() - WRITE_ACCEPTANCE_WINDOW - Duration::from_secs(120)
+            ));
         })
         .await;
         assert_eq!(code, "expired");
@@ -2872,9 +2875,9 @@ mod tests {
     #[tokio::test]
     async fn a_write_whose_own_expiry_lies_past_the_window_is_refused_once_the_window_closes() {
         let code = refused_code(|doc| {
-            let issued = Utc::now() - WRITE_ACCEPTANCE_WINDOW - chrono::TimeDelta::minutes(2);
-            doc["issuedAt"] = json!(issued);
-            doc["expiresAt"] = json!(issued + chrono::TimeDelta::days(29));
+            let issued = affinidi_time::now() - WRITE_ACCEPTANCE_WINDOW - Duration::from_secs(120);
+            doc["issuedAt"] = json!(rfc3339(issued));
+            doc["expiresAt"] = json!(rfc3339(issued + Duration::from_secs(29 * 86_400)));
         })
         .await;
         assert_eq!(code, "expired");
@@ -2883,7 +2886,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_issued_in_the_future_is_refused() {
         let code = refused_code(|doc| {
-            doc["issuedAt"] = json!(Utc::now() + chrono::TimeDelta::minutes(10));
+            doc["issuedAt"] = json!(rfc3339(affinidi_time::now() + Duration::from_secs(600)));
         })
         .await;
         assert_eq!(code, "malformedRequest");
@@ -3145,7 +3148,7 @@ mod tests {
 
     #[test]
     fn the_replay_record_outlives_the_acceptance_window() {
-        let retention = chrono::TimeDelta::from_std(crate::dedup::DEFAULT_TTL).expect("fits");
+        let retention = crate::dedup::DEFAULT_TTL;
         assert!(retention >= WRITE_ACCEPTANCE_WINDOW + trust_tasks_rs::DEFAULT_SKEW);
     }
 
@@ -3153,14 +3156,15 @@ mod tests {
     /// record of accepted ids drops its id, so a replay after that finds it expired.
     #[test]
     fn no_write_stays_acceptable_after_its_replay_record_is_dropped() {
-        let issued = Utc::now();
+        let stamp = trust_tasks_rs::issued_at_now();
+        let issued = stamp.system_time();
         let mut doc = unsigned(
             Some("did:example:writer"),
             put_payload("did:example:writer"),
         );
-        doc.issued_at = Some(issued);
-        doc.expires_at = Some(issued + chrono::TimeDelta::days(29));
-        let retention = chrono::TimeDelta::from_std(crate::dedup::DEFAULT_TTL).expect("fits");
+        doc.issued_at = Some(stamp);
+        doc.expires_at = Some(wire_timestamp(issued + Duration::from_secs(29 * 86_400)));
+        let retention = crate::dedup::DEFAULT_TTL;
 
         let acceptable_until = write_freshness()
             .record_expiry(&doc, issued)
@@ -3168,8 +3172,9 @@ mod tests {
 
         assert!(
             acceptable_until <= issued + retention,
-            "{acceptable_until} is past {}",
-            issued + retention
+            "{} is past {}",
+            rfc3339(acceptable_until),
+            rfc3339(issued + retention)
         );
     }
 

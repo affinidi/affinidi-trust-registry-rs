@@ -7,7 +7,7 @@
 //! spec version a breaking change for this crate's users. These types are what
 //! a caller acts on; [`SpecVersion`] says which wire form produced them.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 /// The `registry/*` query version a registry answered in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +41,11 @@ pub struct AuthorizationAnswer {
     /// `false`.
     pub authorized: bool,
     /// The registry's clock when it produced the answer.
-    pub evaluated_at: DateTime<Utc>,
+    pub evaluated_at: SystemTime,
     /// The instant the answer holds for. When the query named one
     /// ([`TrqpQuery::at`](crate::TrqpQuery::at)) this is that instant: the
     /// client refuses an answer that echoes another, or none.
-    pub as_of: Option<DateTime<Utc>>,
+    pub as_of: Option<SystemTime>,
     /// The registry's human-readable detail, e.g. why a statement does not
     /// hold. Advisory: decide on [`authorized`](Self::authorized).
     pub message: Option<String>,
@@ -69,11 +69,11 @@ pub struct RecognitionAnswer {
     /// resource at [`as_of`](Self::as_of) (or the registry's clock).
     pub recognized: bool,
     /// The registry's clock when it produced the answer.
-    pub evaluated_at: DateTime<Utc>,
+    pub evaluated_at: SystemTime,
     /// The instant the answer holds for. When the query named one
     /// ([`TrqpQuery::at`](crate::TrqpQuery::at)) this is that instant: the
     /// client refuses an answer that echoes another, or none.
-    pub as_of: Option<DateTime<Utc>>,
+    pub as_of: Option<SystemTime>,
     /// The registry's human-readable detail. Advisory.
     pub message: Option<String>,
     /// Which spec version carried the answer.

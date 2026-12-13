@@ -31,8 +31,8 @@ use crate::storage::repository::*;
 use anyhow::anyhow;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as base64;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use std::{
     collections::HashMap,
     io::Write as _,
@@ -396,12 +396,13 @@ struct TrustRecordCsvRow {
     context: Option<String>,
     record_type: String,
     /// RFC 3339; an empty cell or a missing column means no lower bound, so
-    /// files written before these columns existed still load.
-    #[serde(default)]
-    valid_from: Option<DateTime<Utc>>,
+    /// files written before these columns existed still load. Written in UTC
+    /// with as many fractional digits as it needs, as chrono wrote it.
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    valid_from: Option<SystemTime>,
     /// RFC 3339; empty or missing means no upper bound.
-    #[serde(default)]
-    valid_until: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    valid_until: Option<SystemTime>,
 }
 
 impl TrustRecordCsvRow {
@@ -514,11 +515,42 @@ mod tests {
         let bounded = find("e1").await.unwrap().unwrap();
         assert_eq!(bounded.valid_from(), None);
         assert_eq!(
-            bounded.valid_until().map(|t| t.to_rfc3339()),
-            Some("2027-01-01T00:00:00+00:00".to_string())
+            bounded.valid_until(),
+            Some(affinidi_time::parse_rfc3339("2027-01-01T00:00:00Z").unwrap())
         );
         let open = find("e2").await.unwrap().unwrap();
         assert_eq!((open.valid_from(), open.valid_until()), (None, None));
+    }
+
+    /// A file written before the move from chrono to `SystemTime` (bounds in
+    /// UTC with up to nine fractional digits) loads, and is written back byte
+    /// for byte.
+    #[tokio::test]
+    async fn a_file_written_by_chrono_round_trips_unchanged() {
+        let text = "entity_id,authority_id,action,resource,recognized,authorized,context,record_type,valid_from,valid_until\n\
+             e1,a1,ac1,r1,true,true,e30=,authorization,2026-01-01T00:00:00.123456789Z,2027-01-01T00:00:00Z\n\
+             e2,a1,ac1,r1,true,false,e30=,recognition,,2027-06-30T12:34:56.500Z\n\
+             e3,a1,ac1,r1,false,true,e30=,authorization,,\n";
+        let mut file = NamedTempFile::new().unwrap();
+        write!(file, "{text}").unwrap();
+        let storage = FileStorage::try_new(file.path(), 1).await.unwrap();
+        let e1 = storage
+            .find_by_query(TrustRecordQuery::new(
+                EntityId::new("e1"),
+                AuthorityId::new("a1"),
+                Action::new("ac1"),
+                Resource::new("r1"),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            e1.valid_from(),
+            Some(affinidi_time::parse_rfc3339("2026-01-01T00:00:00.123456789Z").unwrap())
+        );
+        let records = FileStorage::parse(text.as_bytes(), EmptyFile::Allowed).unwrap();
+        let written = FileStorage::encode(&records).unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), text);
     }
 
     #[tokio::test]

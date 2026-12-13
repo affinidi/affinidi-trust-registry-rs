@@ -1,0 +1,38 @@
+name: Add swap
+description: >
+  A swap file on Linux runners, so a compile that does not fit in RAM slows
+  down instead of the kernel killing the runner ("The runner has received a
+  shutdown signal"). The vti-specs-* crates (generated Trust Task types,
+  reached through vta-sdk and vti-common) peak at 6-9 GB of rustc memory
+  each, and cargo builds several side by side: more than the 16 GB of a
+  hosted ubuntu-24.04 runner.
+inputs:
+  size-gb:
+    description: Size of the swap file, in GB.
+    default: "16"
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      env:
+        SIZE_GB: ${{ inputs.size-gb }}
+      run: |
+        set -uo pipefail
+        dir=/mnt
+        sudo test -d "$dir" || dir=/
+        avail_gb=$(df -BG --output=avail "$dir" | tail -1 | tr -dc '0-9')
+        if [ "$avail_gb" -lt $((SIZE_GB + 4)) ]; then
+          echo "::warning::only ${avail_gb} GB free on ${dir}; no extra swap added"
+          exit 0
+        fi
+        file="${dir%/}/ci-swapfile"
+        if sudo fallocate -l "${SIZE_GB}G" "$file" \
+          && sudo chmod 600 "$file" \
+          && sudo mkswap "$file" >/dev/null \
+          && sudo swapon "$file"; then
+          echo "added ${SIZE_GB} GB of swap at ${file}"
+        else
+          echo "::warning::could not add swap at ${file}"
+        fi
+        free -h

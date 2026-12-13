@@ -326,7 +326,7 @@ mod tests {
             );
             doc.issuer = Some(WRITER.to_string());
             doc.recipient = Some(REGISTRY.to_string());
-            doc.issued_at = Some(chrono::Utc::now());
+            doc.issued_at = Some(trust_tasks_rs::issued_at_now());
             doc.proof = Some(
                 serde_json::from_value(serde_json::json!({
                     "type": "DataIntegrityProof",

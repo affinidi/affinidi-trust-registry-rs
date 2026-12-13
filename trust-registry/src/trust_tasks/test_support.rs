@@ -76,6 +76,6 @@ pub(crate) fn query_doc(type_uri: &str) -> TrustTask<Value> {
     );
     doc.issuer = Some(CLIENT_DID.to_string());
     doc.recipient = Some(REGISTRY_DID.to_string());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc
 }

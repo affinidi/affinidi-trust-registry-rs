@@ -594,7 +594,7 @@ pub(crate) mod tests {
             .action("act")
             .resource("res")
             .authorized(true)
-            .evaluated_at(chrono::Utc::now())
+            .evaluated_at(trust_tasks_rs::issued_at_now())
             .try_into()
             .unwrap();
         let mut doc = TrustTask::new(

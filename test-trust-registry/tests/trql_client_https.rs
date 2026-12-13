@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use test_trust_registry::{TestTrustRegistry, TestTrustRegistryHandle};
 use trql_client::{
     HttpsTransport, HttpsTransportConfig, SpecVersion, TrqlClient, TrqlError, TrqpQuery,
@@ -86,7 +85,7 @@ async fn the_client_queries_the_real_registry_over_https() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_historical_query_is_answered_for_the_time_asked() {
     let tr = registry().await;
-    let at: DateTime<Utc> = Utc::now() - chrono::Duration::minutes(1);
+    let at = affinidi_time::now() - std::time::Duration::from_secs(60);
     let answer = client_for(&tr)
         .authorization(seeded().at(at))
         .await

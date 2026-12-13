@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use affinidi_time::Rfc3339Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -28,6 +29,16 @@ const ERROR_SLUG: &str = "trust-task-error";
 /// time contract problem, not anything the peer did.
 fn payload_build_error(err: impl std::fmt::Display) -> TrqlError {
     TrqlError::Config(format!("could not build query payload: {err}"))
+}
+
+/// The query's evaluation time as the RFC 3339 text it goes on the wire as:
+/// UTC (`Z`) with as many fractional-second digits as it needs (none, 3, 6 or
+/// 9), the form this client has always sent. A time RFC 3339 cannot write
+/// (a year outside 0000–9999) is the caller's configuration error.
+fn wire_time(time: Option<SystemTime>) -> Result<Option<Rfc3339Timestamp>, TrqlError> {
+    time.map(Rfc3339Timestamp::from_system_time)
+        .transpose()
+        .map_err(|e| TrqlError::Config(format!("query time cannot be sent: {e}")))
 }
 
 /// How one spec version spells the members of the question on its response.
@@ -53,7 +64,7 @@ const SPELLING_V0_2: Spelling = Spelling {
 /// What a query asked, captured from the request as it went on the wire.
 struct Asked {
     tuple: [Value; 4],
-    time: Option<DateTime<Utc>>,
+    time: Option<SystemTime>,
 }
 
 /// Whether `err` is a registry saying it does not speak this version of a task
@@ -80,7 +91,7 @@ pub struct TrqpQuery {
     /// The resource the action applies to.
     pub resource: String,
     /// Evaluate as of this instant instead of "now", when set.
-    pub time: Option<DateTime<Utc>>,
+    pub time: Option<SystemTime>,
     /// Authority-defined record-location hint.
     pub locator: Option<String>,
 }
@@ -114,7 +125,7 @@ impl TrqpQuery {
     /// fractional-second digits (whole seconds, milliseconds) matches the
     /// asked time truncated to that precision. A time in whole seconds
     /// compares the same under every registry.
-    pub fn at(mut self, time: DateTime<Utc>) -> Self {
+    pub fn at(mut self, time: SystemTime) -> Self {
         self.time = Some(time);
         self
     }
@@ -245,11 +256,12 @@ impl TrqlClient {
         &self,
         query: &TrqpQuery,
     ) -> Result<AuthorizationAnswer, TrqlError> {
+        let time = wire_time(query.time)?;
         let context: Option<v0_2::AuthorizationQueryContext> = query
             .has_context()
             .then(|| {
                 v0_2::AuthorizationQueryContext::builder()
-                    .time(query.time)
+                    .time(time.clone())
                     .locator(query.locator.clone())
                     .extra(std::collections::HashMap::new())
                     .try_into()
@@ -271,8 +283,8 @@ impl TrqlClient {
             action: r.action,
             resource: r.resource,
             authorized: r.authorized,
-            evaluated_at: r.evaluated_at,
-            as_of: r.as_of,
+            evaluated_at: r.evaluated_at.system_time(),
+            as_of: r.as_of.map(|t| t.system_time()),
             message: r.message.map(|m| m.to_string()),
             version: SpecVersion::V0_2,
         })
@@ -282,11 +294,12 @@ impl TrqlClient {
         &self,
         query: &TrqpQuery,
     ) -> Result<AuthorizationAnswer, TrqlError> {
+        let time = wire_time(query.time)?;
         let context: Option<v0_1::AuthorizationQueryContext> = query
             .has_context()
             .then(|| {
                 v0_1::AuthorizationQueryContext::builder()
-                    .time(query.time)
+                    .time(time.clone())
                     .locator(query.locator.clone())
                     .extra(std::collections::HashMap::new())
                     .try_into()
@@ -308,19 +321,20 @@ impl TrqlClient {
             action: r.action,
             resource: r.resource,
             authorized: r.authorized,
-            evaluated_at: r.time_evaluated,
-            as_of: r.time_requested,
+            evaluated_at: r.time_evaluated.system_time(),
+            as_of: r.time_requested.map(|t| t.system_time()),
             message: r.message.map(|m| m.to_string()),
             version: SpecVersion::V0_1,
         })
     }
 
     async fn recognition_v0_2(&self, query: &TrqpQuery) -> Result<RecognitionAnswer, TrqlError> {
+        let time = wire_time(query.time)?;
         let context: Option<v0_2::RecognitionQueryContext> = query
             .has_context()
             .then(|| {
                 v0_2::RecognitionQueryContext::builder()
-                    .time(query.time)
+                    .time(time.clone())
                     .locator(query.locator.clone())
                     .extra(std::collections::HashMap::new())
                     .try_into()
@@ -342,19 +356,20 @@ impl TrqlClient {
             action: r.action,
             resource: r.resource,
             recognized: r.recognized,
-            evaluated_at: r.evaluated_at,
-            as_of: r.as_of,
+            evaluated_at: r.evaluated_at.system_time(),
+            as_of: r.as_of.map(|t| t.system_time()),
             message: r.message.map(|m| m.to_string()),
             version: SpecVersion::V0_2,
         })
     }
 
     async fn recognition_v0_1(&self, query: &TrqpQuery) -> Result<RecognitionAnswer, TrqlError> {
+        let time = wire_time(query.time)?;
         let context: Option<v0_1::RecognitionQueryContext> = query
             .has_context()
             .then(|| {
                 v0_1::RecognitionQueryContext::builder()
-                    .time(query.time)
+                    .time(time.clone())
                     .locator(query.locator.clone())
                     .extra(std::collections::HashMap::new())
                     .try_into()
@@ -376,8 +391,8 @@ impl TrqlClient {
             action: r.action,
             resource: r.resource,
             recognized: r.recognized,
-            evaluated_at: r.time_evaluated,
-            as_of: r.time_requested,
+            evaluated_at: r.time_evaluated.system_time(),
+            as_of: r.time_requested.map(|t| t.system_time()),
             message: r.message.map(|m| m.to_string()),
             version: SpecVersion::V0_1,
         })
@@ -416,7 +431,7 @@ impl TrqlClient {
         let mut request = TrustTask::new(id.clone(), Req::type_uri(), body);
         request.recipient = Some(self.registry_did.clone());
         request.issuer = self.client_did.clone();
-        request.issued_at = Some(Utc::now());
+        request.issued_at = Some(trust_tasks_rs::issued_at_now());
         let request_slug = request.type_uri.slug().to_string();
 
         let reply = self.transport.exchange(request).await?;
@@ -437,7 +452,7 @@ impl TrqlClient {
             return Err(TrqlError::Rejected {
                 code: error.code,
                 retryable: error.retryable,
-                retry_after: error.retry_after,
+                retry_after: error.retry_after.map(|t| t.system_time()),
                 message: error.message,
             });
         }
@@ -499,7 +514,7 @@ impl TrqlClient {
             let echoed = answered.get(spelling.as_of).filter(|v| !v.is_null());
             let mismatch = |answered: String| TrqlError::AnswerMismatch {
                 field: spelling.as_of,
-                asked: asked_time.to_rfc3339(),
+                asked: render_instant(asked_time),
                 answered,
             };
             match echoed {
@@ -508,7 +523,7 @@ impl TrqlClient {
                     if let Some(echoed_time) = parse_instant(value)
                         && !echoes_instant(asked_time, echoed_time, value)
                     {
-                        return Err(mismatch(echoed_time.to_rfc3339()));
+                        return Err(mismatch(render_instant(echoed_time)));
                     }
                 }
             }
@@ -536,8 +551,26 @@ impl TrqlClient {
 /// A timestamp member, parsed the way the response payload's deserialization
 /// parses it, so the comparison is between instants rather than spellings
 /// (`Z` and `+00:00` name the same one). `None` when it is not a timestamp.
-fn parse_instant(value: &Value) -> Option<DateTime<Utc>> {
-    serde_json::from_value(value.clone()).ok()
+fn parse_instant(value: &Value) -> Option<SystemTime> {
+    value
+        .as_str()
+        .and_then(|text| affinidi_time::parse_rfc3339(text).ok())
+}
+
+/// An instant for an error message: RFC 3339 in UTC, or the raw `SystemTime`
+/// for one RFC 3339 cannot write.
+fn render_instant(time: SystemTime) -> String {
+    affinidi_time::format_rfc3339(time).unwrap_or_else(|_| format!("{time:?}"))
+}
+
+/// The fraction of a second `time` lies past the whole second at or before
+/// it, in nanoseconds (also before the epoch, where it counts up from the
+/// earlier second).
+fn subsec_nanos(time: SystemTime) -> u32 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.subsec_nanos(),
+        Err(before) => (1_000_000_000 - before.duration().subsec_nanos()) % 1_000_000_000,
+    }
 }
 
 /// Whether `echoed` (spelled `raw` on the wire) is the instant `asked`, at the
@@ -548,7 +581,7 @@ fn parse_instant(value: &Value) -> Option<DateTime<Utc>> {
 /// asked time truncated to the echo's own precision is the same answer
 /// written more coarsely; any other difference, including one in a digit the
 /// echo does write, is a different instant.
-fn echoes_instant(asked: DateTime<Utc>, echoed: DateTime<Utc>, raw: &Value) -> bool {
+fn echoes_instant(asked: SystemTime, echoed: SystemTime, raw: &Value) -> bool {
     if asked == echoed {
         return true;
     }
@@ -557,9 +590,8 @@ fn echoes_instant(asked: DateTime<Utc>, echoed: DateTime<Utc>, raw: &Value) -> b
         return false;
     }
     let unit = 10u32.pow(9 - digits);
-    let nanos = asked.timestamp_subsec_nanos();
-    let truncated = asked - chrono::Duration::nanoseconds(i64::from(nanos % unit));
-    truncated == echoed
+    let nanos = subsec_nanos(asked);
+    asked.checked_sub(Duration::from_nanos(u64::from(nanos % unit))) == Some(echoed)
 }
 
 /// How many fractional-second digits an RFC 3339 timestamp is written with.
@@ -634,11 +666,11 @@ mod tests {
     use crate::specs::registry::{authorization, recognition};
 
     /// The registry's evaluation time in every canned answer.
-    fn evaluated() -> DateTime<Utc> {
+    fn evaluated() -> Rfc3339Timestamp {
         "2026-07-16T00:00:00Z".parse().unwrap()
     }
 
-    fn instant(s: &str) -> DateTime<Utc> {
+    fn instant(s: &str) -> Rfc3339Timestamp {
         s.parse().unwrap()
     }
 
@@ -810,7 +842,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_context_is_sent_when_time_is_set() {
-        let at = "2026-01-01T00:00:00Z".parse().unwrap();
+        let at = asked_time();
         let client = client_over(|req| {
             assert_eq!(
                 req.payload["context"]["time"], "2026-01-01T00:00:00Z",
@@ -819,6 +851,35 @@ mod tests {
             Ok(answer_as_of(&req, Some("2026-01-01T00:00:00Z")))
         });
         client.authorization(query().at(at)).await.unwrap();
+    }
+
+    /// `context.time` keeps the text chrono's `DateTime<Utc>` wrote before
+    /// this crate moved to `SystemTime`: UTC `Z`, with as many fractional
+    /// digits as the instant needs (none, 3, 6 or 9).
+    #[tokio::test]
+    async fn query_time_is_written_as_before() {
+        for text in [
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00.500Z",
+            "2026-01-01T00:00:00.000123Z",
+            "2026-01-01T00:00:00.123456789Z",
+        ] {
+            let at = affinidi_time::parse_rfc3339(text).unwrap();
+            let client = client_over(move |req| {
+                assert_eq!(req.payload["context"]["time"], text);
+                Ok(answer_as_of(&req, Some(text)))
+            });
+            let answer = client.authorization(query().at(at)).await.unwrap();
+            assert_eq!(answer.as_of, Some(at));
+        }
+    }
+
+    #[test]
+    fn subsec_nanos_counts_from_the_earlier_second() {
+        let at = |text| affinidi_time::parse_rfc3339(text).unwrap();
+        assert_eq!(subsec_nanos(at("2026-01-01T00:00:00.25Z")), 250_000_000);
+        assert_eq!(subsec_nanos(at("1969-12-31T23:59:59.25Z")), 250_000_000);
+        assert_eq!(subsec_nanos(at("1969-12-31T23:59:59Z")), 0);
     }
 
     // --- answering the question that was asked ------------------------------
@@ -1135,8 +1196,8 @@ mod tests {
 
     // --- answering for the time that was asked -----------------------------
 
-    fn asked_time() -> DateTime<Utc> {
-        "2026-01-01T00:00:00Z".parse().unwrap()
+    fn asked_time() -> SystemTime {
+        affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()
     }
 
     /// A 0.2 answer echoing `as_of` (or none).
@@ -1210,7 +1271,7 @@ mod tests {
     /// is the same answer; a difference in a digit the echo writes is not.
     #[tokio::test]
     async fn a_coarser_echo_of_a_sub_second_time_is_accepted() {
-        let asked: DateTime<Utc> = "2026-01-01T00:00:00.123456789Z".parse().unwrap();
+        let asked = affinidi_time::parse_rfc3339("2026-01-01T00:00:00.123456789Z").unwrap();
         for (echoed, ok) in [
             ("2026-01-01T00:00:00.123456789Z", true),
             ("2026-01-01T00:00:00.123Z", true),

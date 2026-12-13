@@ -1,7 +1,7 @@
 use crate::domain::{Action, AuthorityId, EntityId, Resource, TrustRecord};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::SystemTime;
 
 /// The rendered `role` of an entry whose actor is a proven admin.
 pub const AUDIT_ROLE_ADMIN: &str = "ADMIN";
@@ -54,14 +54,19 @@ pub struct AuditLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_method: Option<String>,
     /// The proof's `created` time, once the proof has verified.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proof_created: Option<chrono::DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub proof_created: Option<SystemTime>,
     /// The entry's position in this process's audit sequence, starting at 1.
     /// Assigned by `BoundedAuditLogger` as it passes the entry on; `None`
     /// before then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
-    pub timestamp: chrono::DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub timestamp: SystemTime,
 }
 
 /// What the entry's actor was proven to be.
@@ -198,7 +203,7 @@ impl AuditLogBuilder {
                 verification_method: None,
                 proof_created: None,
                 sequence: None,
-                timestamp: Utc::now(),
+                timestamp: affinidi_time::now(),
             },
         }
     }
@@ -254,7 +259,7 @@ impl AuditLogBuilder {
     pub fn proof(
         mut self,
         verification_method: Option<String>,
-        created: Option<chrono::DateTime<Utc>>,
+        created: Option<SystemTime>,
     ) -> Self {
         self.audit_log.verification_method = verification_method;
         self.audit_log.proof_created = created;
@@ -264,7 +269,7 @@ impl AuditLogBuilder {
     fn finish(mut self, status: AuditStatus, reason: Option<AuditReason>) -> AuditLog {
         self.audit_log.status = status;
         self.audit_log.reason = reason;
-        self.audit_log.timestamp = Utc::now();
+        self.audit_log.timestamp = affinidi_time::now();
         self.audit_log
     }
 

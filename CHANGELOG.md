@@ -20,6 +20,83 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Breaking
 
+- **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono
+  unmaintained; affinidi/affinidi-tdk-rs#1176). Instants in the public API
+  are `std::time::SystemTime`, spans `std::time::Duration`, and the clock is
+  read with `affinidi_time::now()`. Every timestamp keeps its text: stored
+  records, persisted state and wire members are written as chrono wrote them
+  (RFC 3339 in UTC, `Z`, with none, 3, 6 or 9 fractional digits), and what
+  an earlier release stored reads back unchanged (tested for trust records,
+  the CSV file, capability state and the fjall replay record).
+  - `trust-registry`:
+    - `domain::TrustRecord::valid_from()` / `valid_until()`:
+      `Option<DateTime<Utc>>` → `Option<SystemTime>`;
+      `TrustRecordBuilder::valid_from` / `valid_until` take
+      `Option<SystemTime>`; `TrustRecord::validity_at(SystemTime, Duration)`
+      (was `(DateTime<Utc>, chrono::Duration)`).
+    - `domain::VALIDITY_START_LEEWAY`: `chrono::Duration` → `Duration`.
+    - `domain::Evaluation::instant`: `DateTime<Utc>` → `SystemTime`;
+      `Evaluation::of(record, Option<SystemTime>, SystemTime)`.
+    - `trust_tasks::handler::WRITE_ACCEPTANCE_WINDOW`: `chrono::TimeDelta`
+      → `Duration`.
+    - `capabilities::CapabilityState::enabled_at`: `DateTime<Utc>` →
+      `SystemTime`.
+    - `audit::model::AuditLog::proof_created` / `timestamp`,
+      `audit::audit_logger::EmitInput::proof_created` / `timestamp`:
+      `DateTime<Utc>` → `SystemTime`; `AuditLogBuilder::proof` takes
+      `Option<SystemTime>`. Audit lines are unchanged (`+00:00`, as
+      chrono's `to_rfc3339` wrote them).
+    - `http::handlers::trqp::AnswerFields::valid_from` / `valid_until`:
+      `Option<DateTime<Utc>>` → `Option<SystemTime>`.
+    - The generated `specs` types (and the `trust_tasks::payloads`
+      re-exports): every `format: date-time` member is
+      `affinidi_time::Rfc3339Timestamp` (was `DateTime<Utc>`), as
+      trust-tasks-build 0.4 generates it.
+    - New: `domain::rfc3339`, `domain::rfc3339_secs` and
+      `domain::wire_timestamp`, the one place instants become RFC 3339
+      text. `wire_timestamp` clamps an instant RFC 3339 cannot write (a
+      year outside 0000–9999, which only a hand-built record can hold) to
+      the nearest one it can, so a validity bound is never dropped.
+  - `trql-client`:
+    - `AuthorizationAnswer::evaluated_at` / `RecognitionAnswer::evaluated_at`:
+      `DateTime<Utc>` → `SystemTime`; `as_of`: `Option<DateTime<Utc>>` →
+      `Option<SystemTime>`.
+    - `TrqpQuery::time`: `Option<DateTime<Utc>>` → `Option<SystemTime>`;
+      `TrqpQuery::at` takes a `SystemTime`. A time RFC 3339 cannot write is
+      refused as `TrqlError::Config` before anything is sent.
+    - `TrqlError::Rejected::retry_after`: `Option<DateTime<Utc>>` →
+      `Option<SystemTime>`.
+    - The `payloads::v0_1` / `v0_2` types: date-time members are
+      `affinidi_time::Rfc3339Timestamp`.
+  - The `issuedAt` trql-client stamps on a request is now written in whole
+    seconds
+    (`trust_tasks_rs::issued_at_now()`, as the TDK and the other Trust Task
+    libraries stamp it), rounded down. Readers accept any RFC 3339
+    precision; nothing else on the wire changes.
+- **Dependencies move to the chrono-free TDK generation**: `affinidi-tdk`
+  0.53 → 0.55, `affinidi-messaging-sdk` 0.54 → 0.55 (0.55.1),
+  `affinidi-data-integrity` 0.10 → 0.11, `affinidi-did-resolver-cache-sdk`
+  0.10 → 0.11 (0.11.1), `trust-tasks-rs` 0.45 → 0.46, `trust-tasks-build`
+  0.3 → 0.4, `trust-tasks-proof` 0.46 → 0.48, `trust-tasks-https` 0.46 →
+  0.47, `trust-tasks-tsp` 0.46 → 0.48, `trust-tasks-didcomm` 0.47 → 0.48,
+  `didwebvh-rs` 0.8 → 0.10 (0.10.1, `dev-tools`), `vta-sdk` 0.102 → 0.109,
+  `vti-secrets` 0.51 → 0.58 (with `vti-common` 0.78 → 0.85), and (test
+  only) `affinidi-messaging-test-mediator` 0.60 → 0.62. New:
+  `affinidi-time` 0.1. Types from `affinidi-tdk`, `affinidi-messaging-sdk`
+  and `trust-tasks-rs` cross the public API of `trust-registry` and
+  `trql-client`, so an embedder moves with them. affinidi-tdk stays on the
+  0.55 line (not 0.56) to match the VTI crates; every build, the default
+  one and `--all-features`, has one affinidi-tdk, one resolver cache (with
+  `ml-dsa`) and one affinidi-data-integrity.
+  - chrono is still in the graph, only transitively: vta-sdk 0.109 and
+    vti-common 0.85 (under vti-secrets, so also the default build through
+    `secrets-config`) depend on it directly, and in tests the mediator
+    inside `affinidi-messaging-test-mediator`. `trql-client` and a
+    `trust-registry` built without `secrets-*` / `vta` resolve no chrono.
+    The RUSTSEC-2026-0543 ignore stays, for that path only; the
+    RUSTSEC-2026-0542 (humantime) ignore is removed, as nothing here
+    depends on humantime.
+
 - **`trust-tasks-rs` 0.44 → 0.45** (0.45.4), with `trust-tasks-proof` 0.44 →
   0.46 (0.46.1), `trust-tasks-https` 0.45 → 0.46, `trust-tasks-tsp` 0.45 →
   0.46 and `trust-tasks-didcomm` 0.46 → 0.47; `affinidi-data-integrity` floor

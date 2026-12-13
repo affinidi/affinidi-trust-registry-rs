@@ -31,9 +31,8 @@
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use trust_tasks_rs::{Payload as _, TrustTask};
@@ -53,14 +52,14 @@ pub(crate) type Restart = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// A clock that stands still until the test advances it.
 pub(crate) struct TestClock {
-    start: DateTime<Utc>,
+    start: SystemTime,
     advanced_ms: AtomicU64,
 }
 
 impl TestClock {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            start: Utc::now(),
+            start: affinidi_time::now(),
             advanced_ms: AtomicU64::new(0),
         })
     }
@@ -70,7 +69,7 @@ impl TestClock {
         let this = Arc::clone(self);
         Arc::new(move || {
             let advanced = this.advanced_ms.load(Ordering::SeqCst);
-            this.start + chrono::Duration::milliseconds(i64::try_from(advanced).unwrap_or(i64::MAX))
+            this.start + Duration::from_millis(advanced)
         })
     }
 
