@@ -63,6 +63,15 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
+      # The local add-swap action needs the repository on disk before
+      # release-publish's own checkout. vti-specs-* (reached through vta-sdk
+      # and vti-common) need more memory to compile than the runner has, and
+      # every crate is verify-built here (see the action). Without swap the
+      # kernel kills the runner part-way through a release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/add-swap
       - uses: affinidi/pipeline-rust/.github/actions/release-publish@ac0853ca6d1b4bdbe3a472c82161296de6130755 # main, 2026-11-28
         with:
           toolchain: '1.100.0'
