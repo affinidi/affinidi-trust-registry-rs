@@ -929,8 +929,12 @@ fn files_to_create(mode: &Mode) -> Vec<PathBuf> {
     files
 }
 
+/// The current UTC time as a compact file-name stamp, `YYYYMMDDTHHMMSSZ`
+/// (`20261213T050000Z`).
 fn utc_stamp() -> String {
-    chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+    affinidi_time::format_rfc3339_secs(affinidi_time::now())
+        .unwrap_or_default()
+        .replace(['-', ':'], "")
 }
 
 #[tokio::main]

@@ -209,7 +209,7 @@ impl Client {
         );
         doc.issuer = Some(self.did.clone());
         doc.recipient = Some(recipient.to_string());
-        doc.issued_at = Some(chrono::Utc::now());
+        doc.issued_at = Some(trust_tasks_rs::issued_at_now());
         if !sign {
             return Ok(doc);
         }

@@ -143,7 +143,7 @@ async fn recognition_over_didcomm(
     );
     request.issuer = Some(client.did.clone());
     request.recipient = Some(tr_did.to_string());
-    request.issued_at = Some(chrono::Utc::now());
+    request.issued_at = Some(trust_tasks_rs::issued_at_now());
 
     let message = Message::new(ENVELOPE_TYPE, serde_json::to_value(&request).unwrap())
         .from(client.did.clone())

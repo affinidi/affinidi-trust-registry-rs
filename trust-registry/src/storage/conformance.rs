@@ -301,12 +301,8 @@ pub(crate) async fn delete_semantics(fixture: &Fixture) {
 pub(crate) async fn read_find_and_list_agree(fixture: &Fixture) {
     let repo = fixture.repo();
     let ns = Namespace::new();
-    let from = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .expect("timestamp")
-        .to_utc();
-    let until = chrono::DateTime::parse_from_rfc3339("2027-06-30T12:34:56Z")
-        .expect("timestamp")
-        .to_utc();
+    let from = affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").expect("timestamp");
+    let until = affinidi_time::parse_rfc3339("2027-06-30T12:34:56Z").expect("timestamp");
     let full = TrustRecordBuilder::new()
         .entity_id(EntityId::new("did:example:holder"))
         .authority_id(AuthorityId::new(ns.authority.as_str()))

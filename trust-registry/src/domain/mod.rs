@@ -1,7 +1,9 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use affinidi_time::Rfc3339Timestamp;
 
 pub mod key;
 
@@ -359,11 +361,23 @@ pub struct TrustRecord {
     context: Context,
     record_type: RecordType,
     /// First instant the statement holds (inclusive). Absent: no lower bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    valid_from: Option<DateTime<Utc>>,
+    ///
+    /// Stored as RFC 3339 in UTC with as many fractional digits as it needs
+    /// (none, 3, 6 or 9): the text chrono wrote for these members before,
+    /// so records already in a store read back, and are written, unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    valid_from: Option<SystemTime>,
     /// Instant the statement stops holding (exclusive). Absent: no upper bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    valid_until: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    valid_until: Option<SystemTime>,
 }
 
 /// Whether a record's validity window contains an instant.
@@ -381,7 +395,7 @@ pub enum Validity {
 /// registry evaluates at its own clock. Absorbs clock skew between the writer
 /// and the registry (`registry/authorization` 0.2, *Evaluation*); never
 /// applied to `valid_until`, nor to an instant the client named.
-pub const VALIDITY_START_LEEWAY: chrono::Duration = chrono::Duration::seconds(60);
+pub const VALIDITY_START_LEEWAY: Duration = Duration::from_secs(60);
 
 /// The answer to a recognition or authorization query, before it is shaped
 /// into any one wire format.
@@ -389,7 +403,7 @@ pub const VALIDITY_START_LEEWAY: chrono::Duration = chrono::Duration::seconds(60
 pub struct Evaluation {
     /// The instant the answer holds for: the client's `context.time`, or the
     /// registry's clock when it named none.
-    pub instant: DateTime<Utc>,
+    pub instant: SystemTime,
     /// Whether the client named the instant (then echoed as `asOf` /
     /// `time_requested`).
     pub asked: bool,
@@ -400,13 +414,9 @@ pub struct Evaluation {
 impl Evaluation {
     /// Evaluate `record` as of `asked`, or as of `now` when the client named
     /// no instant. Only the latter gets [`VALIDITY_START_LEEWAY`].
-    pub fn of(
-        record: Option<&TrustRecord>,
-        asked: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> Self {
+    pub fn of(record: Option<&TrustRecord>, asked: Option<SystemTime>, now: SystemTime) -> Self {
         let (instant, leeway) = match asked {
-            Some(t) => (t, chrono::Duration::zero()),
+            Some(t) => (t, Duration::ZERO),
             None => (now, VALIDITY_START_LEEWAY),
         };
         Self {
@@ -424,7 +434,7 @@ impl Evaluation {
     /// Why a record that exists is outside its window at this instant.
     /// `None` when the record is in its window or absent.
     pub fn out_of_window_reason(&self, record: &TrustRecord) -> Option<String> {
-        let fmt = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        let fmt = rfc3339;
         match self.validity? {
             Validity::Valid => None,
             Validity::NotYetValid => Some(format!(
@@ -603,11 +613,11 @@ impl TrustRecord {
         self
     }
 
-    pub fn valid_from(&self) -> Option<DateTime<Utc>> {
+    pub fn valid_from(&self) -> Option<SystemTime> {
         self.valid_from
     }
 
-    pub fn valid_until(&self) -> Option<DateTime<Utc>> {
+    pub fn valid_until(&self) -> Option<SystemTime> {
         self.valid_until
     }
 
@@ -619,9 +629,13 @@ impl TrustRecord {
     /// registry. It is never applied to `valid_until`: a statement that has
     /// ended is not honoured late. Callers pass zero when the client named the
     /// instant itself.
-    pub fn validity_at(&self, instant: DateTime<Utc>, start_leeway: chrono::Duration) -> Validity {
+    pub fn validity_at(&self, instant: SystemTime, start_leeway: Duration) -> Validity {
+        // A start so early that the leeway reaches past the earliest instant
+        // this platform's clock can hold leaves no instant before it.
         if let Some(from) = self.valid_from
-            && instant < from - start_leeway
+            && from
+                .checked_sub(start_leeway)
+                .is_some_and(|start| instant < start)
         {
             return Validity::NotYetValid;
         }
@@ -651,6 +665,37 @@ impl TrustRecord {
     }
 }
 
+/// `time` as RFC 3339 in UTC with as many fractional digits as it needs, the
+/// form every TRQP surface writes instants in; the raw `SystemTime` for one
+/// RFC 3339 cannot write (a year outside 0000–9999, which no stored or asked
+/// instant can be: each arrives as RFC 3339 text).
+pub fn rfc3339(time: SystemTime) -> String {
+    affinidi_time::format_rfc3339(time).unwrap_or_else(|_| format!("{time:?}"))
+}
+
+/// [`rfc3339`] to whole seconds (any fraction dropped), such as
+/// `2026-12-13T05:00:00Z`.
+pub fn rfc3339_secs(time: SystemTime) -> String {
+    affinidi_time::format_rfc3339_secs(time).unwrap_or_else(|_| format!("{time:?}"))
+}
+
+/// `time` as a wire timestamp: RFC 3339 in UTC with as many fractional digits
+/// as it needs, the text chrono wrote for a `DateTime<Utc>`.
+///
+/// An instant RFC 3339 cannot write (a year outside 0000–9999, which only an
+/// embedder building a record by hand can produce: every instant that arrives
+/// on the wire or from a store is RFC 3339 text) is clamped to the nearest
+/// one it can. A validity bound so clamped means what it meant: no instant
+/// lies between it and the end of the range. It is never dropped, which
+/// would widen the window.
+pub fn wire_timestamp(time: SystemTime) -> Rfc3339Timestamp {
+    const LATEST: &str = "9999-12-31T23:59:59.999999999Z";
+    const EARLIEST: &str = "0000-01-01T00:00:00Z";
+    Rfc3339Timestamp::from_system_time(time)
+        .or_else(|_| Rfc3339Timestamp::parse(if time > UNIX_EPOCH { LATEST } else { EARLIEST }))
+        .unwrap_or_else(|e| unreachable!("a constant RFC 3339 timestamp: {e}"))
+}
+
 fn merge_json_values(base: Value, additional: Value) -> Value {
     match (base, additional) {
         (Value::Object(mut base_map), Value::Object(additional_map)) => {
@@ -676,8 +721,8 @@ pub struct TrustRecordBuilder {
     context: Context,
     authorized: Option<bool>,
     record_type: Option<RecordType>,
-    valid_from: Option<DateTime<Utc>>,
-    valid_until: Option<DateTime<Utc>>,
+    valid_from: Option<SystemTime>,
+    valid_until: Option<SystemTime>,
 }
 
 impl TrustRecordBuilder {
@@ -696,12 +741,12 @@ impl TrustRecordBuilder {
         }
     }
 
-    pub fn valid_from(mut self, valid_from: Option<DateTime<Utc>>) -> Self {
+    pub fn valid_from(mut self, valid_from: Option<SystemTime>) -> Self {
         self.valid_from = valid_from;
         self
     }
 
-    pub fn valid_until(mut self, valid_until: Option<DateTime<Utc>>) -> Self {
+    pub fn valid_until(mut self, valid_until: Option<SystemTime>) -> Self {
         self.valid_until = valid_until;
         self
     }
@@ -809,10 +854,8 @@ impl std::error::Error for TrustRecordError {}
 #[cfg(test)]
 mod tests {
 
-    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    fn at(s: &str) -> SystemTime {
+        affinidi_time::parse_rfc3339(s).unwrap()
     }
 
     fn windowed(from: Option<&str>, until: Option<&str>) -> TrustRecord {
@@ -833,17 +876,14 @@ mod tests {
     fn a_record_without_bounds_holds_at_every_instant() {
         let r = windowed(None, None);
         for t in ["1970-01-01T00:00:00Z", "2999-01-01T00:00:00Z"] {
-            assert_eq!(
-                r.validity_at(at(t), chrono::Duration::zero()),
-                Validity::Valid
-            );
+            assert_eq!(r.validity_at(at(t), Duration::ZERO), Validity::Valid);
         }
     }
 
     #[test]
     fn valid_from_is_inclusive_and_valid_until_exclusive() {
         let r = windowed(Some("2026-01-01T00:00:00Z"), Some("2027-01-01T00:00:00Z"));
-        let z = chrono::Duration::zero();
+        let z = Duration::ZERO;
         assert_eq!(
             r.validity_at(at("2025-12-31T23:59:59Z"), z),
             Validity::NotYetValid
@@ -907,6 +947,55 @@ mod tests {
                 .build();
             assert_eq!(built, Err(TrustRecordError::InvalidValidityWindow));
         }
+    }
+
+    /// Records stored before the move from chrono to `SystemTime` carry the
+    /// window as chrono wrote it; they read back to the same instants and are
+    /// written again byte for byte.
+    #[test]
+    fn a_window_stored_by_chrono_reads_and_writes_unchanged() {
+        for (from, until) in [
+            ("2026-01-01T00:00:00Z", "2027-06-30T12:34:56Z"),
+            ("2026-01-01T00:00:00.500Z", "2027-06-30T12:34:56.000123Z"),
+            ("1999-12-31T23:59:59.123456789Z", "2027-06-30T12:34:56.120Z"),
+        ] {
+            let stored = json!({
+                "entity_id": "e", "authority_id": "a", "action": "x", "resource": "r",
+                "authorized": true, "context": {}, "record_type": "authorization",
+                "valid_from": from, "valid_until": until
+            });
+            let r: TrustRecord = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(r.valid_from(), Some(at(from)));
+            assert_eq!(r.valid_until(), Some(at(until)));
+            assert_eq!(serde_json::to_value(&r).unwrap(), stored);
+        }
+        // An offset other than `Z` names the same instant; it is written
+        // back in UTC, as chrono wrote it.
+        let r: TrustRecord = serde_json::from_value(json!({
+            "entity_id": "e", "authority_id": "a", "action": "x", "resource": "r",
+            "record_type": "recognition", "valid_from": "2026-01-01T05:30:00+05:30"
+        }))
+        .unwrap();
+        assert_eq!(r.valid_from(), Some(at("2026-01-01T00:00:00Z")));
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["valid_from"],
+            "2026-01-01T00:00:00Z"
+        );
+    }
+
+    /// An instant RFC 3339 cannot write is clamped to the nearest one it
+    /// can, never dropped; anything else is written as chrono wrote it.
+    #[test]
+    fn wire_timestamps_clamp_rather_than_drop() {
+        let t = at("2026-01-01T00:00:00.120Z");
+        assert_eq!(wire_timestamp(t).as_str(), "2026-01-01T00:00:00.120Z");
+        let far = UNIX_EPOCH + Duration::from_secs(400 * 365 * 86_400 * 25);
+        assert_eq!(
+            wire_timestamp(far).as_str(),
+            "9999-12-31T23:59:59.999999999Z"
+        );
+        assert_eq!(rfc3339(t), "2026-01-01T00:00:00.120Z");
+        assert_eq!(rfc3339_secs(t), "2026-01-01T00:00:00Z");
     }
 
     #[test]

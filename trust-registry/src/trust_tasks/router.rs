@@ -23,9 +23,9 @@
 #![allow(deprecated)]
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_did_common::scid::strip_scid_src;
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
@@ -33,7 +33,7 @@ use trust_tasks_rs::{Dispatcher, ErrorResponse, Payload, RejectReason, TrustTask
 use uuid::Uuid;
 
 use crate::domain::{AuthorityId, EntityId};
-use crate::domain::{Evaluation, Question, TrustRecord, parse_ids};
+use crate::domain::{Evaluation, Question, TrustRecord, parse_ids, wire_timestamp};
 use crate::storage::repository::{
     RepositoryError, TrustRecordAdminRepository, TrustRecordQuery, TrustRecordRepository,
     find_either_spelling,
@@ -233,7 +233,7 @@ pub async fn handle_document(
 async fn evaluate_query<R>(
     repository: &R,
     ids: (&str, &str, &str, &str),
-    asked: Option<DateTime<Utc>>,
+    asked: Option<SystemTime>,
 ) -> Result<(Option<TrustRecord>, Evaluation), RejectReason>
 where
     R: TrustRecordRepository + ?Sized,
@@ -256,7 +256,7 @@ where
     )
     .await
     .map_err(map_repo_err)?;
-    let evaluation = Evaluation::of(record.as_ref(), asked, Utc::now());
+    let evaluation = Evaluation::of(record.as_ref(), asked, affinidi_time::now());
     Ok((record, evaluation))
 }
 
@@ -267,13 +267,13 @@ trait TrqpWire: Payload + Send + 'static {
     /// The four identifiers asked about.
     fn ids(&self) -> (&str, &str, &str, &str);
     /// The instant asked about, if any.
-    fn asked(&self) -> Option<DateTime<Utc>>;
+    fn asked(&self) -> Option<SystemTime>;
     /// This version's response: the identifiers echoed, the answer, when it
     /// was evaluated and the instant asked about, and the advisory message.
     fn response(
         &self,
         holds: bool,
-        asked: Option<DateTime<Utc>>,
+        asked: Option<SystemTime>,
         message: Option<String>,
     ) -> Result<impl Serialize, String>;
 }
@@ -293,13 +293,16 @@ macro_rules! trqp_wire {
                     &self.resource,
                 )
             }
-            fn asked(&self) -> Option<DateTime<Utc>> {
-                self.context.as_ref().and_then(|c| c.time)
+            fn asked(&self) -> Option<SystemTime> {
+                self.context
+                    .as_ref()
+                    .and_then(|c| c.time.as_ref())
+                    .map(|t| t.system_time())
             }
             fn response(
                 &self,
                 holds: bool,
-                asked: Option<DateTime<Utc>>,
+                asked: Option<SystemTime>,
                 message: Option<String>,
             ) -> Result<impl Serialize, String> {
                 let message: Option<$msg> = message.and_then(|m| m.try_into().ok());
@@ -309,8 +312,11 @@ macro_rules! trqp_wire {
                     .action(self.action.clone())
                     .resource(self.resource.clone())
                     .$flag(holds)
-                    .$evaluated(Utc::now())
-                    .$asked(asked)
+                    // Both in UTC with as many fractional digits as they
+                    // need, as chrono wrote them: the asked instant is
+                    // echoed in that form, not as the client spelled it.
+                    .$evaluated(wire_timestamp(affinidi_time::now()))
+                    .$asked(asked.map(wire_timestamp))
                     .message(message)
                     .try_into();
                 response.map_err(|e| e.to_string())
@@ -1344,10 +1350,13 @@ mod tests {
 
     // --- validity window and the lowerCamelCase versions --------------------
 
-    fn ts(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s)
-            .expect("rfc3339")
-            .with_timezone(&Utc)
+    fn ts(s: &str) -> SystemTime {
+        affinidi_time::parse_rfc3339(s).expect("rfc3339")
+    }
+
+    /// [`ts`] as the generated wire types carry it.
+    fn wts(s: &str) -> affinidi_time::Rfc3339Timestamp {
+        s.parse().expect("rfc3339")
     }
 
     /// `sample_record` with a window from 2026-01-01 to 2027-01-01.
@@ -1396,7 +1405,7 @@ mod tests {
             let time: Option<&str> = $time;
             let context = time.map(|t| {
                 $m::QueryContext::builder()
-                    .time(Some(ts(t)))
+                    .time(Some(wts(t)))
                     // The builder has no default for the flattened map.
                     .extra(std::collections::HashMap::new())
                     .try_into()
@@ -1446,8 +1455,8 @@ mod tests {
             ))
             .recognized(flags)
             .authorized(flags)
-            .valid_from(window.0.map(ts))
-            .valid_until(window.1.map(ts))
+            .valid_from(window.0.map(wts))
+            .valid_until(window.1.map(wts))
             .try_into()
             .expect("valid record")
     }
@@ -1542,7 +1551,7 @@ mod tests {
         .await;
         assert!(out.authorized);
         assert_eq!(out.entity_id, "did:example:entity");
-        assert_eq!(out.as_of, Some(ts("2026-06-01T00:00:00Z")));
+        assert_eq!(out.as_of, Some(wts("2026-06-01T00:00:00Z")));
     }
 
     #[tokio::test]
@@ -1582,7 +1591,7 @@ mod tests {
         )
         .await;
         assert!(!out.authorized, "{out:?}");
-        assert_eq!(out.time_requested, Some(ts("2030-01-01T00:00:00Z")));
+        assert_eq!(out.time_requested, Some(wts("2030-01-01T00:00:00Z")));
     }
 
     #[tokio::test]
@@ -1597,8 +1606,8 @@ mod tests {
                 .resource("vc")
                 .authorized(Some(true))
                 .record_type(crate::specs::registry::record::put::v0_3::RecordType::Authorization)
-                .valid_from(Some(ts("2026-01-01T00:00:00Z")))
-                .valid_until(Some(ts("2027-01-01T00:00:00Z")))
+                .valid_from(Some(wts("2026-01-01T00:00:00Z")))
+                .valid_until(Some(wts("2027-01-01T00:00:00Z")))
                 .try_into()
                 .expect("valid record");
         let out = handle_document(&dispatcher, camel_put(record, None))
@@ -1750,7 +1759,7 @@ mod tests {
         let v2_out: camel::RecordQueryResponse =
             answer(windowed_repo(), camel_query(some4(SAMPLE_IDS))).await;
         let record = &v2_out.records[0];
-        assert_eq!(record.valid_from, Some(ts("2026-01-01T00:00:00Z")));
+        assert_eq!(record.valid_from, Some(wts("2026-01-01T00:00:00Z")));
         assert_eq!(
             record.record_type,
             crate::specs::registry::record::query::v0_3::RecordType::Authorization

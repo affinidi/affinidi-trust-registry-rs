@@ -22,7 +22,7 @@
 use crate::{
     domain::{
         Action, Answer, AuthorityId, Context, EntityId, Evaluation, Question, RecordType, Resource,
-        TrustRecord, parse_ids,
+        TrustRecord, parse_ids, rfc3339, rfc3339_secs,
     },
     storage::repository::{TrustRecordQuery, TrustRecordRepository, find_either_spelling},
 };
@@ -30,9 +30,9 @@ use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use super::SharedData;
 use crate::http::error::AppError;
@@ -47,10 +47,20 @@ pub struct AnswerFields {
     /// The stored record's context, as stored.
     pub context: Context,
     pub record_type: RecordType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_from: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    /// RFC 3339 in UTC with as many fractional digits as it needs, as
+    /// chrono wrote it before.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub valid_from: Option<SystemTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub valid_until: Option<SystemTime>,
     pub time_requested: String,
     pub time_evaluated: String,
     pub message: String,
@@ -88,13 +98,13 @@ pub struct InputDto {
 struct ValidQuery {
     query: TrustRecordQuery,
     /// `context.time`, when the client supplied one.
-    time: Option<DateTime<Utc>>,
+    time: Option<SystemTime>,
 }
 
 /// TRQP v2.0: `context`, when present, is a JSON object, and its `time` member
 /// is an RFC 3339 date-time. A blank `time` is treated as absent, as the
 /// `registry/*` Trust Task schema specifies.
-fn validate_context(context: &Context) -> Result<Option<DateTime<Utc>>, AppError> {
+fn validate_context(context: &Context) -> Result<Option<SystemTime>, AppError> {
     let Some(object) = context.as_value().as_object() else {
         return Err(AppError::InvalidRequest {
             detail: "`context` must be a JSON object".into(),
@@ -103,11 +113,13 @@ fn validate_context(context: &Context) -> Result<Option<DateTime<Utc>>, AppError
     match object.get("time") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
-            .map(|t| Some(t.with_timezone(&Utc)))
-            .map_err(|e| AppError::InvalidRequest {
-                detail: format!("`context.time` is not an RFC 3339 date-time: {e}"),
-            }),
+        Some(Value::String(s)) => {
+            affinidi_time::parse_rfc3339(s)
+                .map(Some)
+                .map_err(|e| AppError::InvalidRequest {
+                    detail: format!("`context.time` is not an RFC 3339 date-time: {e}"),
+                })
+        }
         Some(_) => Err(AppError::InvalidRequest {
             detail: "`context.time` must be an RFC 3339 date-time string".into(),
         }),
@@ -149,12 +161,9 @@ fn validate(input: InputDto) -> Result<ValidQuery, AppError> {
 /// The answer is judged against the record's validity window as of that
 /// instant; the registry keeps current records, not their history.
 /// `time_evaluated` is the server time the answer was produced.
-fn response_times(asked: Option<DateTime<Utc>>, received_at: DateTime<Utc>) -> (String, String) {
-    let requested = asked.map_or_else(
-        || received_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-        |t| t.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-    );
-    let evaluated = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+fn response_times(asked: Option<SystemTime>, received_at: SystemTime) -> (String, String) {
+    let requested = asked.map_or_else(|| rfc3339_secs(received_at), rfc3339);
+    let evaluated = rfc3339_secs(affinidi_time::now());
     (requested, evaluated)
 }
 
@@ -167,7 +176,7 @@ async fn answer<R>(
 where
     R: TrustRecordRepository + Send + ?Sized + 'static,
 {
-    let received_at = Utc::now();
+    let received_at = affinidi_time::now();
     let max_bytes = state.config.server_config.http_limits.max_body_bytes;
     let Json(input) = payload.map_err(|e| AppError::from_json_rejection(e, max_bytes))?;
     let query = validate(input)?;
@@ -181,7 +190,7 @@ where
         })?;
 
     let Answer { holds, message } =
-        Evaluation::of(Some(&record), query.time, Utc::now()).answer(&record, question);
+        Evaluation::of(Some(&record), query.time, affinidi_time::now()).answer(&record, question);
     let (time_requested, time_evaluated) = response_times(query.time, received_at);
     let fields = AnswerFields {
         entity_id: record.entity_id().clone(),
@@ -284,8 +293,12 @@ mod tests {
             .recognized(true)
             .authorized(true)
             .record_type(RecordType::Authorization)
-            .valid_from(Some("2026-01-01T00:00:00Z".parse().expect("instant")))
-            .valid_until(Some("2027-01-01T00:00:00Z".parse().expect("instant")))
+            .valid_from(Some(
+                affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").expect("instant"),
+            ))
+            .valid_until(Some(
+                affinidi_time::parse_rfc3339("2027-01-01T00:00:00Z").expect("instant"),
+            ))
             .build()
             .expect("valid record");
         repository.create(year_2026).await.expect("seeded");
@@ -688,15 +701,9 @@ mod tests {
         )
         .await
         .2;
-        let now = chrono::Utc::now();
-        let expected = now
-            >= "2026-01-01T00:00:00Z"
-                .parse::<chrono::DateTime<chrono::Utc>>()
-                .unwrap()
-            && now
-                < "2027-01-01T00:00:00Z"
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .unwrap();
+        let now = affinidi_time::now();
+        let expected = now >= affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()
+            && now < affinidi_time::parse_rfc3339("2027-01-01T00:00:00Z").unwrap();
         assert_eq!(body_now["authorized"], expected, "{body_now}");
     }
 

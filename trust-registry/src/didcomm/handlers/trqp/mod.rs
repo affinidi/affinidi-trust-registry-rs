@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use crate::{
     didcomm::{problem_report::ProblemReport, transport},
-    domain::{Answer, Evaluation, Question, TrustRecord, parse_ids},
+    domain::{Answer, Evaluation, Question, TrustRecord, parse_ids, rfc3339_secs},
     storage::repository::{TrustRecordQuery, TrustRecordRepository, find_either_spelling},
 };
 use affinidi_tdk::didcomm::Message;
 use affinidi_tdk::messaging::messages::compat::UnpackMetadata;
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::{error, warn};
 
 use crate::didcomm::handlers::{HandlerContext, ProtocolHandler};
@@ -50,7 +50,7 @@ impl<R: ?Sized + TrustRecordRepository + 'static> ProtocolHandler for TRQPMessag
             self.repository.as_ref(),
             is_authorization,
             message.body,
-            Utc::now(),
+            affinidi_time::now(),
         )
         .await
         {
@@ -92,7 +92,7 @@ pub(crate) async fn answer<R>(
     repository: &R,
     is_authorization: bool,
     body: Value,
-    requested_at: DateTime<Utc>,
+    requested_at: SystemTime,
 ) -> Result<Value, ProblemReport>
 where
     R: TrustRecordRepository + ?Sized,
@@ -114,7 +114,7 @@ where
         error!("trqp/1.0 repository lookup failed: {e}");
         ProblemReport::internal_error("The registry could not complete the lookup")
     })?;
-    let evaluated_at = Utc::now();
+    let evaluated_at = affinidi_time::now();
     let verb = if is_authorization {
         "authorized"
     } else {
@@ -142,11 +142,11 @@ where
     if let Some(obj) = output.as_object_mut() {
         obj.insert(
             "time_requested".to_string(),
-            json!(requested_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            json!(rfc3339_secs(requested_at)),
         );
         obj.insert(
             "time_evaluated".to_string(),
-            json!(evaluated_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            json!(rfc3339_secs(evaluated_at)),
         );
         obj.insert("message".to_string(), json!(message_text));
     }
@@ -157,7 +157,7 @@ fn found_body(
     tr: TrustRecord,
     is_authorization: bool,
     verb: &str,
-    evaluated_at: DateTime<Utc>,
+    evaluated_at: SystemTime,
 ) -> Result<(Value, String), ProblemReport> {
     // The one shared decision: `true` only inside the window and when the
     // record stores `true`; the message follows the answer.
@@ -237,7 +237,9 @@ mod tests {
             let repo = LocalStorage::with_records(vec![record]).unwrap();
             let mut located = query("did:example:known");
             located["authority_id"] = json!(LOCATED);
-            let body = answer(&repo, false, located, Utc::now()).await.unwrap();
+            let body = answer(&repo, false, located, affinidi_time::now())
+                .await
+                .unwrap();
             assert_eq!(body["recognized"], true, "{body}");
         }
     }
@@ -245,9 +247,14 @@ mod tests {
     #[tokio::test]
     async fn a_known_record_is_recognized() {
         let repo = seeded().await;
-        let body = answer(&repo, false, query("did:example:known"), Utc::now())
-            .await
-            .unwrap();
+        let body = answer(
+            &repo,
+            false,
+            query("did:example:known"),
+            affinidi_time::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["recognized"], true);
         assert!(body.get("authorized").is_none(), "{body}");
         assert!(body["message"].is_string());
@@ -256,9 +263,14 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_record_is_explicitly_not_recognized() {
         let repo = seeded().await;
-        let body = answer(&repo, false, query("did:example:unknown"), Utc::now())
-            .await
-            .unwrap();
+        let body = answer(
+            &repo,
+            false,
+            query("did:example:unknown"),
+            affinidi_time::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["recognized"], false, "{body}");
         assert_eq!(body["entity_id"], "did:example:unknown");
         assert!(body["message"].as_str().unwrap().contains("not recognized"));
@@ -269,9 +281,14 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_record_is_explicitly_not_authorized() {
         let repo = seeded().await;
-        let body = answer(&repo, true, query("did:example:unknown"), Utc::now())
-            .await
-            .unwrap();
+        let body = answer(
+            &repo,
+            true,
+            query("did:example:unknown"),
+            affinidi_time::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["authorized"], false, "{body}");
         assert!(body.get("recognized").is_none(), "{body}");
     }
@@ -291,9 +308,14 @@ mod tests {
             .build()
             .unwrap();
         let repo = LocalStorage::with_records(vec![record]).unwrap();
-        let body = answer(&repo, true, query("did:example:revoked"), Utc::now())
-            .await
-            .unwrap();
+        let body = answer(
+            &repo,
+            true,
+            query("did:example:revoked"),
+            affinidi_time::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["authorized"], false, "{body}");
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("not authorized"), "{message}");
@@ -341,7 +363,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_that_is_not_a_query_is_a_bad_request() {
         let repo = seeded().await;
-        let report = answer(&repo, false, json!({"entity": "x"}), Utc::now())
+        let report = answer(&repo, false, json!({"entity": "x"}), affinidi_time::now())
             .await
             .unwrap_err();
         assert_eq!(report.code, codes::ERROR_BAD_REQUEST);
@@ -351,7 +373,7 @@ mod tests {
     async fn an_invalid_identifier_is_a_bad_request() {
         let repo = seeded().await;
         for bad in ["", "has spaces <x>"] {
-            let report = answer(&repo, true, query(bad), Utc::now())
+            let report = answer(&repo, true, query(bad), affinidi_time::now())
                 .await
                 .unwrap_err();
             assert_eq!(report.code, codes::ERROR_BAD_REQUEST, "{bad:?}");

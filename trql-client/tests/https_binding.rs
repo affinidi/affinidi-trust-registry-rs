@@ -15,7 +15,6 @@ use axum::{
     http::{StatusCode, header},
     routing::post,
 };
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use trql_client::payloads::v0_2::{AuthorizationRequest, AuthorizationResponse};
@@ -249,7 +248,7 @@ fn answer(doc: TrustTask<Value>, authority: Option<&str>) -> TrustTask<Value> {
         .action(asked.action)
         .resource(asked.resource)
         .authorized(true)
-        .evaluated_at("2026-07-16T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+        .evaluated_at("2026-07-16T00:00:00Z")
         .try_into()
         .unwrap();
     doc.respond_with(

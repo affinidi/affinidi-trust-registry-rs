@@ -193,9 +193,7 @@ pub fn min_in_flight_lease() -> std::time::Duration {
 /// The write acceptance window plus the allowed future skew: how long a
 /// document can be accepted for, and so the least the retention may be.
 fn acceptance_span() -> std::time::Duration {
-    (trust_tasks_rs::DEFAULT_MAX_AGE + trust_tasks_rs::DEFAULT_SKEW)
-        .to_std()
-        .unwrap_or_default()
+    trust_tasks_rs::DEFAULT_MAX_AGE + trust_tasks_rs::DEFAULT_SKEW
 }
 
 impl MessageIdStoreConfig {
@@ -223,7 +221,7 @@ impl MessageIdStoreConfig {
                 self.retention.as_secs()
             ));
         }
-        let window = trust_tasks_rs::DEFAULT_MAX_AGE.to_std().unwrap_or_default();
+        let window = trust_tasks_rs::DEFAULT_MAX_AGE;
         let least = min_in_flight_lease();
         if self.in_flight_lease < least || self.in_flight_lease >= window {
             return Err(format!(

@@ -493,12 +493,20 @@ impl Drop for CredentialSlot {
     }
 }
 
+/// The current UTC time as a compact file-name stamp, `YYYYMMDDTHHMMSSZ`
+/// (`20261213T050000Z`).
+fn utc_stamp() -> String {
+    affinidi_time::format_rfc3339_secs(affinidi_time::now())
+        .unwrap_or_default()
+        .replace(['-', ':'], "")
+}
+
 /// Copy an existing `path` to an owner-only `<path>.backup-<UTC>` beside it.
 fn backup_existing(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let stamp = utc_stamp();
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -573,7 +581,7 @@ fn recovery_candidates(credential_out: &Path, stamp: &str) -> Vec<PathBuf> {
 /// recovery location that can be created, and return the error to report:
 /// `reason`, and where the VTA's reply went.
 fn save_recovery(credential_out: &Path, contents: &str, reason: &str) -> String {
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let stamp = utc_stamp();
     let mut tried = Vec::new();
     for candidate in recovery_candidates(credential_out, &stamp) {
         let saved = create_private(&candidate).and_then(|mut f| {

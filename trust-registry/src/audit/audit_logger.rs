@@ -12,8 +12,8 @@ use crate::{
     audit::model::{AuditLog, AuditLogger, AuditOperation, AuditReason, AuditResource, AuditRole},
     configs::AuditConfig,
 };
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::info;
 
 pub use crate::audit::model::{
@@ -57,11 +57,25 @@ pub struct EmitInput {
     pub authenticated_sender: Option<String>,
     pub document_digest: Option<String>,
     pub verification_method: Option<String>,
-    pub proof_created: Option<chrono::DateTime<Utc>>,
+    pub proof_created: Option<SystemTime>,
     /// The entry's position in this process's audit sequence, starting at 1. A
     /// gap shows that an entry was lost. Assigned by `BoundedAuditLogger`.
     pub sequence: Option<u64>,
-    pub timestamp: chrono::DateTime<Utc>,
+    pub timestamp: SystemTime,
+}
+
+/// An instant as audit entries have always written it: RFC 3339 in UTC with
+/// as many fractional digits as it needs (none, 3, 6 or 9) and the offset
+/// spelled `+00:00` (chrono's `to_rfc3339`, which wrote these fields before),
+/// so tools reading the audit stream see no change.
+fn audit_time(time: SystemTime) -> String {
+    match affinidi_time::format_rfc3339(time) {
+        Ok(text) => match text.strip_suffix('Z') {
+            Some(utc) => format!("{utc}+00:00"),
+            None => text,
+        },
+        Err(_) => format!("{time:?}"),
+    }
 }
 
 /// Characters that can end a line or change how the rest of it reads: the
@@ -169,15 +183,12 @@ impl EmitInput {
             ("document_id", self.document_id.clone()),
             ("document_digest", self.document_digest.clone()),
             ("verification_method", self.verification_method.clone()),
-            (
-                "proof_created",
-                self.proof_created.map(|created| created.to_rfc3339()),
-            ),
+            ("proof_created", self.proof_created.map(audit_time)),
             (
                 "thread_id",
                 Some(self.thread_id.clone().unwrap_or_else(|| NA.to_string())),
             ),
-            ("timestamp", Some(self.timestamp.to_rfc3339())),
+            ("timestamp", Some(audit_time(self.timestamp))),
             (
                 reason_key,
                 self.reason.as_ref().map(|reason| reason.to_string()),
@@ -431,7 +442,7 @@ mod tests {
             verification_method: None,
             proof_created: None,
             sequence: Some(7),
-            timestamp: Utc::now(),
+            timestamp: affinidi_time::now(),
         }
     }
 
@@ -501,19 +512,38 @@ mod tests {
         input.document_digest = Some("ab".repeat(32));
         let long_vm = format!("did:peer:2.{}#key-1", "V".repeat(600));
         input.verification_method = Some(long_vm.clone());
-        let created = chrono::DateTime::parse_from_rfc3339("2026-11-12T01:02:03Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let created = affinidi_time::parse_rfc3339("2026-11-12T01:02:03Z").unwrap();
         input.proof_created = Some(created);
 
         let parsed: Value = serde_json::from_str(&render_json(&input)).expect("json");
         assert_eq!(parsed["document_digest"], "ab".repeat(32));
         // Not cut at the general field cap: the whole key is recorded.
         assert_eq!(parsed["verification_method"], long_vm);
-        assert_eq!(parsed["proof_created"], created.to_rfc3339());
+        assert_eq!(parsed["proof_created"], "2026-11-12T01:02:03+00:00");
         let line = render_text(&input);
         assert!(line.contains(&format!(r#"audit.document_digest="{}""#, "ab".repeat(32))));
         assert!(line.contains(&format!(r#"audit.verification_method="{long_vm}""#)));
+    }
+
+    /// The text chrono's `to_rfc3339` wrote for these fields before the move
+    /// to `SystemTime`.
+    #[test]
+    fn audit_times_are_written_as_before() {
+        for (text, audited) in [
+            ("2026-11-12T01:02:03Z", "2026-11-12T01:02:03+00:00"),
+            ("2026-11-12T01:02:03.500Z", "2026-11-12T01:02:03.500+00:00"),
+            (
+                "2026-11-12T01:02:03.000123Z",
+                "2026-11-12T01:02:03.000123+00:00",
+            ),
+            (
+                "2026-11-12T06:32:03.123456789+05:30",
+                "2026-11-12T01:02:03.123456789+00:00",
+            ),
+        ] {
+            let time = affinidi_time::parse_rfc3339(text).unwrap();
+            assert_eq!(audit_time(time), audited);
+        }
     }
 
     #[test]

@@ -19,7 +19,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use trust_tasks_rs::{Dispatcher, TrustTask};
@@ -54,7 +53,7 @@ pub(crate) fn state(enabled: bool, authority: Option<&str>) -> CapabilityState {
         version: "0.1".to_string(),
         enabled,
         config: authority.map(|a| serde_json::json!({ CONFIG_AUTHORITY: a })),
-        enabled_at: Utc::now(),
+        enabled_at: affinidi_time::now(),
         revision: 0,
         change_id: None,
     }

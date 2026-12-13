@@ -69,7 +69,9 @@ impl RecordInput {
             .recognized(Some(recognized))
             .authorized(Some(authorized))
             .record_type(self.record_type.parse::<put::RecordType>()?)
-            .context(context)
+            // trust-tasks-build 0.4 generates the member as an `Option`, so
+            // an empty context is left out here, as before.
+            .context((!context.is_empty()).then_some(context))
             .try_into()?)
     }
 
@@ -166,7 +168,7 @@ async fn send_trust_task<P: Payload + Serialize>(
     );
     doc.issuer = Some(did.clone());
     doc.recipient = Some(input.trust_registry_did.clone());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
 
     let key = input
         .secrets

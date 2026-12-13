@@ -158,10 +158,9 @@ pub mod redis;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -341,7 +340,7 @@ pub trait MessageIdStore: Send + Sync {
 enum Entry {
     InFlight {
         digest: String,
-        claimed_at: DateTime<Utc>,
+        claimed_at: SystemTime,
         token: ClaimToken,
     },
     Done {
@@ -349,7 +348,7 @@ enum Entry {
         // Boxed: a stored outcome is a full Trust Task document, dwarfing the
         // timestamp in the `InFlight` variant.
         outcome: Box<StoredOutcome>,
-        expires_at: DateTime<Utc>,
+        expires_at: SystemTime,
     },
 }
 
@@ -366,24 +365,28 @@ fn key_issuer(key: &str) -> &str {
         .map_or("", |(issuer, _)| issuer)
 }
 
-fn chrono_duration(duration: Duration) -> chrono::Duration {
-    chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
+/// The latest expiry kept: 9999-12-31T23:59:59Z, the last second RFC 3339
+/// can write, so a persisted expiry always reads back.
+fn latest_expiry() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(253_402_300_799)
 }
 
 /// Where a store kept in process memory reads the time. The stores read the
 /// wall clock; their tests read one they set, so a lease or retention lapses
 /// when the test says rather than when real time does.
-pub(crate) type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+pub(crate) type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// The wall clock.
 pub(crate) fn wall_clock() -> Clock {
-    Arc::new(Utc::now)
+    Arc::new(affinidi_time::now)
 }
 
-/// `now` plus `duration`, saturating instead of overflowing.
-pub(crate) fn expiry(now: DateTime<Utc>, duration: Duration) -> DateTime<Utc> {
-    now.checked_add_signed(chrono_duration(duration))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+/// `now` plus `duration`, saturating at [`latest_expiry`] instead of
+/// overflowing.
+pub(crate) fn expiry(now: SystemTime, duration: Duration) -> SystemTime {
+    let latest = latest_expiry();
+    now.checked_add(duration)
+        .map_or(latest, |expires| expires.min(latest))
 }
 
 /// The record kept in process memory: entries, their expiry queues and the
@@ -395,9 +398,9 @@ pub(crate) struct Inner {
     /// Claims in the order they were made, which is the order their in-flight
     /// window closes in. An item whose entry has since completed, been
     /// released or been re-claimed is stale and skipped.
-    in_flight_order: VecDeque<(DateTime<Utc>, String)>,
+    in_flight_order: VecDeque<(SystemTime, String)>,
     /// Completions in the order they were made, which is expiry order.
-    done_order: VecDeque<(DateTime<Utc>, String)>,
+    done_order: VecDeque<(SystemTime, String)>,
     per_issuer: HashMap<String, usize>,
 }
 
@@ -426,10 +429,14 @@ impl Inner {
     /// Drop what has expired, oldest first, and return the keys of the
     /// outcomes dropped. Each queue item is looked at once, so the cost is
     /// amortised over the claims that created them.
-    pub(crate) fn evict_expired(&mut self, now: DateTime<Utc>, in_flight: Duration) -> Vec<String> {
-        let in_flight = chrono_duration(in_flight);
+    pub(crate) fn evict_expired(&mut self, now: SystemTime, in_flight: Duration) -> Vec<String> {
         while let Some((claimed_at, key)) = self.in_flight_order.front().cloned() {
-            if now.signed_duration_since(claimed_at) < in_flight {
+            // A claim the clock reads as made later than now (it stepped
+            // back) has not been held for any time yet.
+            if now
+                .duration_since(claimed_at)
+                .map_or(true, |held| held < in_flight)
+            {
                 break;
             }
             self.in_flight_order.pop_front();
@@ -463,7 +470,7 @@ impl Inner {
         &mut self,
         key: &str,
         digest: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
         config: &MessageIdStoreConfig,
     ) -> Result<Claim, DedupError> {
         match self.entries.get(key) {
@@ -508,7 +515,7 @@ impl Inner {
         key: &str,
         token: &ClaimToken,
         outcome: &StoredOutcome,
-        expires_at: DateTime<Utc>,
+        expires_at: SystemTime,
     ) -> Result<String, DedupError> {
         let digest = match self.entries.get(key) {
             Some(Entry::InFlight {
@@ -568,7 +575,7 @@ impl Inner {
         key: &str,
         digest: String,
         outcome: StoredOutcome,
-        expires_at: DateTime<Utc>,
+        expires_at: SystemTime,
     ) {
         self.insert(
             key,

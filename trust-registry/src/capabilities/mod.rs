@@ -61,11 +61,11 @@ use std::future::Future;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::specs::governance::capability::disable::v0_1 as disable_spec;
 use crate::specs::governance::capability::enable::v0_1 as enable_spec;
 use crate::specs::governance::capability::list::v0_1 as list_spec;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -204,7 +204,11 @@ pub struct CapabilityState {
     pub enabled: bool,
     #[serde(default)]
     pub config: Option<Value>,
-    pub enabled_at: DateTime<Utc>,
+    /// RFC 3339 in UTC with as many fractional digits as it needs: the text
+    /// chrono wrote here before, so state stored by an earlier release reads
+    /// back, and is written, unchanged.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub enabled_at: SystemTime,
     /// The revision the store holds this state at: 0 for one never stored
     /// (or stored by a release that kept no revisions), and one more on every
     /// write ([`CapabilityStateStore::put`]). Set by the store; a state
@@ -785,6 +789,14 @@ impl Classification {
     }
 }
 
+/// `enabledAt` on the wire: RFC 3339 in UTC with as many fractional digits as
+/// it needs, as chrono wrote it before. An instant RFC 3339 cannot write (a
+/// year outside 0000–9999, which no clock or stored state reaches) is left
+/// out: the member is optional and informational.
+fn wire_time(time: SystemTime) -> Option<affinidi_time::Rfc3339Timestamp> {
+    affinidi_time::Rfc3339Timestamp::from_system_time(time).ok()
+}
+
 /// The state [`CapabilitySet::new`] registers a definition with to learn
 /// which task types it serves.
 fn probe_state() -> CapabilityState {
@@ -792,7 +804,7 @@ fn probe_state() -> CapabilityState {
         version: String::new(),
         enabled: true,
         config: None,
-        enabled_at: DateTime::<Utc>::UNIX_EPOCH,
+        enabled_at: UNIX_EPOCH,
         revision: 0,
         change_id: None,
     }
@@ -997,7 +1009,7 @@ impl CapabilitySet {
             version: version.to_string(),
             enabled: true,
             config,
-            enabled_at: Utc::now(),
+            enabled_at: affinidi_time::now(),
             revision: 0,
             change_id: None,
         };
@@ -1575,7 +1587,7 @@ async fn handle_enable(
                 .capability(capability)
                 .version(Some(entry.version))
                 .enabled(true)
-                .enabled_at(Some(entry.enabled_at))
+                .enabled_at(wire_time(entry.enabled_at))
                 .try_into();
             respond(&doc, response.map_err(|e| reject_build_err(&doc, e))?)
         }
@@ -1775,7 +1787,7 @@ async fn handle_list(
             .state
             .as_ref()
             .filter(|_| enabled)
-            .map(|s| s.enabled_at);
+            .and_then(|s| wire_time(s.enabled_at));
         described.push(ListedEntry {
             capability: listed.manifest.capability.to_string(),
             authority: listed.authority.filter(|_| enabled),
@@ -2750,7 +2762,8 @@ mod tests {
             enabled: bool,
             #[serde(default)]
             config: Option<Value>,
-            enabled_at: DateTime<Utc>,
+            #[serde(with = "affinidi_time::serde_rfc3339")]
+            enabled_at: SystemTime,
         }
         #[derive(Deserialize)]
         #[allow(dead_code)]

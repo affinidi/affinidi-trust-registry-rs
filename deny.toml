@@ -7,12 +7,15 @@ yanked = "deny"
 # Any entry here must say why, and by when it is to be reviewed again.
 # Keep it in step with `auditIgnore` in .github/workflows/checks.yaml.
 ignore = [
-  # Accepted 2026-11-17: status-only "unmaintained" advisories with no fixed
-  # release and no reported vulnerability. chrono is used directly and arrives
-  # again through the affinidi-tdk stack, so it cannot leave the graph from
-  # here alone.
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Used directly and through the affinidi-tdk stack. Remove when this workspace and affinidi-tdk-rs have migrated to `jiff` or `time`." },
-  { id = "RUSTSEC-2026-0542", reason = "humantime marked unmaintained because chrono is: status only, no vulnerability; humantime 2.4.0 has no dependencies, so chrono's status does not reach it. Remove with RUSTSEC-2026-0543, or when nothing here depends on humantime." },
+  # Accepted 2026-11-17, narrowed 2026-12-13: a status-only "unmaintained"
+  # advisory with no fixed release and no reported vulnerability. This
+  # workspace no longer uses chrono, and trql-client and a trust-registry
+  # built without `secrets-*` / `vta` resolve none. It still arrives through
+  # vti-secrets / vta-sdk (vti-common, on the affinidi-tdk 0.53 generation;
+  # `secrets-config` is a default feature) and, in tests only, through
+  # affinidi-messaging-test-mediator's mediator. Review when vti-secrets and
+  # vta-sdk ship a chrono-free release.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Not used here; reached only through vti-secrets / vta-sdk (default `secrets-config`, `secrets-*`, `vta`) and the test mediator. Remove when those move off chrono." },
 ]
 
 [bans]
