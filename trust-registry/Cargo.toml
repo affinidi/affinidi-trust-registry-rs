@@ -24,16 +24,16 @@ trust-tasks-rs.workspace = true
 # the registry can publish ML-DSA keys and verify ML-DSA proofs.
 trust-tasks-proof = { workspace = true, features = ["ml-dsa"] }
 # Floors only (see the workspace Cargo.toml): the `mldsa65-jcs-2024` and
-# `mldsa87-jcs-2024` suites, and ML-DSA secrets read from an AKP JWK.
+# `mldsa87-jcs-2024` suites, `mldsa44-*` signed base64url, and ML-DSA secrets
+# read from an AKP JWK.
 affinidi-data-integrity = { workspace = true, features = ["ml-dsa"] }
 affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
 # `ml-dsa` on the resolver cache affinidi-tdk re-exports (one copy, so the
 # feature reaches it): an ML-DSA `did:key` or `did:peer` resolves, its key not
 # counted against the cache's 1000-byte `max_did_size_in_bytes`. The messaging
-# SDK resolves the sender of a signed DIDComm message through this cache. The
-# Trust Task proof verifier does too, but its `CachedDidResolver`
-# (trust-tasks-proof 0.44) maps no ML-DSA key yet, so an ML-DSA `did:key`
-# writer still goes through the offline bridge in `trust_tasks::proof`.
+# SDK resolves the sender of a signed DIDComm message through this cache, and
+# so does the Trust Task proof verifier, whose `CachedDidResolver`
+# (trust-tasks-proof 0.46.1, `ml-dsa`) maps the ML-DSA key it returns.
 affinidi-did-resolver-cache-sdk = { workspace = true, features = ["ml-dsa"] }
 trust-tasks-https.workspace = true
 trust-tasks-didcomm.workspace = true
@@ -136,6 +136,9 @@ serial_test.workspace = true
 tower.workspace = true
 # Paused-clock tests (`tokio::time::advance`).
 tokio = { workspace = true, features = ["test-util"] }
+# Re-encodes an ML-DSA proof's `proofValue` (base58btc / base64url) in the
+# proof tests; the same crate affinidi-data-integrity encodes it with.
+multibase = "0.9.3"
 
 [[bin]]
 name = "trust-registry"

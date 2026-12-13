@@ -51,9 +51,12 @@ impl std::fmt::Debug for ReplySigner {
 ///   affinidi-data-integrity defines it after them (JCS, SHA-512, base58btc)
 ///   and makes it the suite of an ML-DSA-87 key.
 ///
-/// Known limit: an `mldsa65-jcs-2024` proof carries a base64url `proofValue`,
-/// which trust-tasks-proof's verifier (0.44 – 0.46) does not yet admit, so a
-/// requester verifying through it refuses such a reply until it does.
+/// The `proofValue` is base64url (`u`) for `mldsa44-jcs-2024` and
+/// `mldsa65-jcs-2024`, as W3C Quantum-Resistant Cryptosuites v1.0 requires,
+/// and base58btc (`z`) for `mldsa87-jcs-2024`, as affinidi-data-integrity
+/// 0.10.2 and later sign them. A requester verifying with trust-tasks-proof
+/// 0.46.1 or later admits all three; one on an earlier trust-tasks-proof
+/// refuses an ML-DSA-44 or ML-DSA-65 reply.
 ///
 /// A key with no suite is passed over: [`ReplySigner::from_profile`] goes on
 /// to the profile's next signing key.
@@ -138,11 +141,10 @@ mod tests {
         assert_eq!(signer.verification_method(), format!("{did}#key-1"));
     }
 
-    /// Each ML-DSA parameter set signs with its own suite, and the reply
-    /// verifies against the key: through trust-tasks-proof's verifier for
-    /// ML-DSA-44 and -87, and through affinidi-data-integrity directly for
-    /// ML-DSA-65, whose base64url `proofValue` trust-tasks-proof does not yet
-    /// admit.
+    /// Each ML-DSA parameter set signs with its own suite, in that suite's
+    /// encoding, and the reply verifies against the key both through
+    /// affinidi-data-integrity directly and through trust-tasks-proof's
+    /// verifier, as a requester verifies it.
     #[tokio::test]
     #[allow(deprecated)] // the 0.1 record type names the document
     async fn an_ml_dsa_key_signs_replies_with_its_parameter_sets_suite() {
@@ -150,21 +152,21 @@ mod tests {
         use trust_tasks_proof::affinidi::Verifier;
         use trust_tasks_rs::{Payload as _, ProofVerifier as _};
 
-        for (throwaway, suite, admitted) in [
+        for (throwaway, suite, base) in [
             (
                 Secret::generate_ml_dsa_44(None, Some(&[4; 32])),
                 "mldsa44-jcs-2024",
-                true,
+                'u',
             ),
             (
                 Secret::generate_ml_dsa_65(None, Some(&[5; 32])),
                 "mldsa65-jcs-2024",
-                false,
+                'u',
             ),
             (
                 Secret::generate_ml_dsa_87(None, Some(&[6; 32])),
                 "mldsa87-jcs-2024",
-                true,
+                'z',
             ),
         ] {
             let public = throwaway.get_public_keymultibase().expect("multikey");
@@ -183,6 +185,7 @@ mod tests {
 
             let proof = signed.proof.as_ref().expect("a proof");
             assert_eq!(proof.cryptosuite, suite);
+            assert!(proof.proof_value.starts_with(base), "{suite}");
 
             let mut unsigned = serde_json::to_value(&signed).unwrap();
             let proof: DataIntegrityProof =
@@ -193,12 +196,10 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{suite}: {e}"));
 
-            let through_trust_tasks_proof = Verifier::for_did_key().verify(&signed).await;
-            assert_eq!(
-                through_trust_tasks_proof.is_ok(),
-                admitted,
-                "{suite}: {through_trust_tasks_proof:?}"
-            );
+            Verifier::for_did_key()
+                .verify(&signed)
+                .await
+                .unwrap_or_else(|e| panic!("{suite}: {e:?}"));
         }
     }
 

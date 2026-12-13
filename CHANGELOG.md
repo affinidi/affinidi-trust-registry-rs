@@ -20,6 +20,20 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Breaking
 
+- **`trust-tasks-rs` 0.44 → 0.45** (0.45.4), with `trust-tasks-proof` 0.44 →
+  0.46 (0.46.1), `trust-tasks-https` 0.45 → 0.46, `trust-tasks-tsp` 0.45 →
+  0.46 and `trust-tasks-didcomm` 0.46 → 0.47; `affinidi-data-integrity` floor
+  0.10.1 → 0.10.2. `trust-tasks-rs` types cross the public API of
+  `trust-registry` and `trql-client`, so an embedder moves with them. No call
+  site changed: 0.45 removed only `DiscoveryRegistry::require_ext`, which
+  nothing here calls, and now refuses an empty, oversized or non-ASCII
+  document `id`. The bindings' majors only follow it.
+  - `trust-tasks-rs` 0.44 stays in the graph beside 0.45 for `vta-sdk` 0.102
+    / `vti-common` 0.78 (the `vta` and `secrets-*` features) and, in tests,
+    `affinidi-messaging-test-mediator` 0.60: no published `vti-common`
+    resolves `trust-tasks-rs` 0.45 yet (it pins `trust-tasks-capability-client`
+    0.44). No `trust-tasks-rs` type passes between them and the registry.
+
 - **Dependencies move to the TDK 0.53 generation vta-sdk 0.102 declares
   (affinidi-crypto 0.5)**: `vta-sdk` 0.94 → 0.102, `vti-secrets` 0.43 → 0.51
   (vti-common 0.78), `affinidi-tdk` 0.50 → 0.53, `affinidi-messaging-sdk`
@@ -140,6 +154,26 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Added
 
+- **ML-DSA proofs in the W3C encoding; ML-DSA keys of every DID method.**
+  With affinidi-data-integrity 0.10.2 and trust-tasks-proof 0.46.1 (see
+  Breaking), this lifts the limits the entries below pinned:
+  - Writes: an `mldsa44-*` proof verifies with a base64url (`u`)
+    `proofValue`, as W3C Quantum-Resistant Cryptosuites v1.0 and
+    affinidi-data-integrity ≥ 0.10.2 sign it, or a base58btc (`z`) one, as
+    affinidi-data-integrity ≤ 0.10.1 signed it. An `mldsa65-jcs-2024` write
+    by an ML-DSA-65 key now verifies (`u`). `mldsa65-*` stays `u`-only and
+    `mldsa87-jcs-2024` `z`-only: a proof in the other base is refused before
+    any key is resolved.
+  - A `did:web` / `did:webvh` writer's ML-DSA-44, -65 or -87 key, published
+    as a Multikey or an RFC 9964 AKP `publicKeyJwk`, verifies:
+    `CachedDidResolver` maps the ML-DSA keys. An ML-DSA `did:key` writer now
+    resolves through the registry's resolver cache like every other DID; the
+    registry's own offline `did:key` path for ML-DSA is removed.
+  - Replies: an ML-DSA-44 key signs `mldsa44-jcs-2024` with a base64url
+    `proofValue` (it was base58btc). A requester verifying with
+    trust-tasks-proof ≥ 0.46.1 admits ML-DSA-44, -65 and -87 replies; one on
+    ≤ 0.46.0 refuses ML-DSA-44 and ML-DSA-65 replies. Ed25519 and P-256
+    proofs (base58btc) are unchanged.
 - **ML-DSA (FIPS 204) keys.** `trust-registry` now builds
   `trust-tasks-proof` with `ml-dsa`, which compiles the ML-DSA key types and
   the `mldsa44-*-2024` Data Integrity suites into the TDK crates it uses.
@@ -216,14 +250,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   0.6.3; affinidi-tsp 0.6.1 in the lockfile.** affinidi-did-resolver-cache-sdk
   0.10.4 also moves the lockfile to affinidi-did-webs 0.16, affinidi-keri 0.9,
   did-scid 0.6.2 and didwebvh-rs 0.8.6.
-  - affinidi-data-integrity stays at 0.10.1. Its 0.10.2 signs
-    `mldsa44-jcs-2024` with a base64url (`u`) `proofValue`, as W3C
-    Quantum-Resistant Cryptosuites v1.0 requires, which trust-tasks-proof
-    ≤ 0.46.0 (this registry's verifier, and its requesters') refuses: an
-    ML-DSA-44 reply would stop verifying. Follow-up: that encoding moves in
-    together with trust-tasks-proof 0.46.1 (trust-tasks-rs 0.45 line), which
-    admits both encodings and maps ML-DSA keys in `CachedDidResolver`, in a
-    separate change.
+  - affinidi-data-integrity 0.10.2 and its base64url `mldsa44-*` encoding
+    came in together with trust-tasks-proof 0.46.1 (see **ML-DSA proofs in
+    the W3C encoding** under Added).
 - **The transient-resolution warning logs the verification method escaped.**
   The sender's `verificationMethod` and the resolver's message are logged as
   Debug-formatted fields, so a control character in them cannot start a
