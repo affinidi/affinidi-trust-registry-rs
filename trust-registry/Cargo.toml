@@ -138,7 +138,7 @@ tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # Re-encodes an ML-DSA proof's `proofValue` (base58btc / base64url) in the
 # proof tests; the same crate affinidi-data-integrity encodes it with.
-multibase = "0.9.3"
+multibase.workspace = true
 
 [[bin]]
 name = "trust-registry"

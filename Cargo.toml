@@ -146,6 +146,9 @@ tikv-jemallocator = "0.7"
 aws-lc-rs = "1.19.0"
 reqwest = { version = "0.13.5", features = ["json"] }
 serial_test = "4.0.1"
+# Test only: re-encodes an ML-DSA proof's `proofValue` in trust-registry's
+# proof tests.
+multibase = "0.9.3"
 tower = { version = "0.5.3", features = ["util"] }
 
 [workspace.lints.rust]

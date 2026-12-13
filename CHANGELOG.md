@@ -33,6 +33,16 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
     `affinidi-messaging-test-mediator` 0.60: no published `vti-common`
     resolves `trust-tasks-rs` 0.45 yet (it pins `trust-tasks-capability-client`
     0.44). No `trust-tasks-rs` type passes between them and the registry.
+    That 0.44 line moved 0.44.7 → 0.44.9 in the lockfile (as the 0.44 copy
+    those crates resolve; 0.44.8 and 0.44.9 add specifications and
+    deprecation attributes only).
+- **Registry replies signed with an ML-DSA-44 key are now base64url (`u`)
+  encoded** (`mldsa44-jcs-2024`, affinidi-data-integrity 0.10.2; they were
+  base58btc). A requester on trust-tasks-proof ≤ 0.46.0, including current
+  VTI `vta-sdk` / `vti-common` on the trust-tasks-rs 0.44 line, refuses
+  such a reply until it upgrades to trust-tasks-proof ≥ 0.46.1: it fails
+  closed (the reply is rejected, never accepted unverified). Ed25519,
+  P-256, ML-DSA-65 (already `u`) and ML-DSA-87 (`z`) replies are unchanged.
 
 - **Dependencies move to the TDK 0.53 generation vta-sdk 0.102 declares
   (affinidi-crypto 0.5)**: `vta-sdk` 0.94 → 0.102, `vti-secrets` 0.43 → 0.51
