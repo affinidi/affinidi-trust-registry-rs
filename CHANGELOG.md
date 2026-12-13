@@ -177,6 +177,50 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
     multicodec. An ML-DSA `did:key` still resolves through the registry's
     offline bridge: affinidi-did-common 0.6.2's `did:key` resolution refuses
     the ML-DSA multicodecs too.
+- **ML-DSA `did:key` and `did:peer` senders resolve.** `trust-registry` turns
+  on affinidi-did-resolver-cache-sdk's `ml-dsa` feature (0.10.4, over
+  affinidi-did-common 0.6.3) on the resolver cache affinidi-tdk re-exports.
+  An ML-DSA `did:key` or `did:peer:0`, and a `did:peer:2` with an ML-DSA key
+  under purpose `V`, resolve locally; the cache's 1000-byte
+  `max_did_size_in_bytes` does not count **one** ML-DSA key the DID carries
+  (such a DID is 1804 characters or more) and still counts every other byte,
+  so a `did:peer:2` with two ML-DSA keys is refused as oversized before it is
+  parsed, and a write naming it is refused `proofInvalid`.
+  - Security: 0.10.4 fixes a denial of service in 0.10.3's `ml-dsa` feature
+    (no registry release turned it on). 0.10.3 left up to `max_did_parts`
+    ML-DSA keys of a `did:peer:2` uncounted, and any 2592 bytes are a valid
+    ML-DSA-87 key, so an unauthenticated sender could make the registry
+    decode and cache a DID of about 35 KB (a document of about 1.5 MB, about
+    50 ms of decoding) for every distinct DID it sent, before any signature or
+    authcrypt tag was checked. 0.10.4 also bounds the DID document cache in
+    bytes (32 MiB by default) as well as entries.
+  - A DIDComm message signed with an ML-DSA key and authcrypted, from a
+    `did:peer:2` holding that key and an X25519 key, now unpacks and verifies
+    (before, the sender's DID was refused as oversized).
+  - Trust Task writes: the resolver cache now resolves an ML-DSA `did:key`,
+    but trust-tasks-proof 0.44's `CachedDidResolver` still maps no ML-DSA
+    multicodec, so the offline `did:key` bridge stays (pinned by a test that
+    fails when it can go). A `did:web` / `did:webvh` writer's ML-DSA key is
+    still refused.
+
+### Changed
+
+- **TDK floors: affinidi-did-resolver-cache-sdk 0.10.4 and affinidi-did-common
+  0.6.3; affinidi-tsp 0.6.1 in the lockfile.** affinidi-did-resolver-cache-sdk
+  0.10.4 also moves the lockfile to affinidi-did-webs 0.16, affinidi-keri 0.9,
+  did-scid 0.6.2 and didwebvh-rs 0.8.6.
+  - affinidi-data-integrity stays at 0.10.1. Its 0.10.2 signs
+    `mldsa44-jcs-2024` with a base64url (`u`) `proofValue`, as W3C
+    Quantum-Resistant Cryptosuites v1.0 requires, which trust-tasks-proof
+    ≤ 0.46.0 (this registry's verifier, and its requesters') refuses: an
+    ML-DSA-44 reply would stop verifying. Follow-up: that encoding moves in
+    together with trust-tasks-proof 0.46.1 (trust-tasks-rs 0.45 line), which
+    admits both encodings and maps ML-DSA keys in `CachedDidResolver`, in a
+    separate change.
+- **The transient-resolution warning logs the verification method escaped.**
+  The sender's `verificationMethod` and the resolver's message are logged as
+  Debug-formatted fields, so a control character in them cannot start a
+  forged log line (CWE-117).
 
 ## 0.32.0 (2026-11-25)
 
