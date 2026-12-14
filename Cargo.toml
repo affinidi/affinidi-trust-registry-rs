@@ -29,10 +29,11 @@ affinidi-tdk = "0.55.0"
 # So affinidi-tdk, affinidi-messaging-sdk, trust-tasks-* and vta-sdk /
 # vti-secrets move together, to the set the chosen vta-sdk release declares.
 # They are the chrono-free TDK generation (affinidi-tdk 0.55, std time types in
-# its APIs); vta-sdk 0.109 / vti-secrets 0.58 (vti-common 0.85) are built on
-# it, so every build has one affinidi-tdk, one resolver cache and one
-# affinidi-data-integrity. (affinidi-tdk 0.56 differs only in did-webs 0.17 /
-# did-scid 0.8, which the registry does not use; VTI is on 0.55.)
+# its APIs); vta-sdk 0.110 / vti-secrets 0.59 (vti-common 0.86, vti-specs
+# 0.30), which no longer pull chrono, are built on it, so every build has one
+# affinidi-tdk, one resolver cache and one affinidi-data-integrity.
+# (affinidi-tdk 0.56 differs only in did-webs 0.17 / did-scid 0.8, which the
+# registry does not use directly; VTI takes did-webs 0.17 on tdk 0.55.)
 affinidi-messaging-sdk = "0.55.1"
 # The neutral transport types (`MessageTransport`, `Inbound`). The messaging
 # module receives through the SDK's `DidCommTransport`, which implements
@@ -73,9 +74,9 @@ trust-tasks-build = "0.4.0"
 # encodings (`u` and `z`), and its `CachedDidResolver` maps ML-DSA keys
 # (`ml-dsa` feature).
 trust-tasks-proof = "0.48.0"
-vti-secrets = { version = "0.58.0", default-features = false }
+vti-secrets = { version = "0.59.0", default-features = false }
 fjall = "3.1.13"
-vta-sdk = { version = "0.109.0", default-features = false }
+vta-sdk = { version = "0.110.0", default-features = false }
 trust-tasks-https = { version = "0.47.0", default-features = false }
 trust-tasks-tsp = "0.48.0"
 trust-tasks-didcomm = "0.48.0"
