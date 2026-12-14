@@ -83,23 +83,20 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `vti-secrets` 0.51 → 0.59 (with `vti-common` 0.78 → 0.86, `vti-specs`
   0.30, and through them `affinidi-did-webs` 0.17 / `affinidi-vc` 0.4 on
   the same affinidi-tdk 0.55), and (test only)
-  `affinidi-messaging-test-mediator` 0.60 → 0.62. New:
+  `affinidi-messaging-test-mediator` 0.60 → 0.63. New:
   `affinidi-time` 0.1. Types from `affinidi-tdk`, `affinidi-messaging-sdk`
   and `trust-tasks-rs` cross the public API of `trust-registry` and
   `trql-client`, so an embedder moves with them. affinidi-tdk stays on the
   0.55 line (not 0.56) to match the VTI crates; every build, the default
   one and `--all-features`, has one affinidi-tdk, one resolver cache (with
   `ml-dsa`) and one affinidi-data-integrity.
-  - No published crate of this workspace resolves chrono, with any
-    features: vta-sdk 0.110, vti-common 0.86 and vti-secrets 0.59 no
-    longer depend on it. It is left only in the unpublished test fixture:
-    `test-trust-registry`'s `mediator` feature pulls
-    `affinidi-messaging-test-mediator` 0.62, whose mediator uses chrono,
-    and turns on chrono's `serde` feature, which that mediator needs but
-    does not declare (it used to get it from vta-sdk / vti-common). The
-    RUSTSEC-2026-0543 ignore stays, for that path only, until a chrono-free
-    test mediator (0.63); the RUSTSEC-2026-0542 (humantime) ignore is
-    removed, as nothing here depends on humantime.
+  - No build of this workspace compiles chrono, with any features:
+    vta-sdk 0.110, vti-common 0.86, vti-secrets 0.59 and the test mediator
+    0.63 no longer depend on it. The RUSTSEC-2026-0543 ignore is removed
+    from deny.toml; cargo-audit keeps it, because Cargo.lock still lists
+    chrono as serde_with's optional (never enabled) dependency. The
+    RUSTSEC-2026-0542 (humantime) ignore is removed, as nothing here
+    depends on humantime.
 
 - **`trust-tasks-rs` 0.44 → 0.45** (0.45.4), with `trust-tasks-proof` 0.44 →
   0.46 (0.46.1), `trust-tasks-https` 0.45 → 0.46, `trust-tasks-tsp` 0.45 →
