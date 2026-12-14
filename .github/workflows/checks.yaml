@@ -46,8 +46,10 @@ jobs:
       rustflags: '-D warnings'
       # Kept in step with deny.toml's [advisories] ignore list: chrono
       # "unmaintained" (no vulnerability, no fixed release), reached only
-      # through vta-sdk / vti-common (transitively) and the test mediator now
-      # that this workspace no longer uses it. Without this, cargo-audit files an issue.
+      # through the test fixture's affinidi-messaging-test-mediator 0.62
+      # (test-trust-registry, `mediator` feature, not published). It is still
+      # in Cargo.lock, so without this cargo-audit files an issue. Remove with
+      # the chrono-free test mediator 0.63.
       auditIgnore: 'RUSTSEC-2026-0543'
   guards:
     # Cheap, build-free guards that protect the release pipeline: lockstep
