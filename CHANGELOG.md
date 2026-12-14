@@ -334,6 +334,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Changed
 
+- **did:key verification methods follow w3c-ccg/did-key-spec#78.** Moves to
+  affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1 and didwebvh-rs
+  0.10.2: an ML-DSA or SLH-DSA did:key is `did:key:u…#vm`, a base58btc (`z`)
+  one is refused, and a Data Integrity proof naming a did:key method under any
+  other fragment is refused. The registry's own did:keys are Ed25519, whose
+  `did:key:z…#z…` form is unchanged.
+
 - **A mediator reconnect is logged when it completes.** The delivery-layer
   receive path logged only `the mediator connection dropped; reconnecting`,
   so a drop that had already recovered read as an open outage. It now also
