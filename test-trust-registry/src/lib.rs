@@ -50,9 +50,6 @@ use trust_registry::storage::repository::TrustRecordAdminRepository;
 // marks it used so cargo's `unused_dependencies` lint stays quiet.
 #[cfg(feature = "mediator")]
 use trql_client as _;
-// Only enables chrono's `serde` feature for the test mediator (see Cargo.toml).
-#[cfg(feature = "mediator")]
-use chrono as _;
 
 #[cfg(feature = "mediator")]
 use affinidi_messaging_test_mediator::TestMediatorHandle;

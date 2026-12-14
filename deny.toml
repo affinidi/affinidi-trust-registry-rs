@@ -5,23 +5,9 @@
 version = 2
 yanked = "deny"
 # Any entry here must say why, and by when it is to be reviewed again.
-# Keep it in step with `auditIgnore` in .github/workflows/checks.yaml.
-ignore = [
-  # Accepted 2026-11-17, narrowed 2026-12-13 and 2026-12-14: a status-only
-  # "unmaintained" advisory with no fixed release and no reported
-  # vulnerability. No crate of this workspace uses chrono, and since vta-sdk
-  # 0.110 / vti-common 0.86 / vti-secrets 0.59 none of the published crates
-  # resolves it with any features. The one remaining path is the test
-  # fixture's: test-trust-registry (publish = false), `mediator` feature ->
-  # affinidi-messaging-test-mediator 0.62 -> affinidi-messaging-mediator 0.62
-  # -> chrono (plus test-trust-registry's own optional chrono, which only
-  # turns on the `serde` feature that mediator 0.62 needs but does not
-  # declare). It is in Cargo.lock, which cargo-audit scans, and in the graph
-  # `cargo deny --all-features check advisories` inspects (a default-feature
-  # run does not reach it and reports this entry as not encountered). Remove
-  # with the move to a chrono-free test mediator (0.63).
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Only for the test fixture's affinidi-messaging-test-mediator 0.62 (test-trust-registry, `mediator` feature, not published); no published crate of this workspace resolves chrono. Remove with the chrono-free test mediator 0.63." },
-]
+# Keep it in step with `auditIgnore` in .github/workflows/checks.yaml, which
+# also lists anything cargo-audit finds in Cargo.lock but no build compiles.
+ignore = []
 
 [bans]
 # Report duplicate versions so growth in the graph is visible in CI output.
