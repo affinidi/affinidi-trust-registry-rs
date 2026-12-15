@@ -129,8 +129,8 @@ struct Args {
     /// (`didcomm/v2;env=pq-hybrid`): peers whose documents opt in too, a
     /// mediator included, encrypt to the registry with X25519 and ML-KEM
     /// together (ML-KEM-1024 from affinidi-messaging-sdk 0.55.2, ML-KEM-768
-    /// before). A Trust Task signed with ML-DSA is answered with ML-DSA-87, any
-    /// other with Ed25519. Needs --did-method web, webvh or scid: a did:peer
+    /// before). A Trust Task whose proof names an ML-DSA suite is answered with
+    /// ML-DSA-87, any other with Ed25519. Needs --did-method web, webvh or scid: a did:peer
     /// holding these keys is longer than DID resolvers accept.
     #[arg(long, action = ArgAction::SetTrue, requires = "did_method")]
     post_quantum: bool,
@@ -958,8 +958,8 @@ async fn prepare_identity(
                      (ML-KEM-1024). The DID document opts in to hybrid post-quantum DIDComm \
                      (ML-KEM + X25519): peers on affinidi-messaging-sdk 0.55.2 or later use \
                      ML-KEM-1024, older ones ML-KEM-768.\n  \
-                     A Trust Task signed with ML-DSA is answered with #key-3 (ML-DSA-87), \
-                     any other with #key-1 (Ed25519)."
+                     A Trust Task whose proof names an ML-DSA suite is answered with #key-3 \
+                     (ML-DSA-87), any other with #key-1 (Ed25519)."
                 );
             }
             let bundle = bundle_of(&did, &secrets)?;

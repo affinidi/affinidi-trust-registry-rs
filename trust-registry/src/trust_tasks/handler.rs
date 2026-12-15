@@ -932,8 +932,9 @@ impl TaskHandler {
     /// Returns the response document to send back, or the error document to
     /// send back. Both are conformant Trust Task documents; neither is a
     /// transport-level failure. Both are issued by this registry and, with a
-    /// [`ReplySigner`], signed by it, in the family of `doc`'s proof (an
-    /// ML-DSA-signed request gets an ML-DSA-signed reply).
+    /// [`ReplySigner`], signed by it, in the family of the suite `doc`'s proof
+    /// names. That suite is read before the proof is checked: it only chooses
+    /// how the requester's own reply is signed (see [`ReplySigner`]).
     pub async fn handle(
         &self,
         doc: TrustTask<Value>,
@@ -967,9 +968,10 @@ impl TaskHandler {
     }
 
     /// [`seal_reply`](Self::seal_reply) for a reply to a request whose proof
-    /// is under `request_cryptosuite`: signed in that suite's family, with the
-    /// registry's ML-DSA key when the request was ML-DSA-signed and the
-    /// profile holds one (see [`ReplySigner`]).
+    /// names `request_cryptosuite`: signed in that suite's family, with the
+    /// registry's ML-DSA key when it is an ML-DSA suite and the profile holds
+    /// one. The suite is the request's claim, whether or not its proof
+    /// verifies (see [`ReplySigner`]).
     pub async fn seal_reply_answering<P>(
         &self,
         mut reply: TrustTask<P>,

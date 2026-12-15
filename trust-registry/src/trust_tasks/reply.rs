@@ -27,18 +27,23 @@ use crate::trust_tasks::proof::WRITE_PROOF_PURPOSE;
 
 /// The registry's operational signing keys, which sign every reply.
 ///
-/// A reply is signed in the family of the request's proof
-/// ([`sign_answering`](Self::sign_answering)):
+/// A reply is signed in the family of the suite the request's proof names
+/// ([`sign_answering`](Self::sign_answering)), read before that proof is
+/// checked (a read's proof is not checked at all):
 ///
-/// - a request signed with ML-DSA is answered with the profile's ML-DSA key:
-///   its sender handles ML-DSA, so it can verify an ML-DSA reply;
+/// - an ML-DSA suite is answered with the profile's ML-DSA key of the same
+///   parameter set, else its first ML-DSA key (ML-DSA-87 for a
+///   `setup-trust-registry --post-quantum` profile, so an ML-DSA-44 or
+///   ML-DSA-65 request gets an `mldsa87-jcs-2024` reply);
 /// - every other request (signed with Ed25519 or P-256, unsigned, or under a
-///   suite the registry does not know) is answered with the classical key,
-///   which every requester verifies.
+///   suite the registry does not know) is answered with the default key.
 ///
-/// A requester whose trust-tasks-proof cannot verify ML-DSA cannot sign with
-/// it either, so it is never sent an ML-DSA reply. A classical profile answers
-/// every request with its classical key.
+/// The suite only chooses how the requester's own reply is signed: it travels
+/// inside the authcrypt envelope (or TLS), so no one else can change it. A
+/// requester whose trust-tasks-proof cannot verify ML-DSA cannot sign with it
+/// either, so it gets an ML-DSA reply only from a profile with no Ed25519 or
+/// P-256 key, whose default key is ML-DSA. A classical profile answers every
+/// request with its classical key.
 #[derive(Clone)]
 pub struct ReplySigner {
     /// Answers every request that is not ML-DSA-signed: the profile's first
@@ -242,8 +247,9 @@ impl ReplySigner {
                 suite = %self.default.suite,
                 post_quantum_key = %post_quantum.secret.id,
                 post_quantum_suite = %post_quantum.suite,
-                "Trust Task replies follow the request's proof: an ML-DSA-signed request is \
-                 answered with the post-quantum key, any other with the classical key"
+                "Trust Task replies follow the request's proof: a request whose proof names an \
+                 ML-DSA suite is answered with the post-quantum key, any other with the \
+                 classical key"
             ),
             _ => info!(
                 key = %self.default.secret.id,

@@ -1676,14 +1676,22 @@ exactly as before.
   `post_quantum=true` on its `new message` line for such a message.
 - **Signatures stay classical by default.** The hybrid envelope protects
   confidentiality; who sent a message is still proven by the classical
-  agreement. Trust Task replies follow the request's signature: a Trust Task
-  signed with ML-DSA is answered with the profile's ML-DSA key (ML-DSA-87 from
-  `setup-trust-registry --post-quantum`), any other, or an unsigned one, with
-  its Ed25519 key, so a requester that cannot verify ML-DSA never gets an
-  ML-DSA reply. Senders may sign their Trust Tasks with ML-DSA-44, -65 or -87
-  (the registry verifies all three; the test client signs with the key
-  `TEST_CLIENT_SIGNING_KEY` names), and the registry logs the `cryptosuite`
-  of each proof it verifies (`Trust Task proof verified`).
+  agreement. Trust Task replies follow the suite the request's proof names:
+  an ML-DSA suite is answered with the profile's ML-DSA key of the same
+  parameter set, else its first ML-DSA key, and any other suite, or no proof,
+  with its Ed25519 key. The suite is read before the proof is checked; it
+  only chooses how the requester's own reply is signed, and it travels inside
+  the authcrypt envelope (or TLS), so no one else can change it. A requester
+  that cannot verify ML-DSA gets an ML-DSA reply only from a profile with no
+  Ed25519 or P-256 key. Senders may sign their Trust Tasks with ML-DSA-44,
+  -65 or -87 (the registry verifies all three; the test client signs with the
+  key `TEST_CLIENT_SIGNING_KEY` names), and the registry logs the
+  `cryptosuite` of each proof it verifies (`Trust Task proof verified`). A
+  `setup-trust-registry --post-quantum` profile holds ML-DSA-87 only, so it
+  answers an ML-DSA-44 or ML-DSA-65 request with `mldsa87-jcs-2024`, which
+  trust-tasks-proof verifies. That suite is Affinidi's (base58btc
+  `proofValue`): a requester that knows only the W3C Quantum-Resistant
+  Cryptosuites draft may not accept it.
 - An ML-KEM key without a classical key-agreement key beside it stops
   startup: the hybrid envelope needs both. A `did:peer` cannot hold one (it
   would be longer than DID resolvers accept), so the registry's DID must be a

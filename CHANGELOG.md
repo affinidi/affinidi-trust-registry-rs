@@ -212,12 +212,15 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   opts in to hybrid DIDComm: peers on affinidi-messaging-sdk 0.55.2 or later
   use ML-KEM-1024, older ones ML-KEM-768. Refused with `--did-method peer`:
   such a did:peer is longer than DID resolvers accept.
-- **Trust Task replies follow the request's signature.** A Trust Task signed
-  with ML-DSA (any parameter set) is answered with the profile's ML-DSA key,
-  of the same parameter set when the profile holds one; any other, signed
-  with Ed25519 or P-256 or unsigned, with its first Ed25519 or P-256 key. A
-  requester that cannot verify ML-DSA cannot sign with it either, so it never
-  gets an ML-DSA reply. A classical profile signs every reply as before. A
+- **Trust Task replies follow the request's signature.** A Trust Task whose
+  proof names an ML-DSA suite (any parameter set) is answered with the
+  profile's ML-DSA key, of the same parameter set when the profile holds one,
+  else its first (ML-DSA-87, `mldsa87-jcs-2024`, for a `--post-quantum`
+  profile); any other, signed with Ed25519 or P-256 or unsigned, with its
+  first Ed25519 or P-256 key. The suite is read before the proof is checked:
+  it only chooses how the requester's own reply is signed. A requester that
+  cannot verify ML-DSA gets an ML-DSA reply only from a profile with no
+  Ed25519 or P-256 key. A classical profile signs every reply as before. A
   profile that listed an ML-DSA key before its classical one used to sign
   every reply with ML-DSA; it now does so only for ML-DSA-signed requests.
   The registry logs at startup which keys sign replies, and each signed
