@@ -187,6 +187,58 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Added
 
+- **Hybrid post-quantum DIDComm.** A profile with an ML-KEM-768 or
+  ML-KEM-1024 key opts the registry in to the hybrid envelope (X25519 and
+  ML-KEM together): the DID document lists its ML-KEM keys under
+  `keyAgreement` after the classical key, and its `DIDCommMessaging` service
+  accepts `didcomm/v2;env=pq-hybrid` ahead of `didcomm/v2`. A peer whose
+  document opts in too, the mediator included (affinidi-messaging-mediator
+  0.61 and later, once given an ML-KEM key), then encrypts to the registry
+  that way, to its strongest ML-KEM key (`ECDH-1PU+MLKEM1024+A256KW` from
+  affinidi-messaging-sdk 0.55.2, `ECDH-1PU+MLKEM768+A256KW` otherwise), and
+  the registry answers in kind; everyone else keeps standard DIDComm v2.1.
+  Logging in to a mediator that opts in is hybrid too, so that mediator must
+  open hybrid envelopes on `/authenticate`. The registry logs
+  `post_quantum=true` on the `new message` line of a message whose every
+  layer was hybrid, and says at startup that its document opts in. An ML-KEM
+  key without a classical key-agreement key beside it stops startup. Without
+  one the DID document is unchanged. `didcomm::did_document` has the new
+  `PQ_HYBRID_ACCEPT`, `DIDCOMM_V2_ACCEPT` and `pq_hybrid_key`, and
+  `key_purpose` maps ML-KEM-768 and ML-KEM-1024 to `KeyAgreement` (they were
+  refused).
+- **`setup-trust-registry --post-quantum`** gives a new did:web, did:webvh or
+  did:scid an ML-DSA-87 key (`#key-3`), an ML-KEM-768 key (`#key-4`) and an
+  ML-KEM-1024 key (`#key-5`) beside the Ed25519 / X25519 pair, so its document
+  opts in to hybrid DIDComm: peers on affinidi-messaging-sdk 0.55.2 or later
+  use ML-KEM-1024, older ones ML-KEM-768. Refused with `--did-method peer`:
+  such a did:peer is longer than DID resolvers accept.
+- **Trust Task replies follow the request's signature.** A Trust Task whose
+  proof names an ML-DSA suite (any parameter set) is answered with the
+  profile's ML-DSA key, of the same parameter set when the profile holds one,
+  else its first (ML-DSA-87, `mldsa87-jcs-2024`, for a `--post-quantum`
+  profile); any other, signed with Ed25519 or P-256 or unsigned, with its
+  first Ed25519 or P-256 key. The suite is read before the proof is checked:
+  it only chooses how the requester's own reply is signed. A requester that
+  cannot verify ML-DSA gets an ML-DSA reply only from a profile with no
+  Ed25519 or P-256 key. A classical profile signs every reply as before. A
+  profile that listed an ML-DSA key before its classical one used to sign
+  every reply with ML-DSA; it now does so only for ML-DSA-signed requests.
+  The registry logs at startup which keys sign replies, and each signed
+  reply at `debug` (`Trust Task reply signed`, with `cryptosuite` and
+  `request_cryptosuite`). `TaskHandler::seal_reply_answering` and
+  `ReplySigner::sign_answering` are new; `seal_reply` and `sign` sign as for
+  an unsigned request.
+- **`test-client` can sign Trust Tasks with ML-DSA.** `TEST_CLIENT_SIGNING_KEY`
+  names the admin key that signs every Trust Task (`key-3`, the ML-DSA-87 key
+  of a `--post-quantum` identity, signs `mldsa87-jcs-2024`); unset, the first
+  Ed25519 or P-256 key signs, as before. A key the identity lacks, or one that
+  cannot sign, stops the client. It also prints the suite of each Trust Task
+  and the envelope of each reply: hybrid post-quantum (ML-KEM + X25519) on
+  every layer, or not hybrid on every layer.
+- **The registry logs each verified Trust Task proof** (`Trust Task proof
+  verified`, with `task`, `cryptosuite` and `verification_method`), so which
+  writers sign post-quantum is visible.
+
 - **`trust-registry --version` / `-V`.** Prints `trust-registry <version>` and
   exits 0 without starting the server, as `setup-trust-registry --version`
   already did. Every other invocation is unchanged.
@@ -334,6 +386,12 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Changed
 
+- **`affinidi-messaging-sdk` 0.55.1 → 0.55.4**, with
+  `affinidi-messaging-didcomm` 0.17.3 and `affinidi-did-authentication`
+  0.6.1; `affinidi-secrets-resolver` floor 0.7.2 → 0.7.4. The hybrid envelope
+  uses a recipient's ML-KEM-1024 key when it publishes one, and logging in to
+  a mediator is hybrid when both DID documents opt in (see Added). Nothing
+  changes for a classical registry or mediator.
 - **did:key verification methods follow w3c-ccg/did-key-spec#78.** Moves to
   affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1, didwebvh-rs
   0.10.2 and trust-tasks-proof 0.48.1: an ML-DSA or SLH-DSA did:key is `did:key:u…#vm`, a base58btc (`z`)

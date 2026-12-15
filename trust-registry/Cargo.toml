@@ -15,8 +15,10 @@ publish = true
 axum.workspace = true
 affinidi-tdk.workspace = true
 # did:scid identities compare by DID, not their `?src=` locator
-# (`scid::same_reference`).
-affinidi-did-common.workspace = true
+# (`scid::same_reference`). `post-quantum` for the `pq-hybrid` accept profile
+# the DID document advertises with an ML-KEM-768 key (the messaging SDK turns
+# it on too; named here because the registry relies on it).
+affinidi-did-common = { workspace = true, features = ["post-quantum"] }
 trust-tasks-rs.workspace = true
 # See the workspace Cargo.toml: only for the types the messaging SDK takes.
 # `ml-dsa` compiles the ML-DSA key types (FIPS 204) into affinidi-crypto and
@@ -27,7 +29,9 @@ trust-tasks-proof = { workspace = true, features = ["ml-dsa"] }
 # `mldsa87-jcs-2024` suites, `mldsa44-*` signed base64url, and ML-DSA secrets
 # read from an AKP JWK.
 affinidi-data-integrity = { workspace = true, features = ["ml-dsa"] }
-affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa"] }
+# `ml-kem`: the ML-KEM-768 secrets `setup-trust-registry --post-quantum`
+# generates and the hybrid DIDComm envelope decrypts with.
+affinidi-secrets-resolver = { workspace = true, features = ["ml-dsa", "ml-kem"] }
 # `ml-dsa` on the resolver cache affinidi-tdk re-exports (one copy, so the
 # feature reaches it): an ML-DSA `did:key` or `did:peer` resolves, its key not
 # counted against the cache's 1000-byte `max_did_size_in_bytes`. The messaging

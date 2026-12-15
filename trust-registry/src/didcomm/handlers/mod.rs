@@ -90,9 +90,14 @@ impl MessageHandler for BaseHandler {
                 );
                 return Ok(());
             };
+            // `post_quantum`: every encryption layer the registry opened was the
+            // hybrid ML-KEM envelope (768 or 1024). A layer is hybrid when both
+            // its sender's and its recipient's DID documents opt in, so one
+            // classical hop (a mediator with no ML-KEM key) makes it false.
             info!(
                 message_type = ?message_type,
                 from = %authenticated_sender,
+                post_quantum = meta.post_quantum,
                 "[profile = {}] new message",
                 &profile.inner.alias
             );

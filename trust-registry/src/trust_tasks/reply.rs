@@ -19,22 +19,94 @@ use std::sync::Arc;
 use affinidi_tdk::secrets_resolver::secrets::{KeyType, Secret};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tracing::{debug, info};
 use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
 use trust_tasks_rs::TrustTask;
 
 use crate::trust_tasks::proof::WRITE_PROOF_PURPOSE;
 
-/// The registry's operational signing key, which signs every reply.
+/// The registry's operational signing keys, which sign every reply.
+///
+/// A reply is signed in the family of the suite the request's proof names
+/// ([`sign_answering`](Self::sign_answering)), read before that proof is
+/// checked (a read's proof is not checked at all):
+///
+/// - an ML-DSA suite is answered with the profile's ML-DSA key of the same
+///   parameter set, else its first ML-DSA key (ML-DSA-87 for a
+///   `setup-trust-registry --post-quantum` profile, so an ML-DSA-44 or
+///   ML-DSA-65 request gets an `mldsa87-jcs-2024` reply);
+/// - every other request (signed with Ed25519 or P-256, unsigned, or under a
+///   suite the registry does not know) is answered with the default key.
+///
+/// The suite only chooses how the requester's own reply is signed: it travels
+/// inside the authcrypt envelope (or TLS), so no one else can change it. A
+/// requester whose trust-tasks-proof cannot verify ML-DSA cannot sign with it
+/// either, so it gets an ML-DSA reply only from a profile with no Ed25519 or
+/// P-256 key, whose default key is ML-DSA. A classical profile answers every
+/// request with its classical key.
 #[derive(Clone)]
 pub struct ReplySigner {
+    /// Answers every request that is not ML-DSA-signed: the profile's first
+    /// Ed25519 or P-256 key, or its first signing key when it holds neither.
+    default: SigningKey,
+    /// The profile's ML-DSA keys, in profile order, which answer ML-DSA-signed
+    /// requests. Empty for a classical profile.
+    post_quantum: Vec<SigningKey>,
+}
+
+/// One key a reply can be signed with, and the suite it signs.
+#[derive(Clone)]
+struct SigningKey {
     secret: Arc<Secret>,
     suite: CryptoSuite,
+}
+
+impl SigningKey {
+    fn new(secret: Secret) -> Option<Self> {
+        let suite = suite_for(secret.get_key_type())?;
+        Some(Self {
+            secret: Arc::new(secret),
+            suite,
+        })
+    }
+
+    fn is_ml_dsa(&self) -> bool {
+        matches!(
+            self.suite,
+            CryptoSuite::MlDsa44Jcs2024 | CryptoSuite::MlDsa65Jcs2024 | CryptoSuite::MlDsa87Jcs2024
+        )
+    }
+
+    async fn sign<P: Serialize + DeserializeOwned>(
+        &self,
+        doc: &TrustTask<P>,
+    ) -> Result<TrustTask<P>, String> {
+        let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+        let signed = sign_trust_task(
+            &value,
+            self.secret.as_ref(),
+            SignOptions::new()
+                .with_proof_purpose(WRITE_PROOF_PURPOSE)
+                .with_cryptosuite(self.suite),
+        )
+        .await
+        .map_err(|e| format!("with {}: {e}", self.secret.id))?;
+        serde_json::from_value(signed).map_err(|e| e.to_string())
+    }
 }
 
 impl std::fmt::Debug for ReplySigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReplySigner")
-            .field("verification_method", &self.secret.id)
+            .field("verification_method", &self.default.secret.id)
+            .field(
+                "post_quantum",
+                &self
+                    .post_quantum
+                    .iter()
+                    .map(|k| k.secret.id.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -72,56 +144,119 @@ fn suite_for(key_type: KeyType) -> Option<CryptoSuite> {
 }
 
 impl ReplySigner {
-    /// Sign with `secret`. Its `id` must be a verification method of the
-    /// registry's DID, listed there under `authentication`; `None` if it is not
-    /// a key type that can sign.
+    /// Sign every reply with `secret`. Its `id` must be a verification method
+    /// of the registry's DID, listed there under `authentication`; `None` if
+    /// it is not a key type that can sign.
     pub fn new(secret: Secret) -> Option<Self> {
-        let suite = suite_for(secret.get_key_type())?;
         Some(Self {
-            secret: Arc::new(secret),
-            suite,
+            default: SigningKey::new(secret)?,
+            post_quantum: Vec::new(),
         })
     }
 
-    /// The operational key among a DIDComm profile's `secrets`: the first
-    /// signing key that is a verification method of `did`. The profile's other
-    /// keys are key-agreement keys, which cannot sign.
+    /// The operational keys among a DIDComm profile's `secrets`: the signing
+    /// keys that are verification methods of `did`. The profile's other keys
+    /// are key-agreement keys, which cannot sign. `None` when it holds no
+    /// signing key.
     pub fn from_profile(did: &str, secrets: &[Secret]) -> Option<Self> {
-        secrets
+        let keys: Vec<SigningKey> = secrets
             .iter()
             .filter(|s| s.id.split('#').next() == Some(did) && s.id.contains('#'))
-            .find_map(|s| Self::new(s.clone()))
+            .filter_map(|s| SigningKey::new(s.clone()))
+            .collect();
+        let default = keys
+            .iter()
+            .find(|k| !k.is_ml_dsa())
+            .or_else(|| keys.first())?
+            .clone();
+        let post_quantum = keys.into_iter().filter(SigningKey::is_ml_dsa).collect();
+        Some(Self {
+            default,
+            post_quantum,
+        })
     }
 
-    /// The operational key of the registry `config` describes: its DIDComm
-    /// profile's signing key.
+    /// The operational keys of the registry `config` describes: its DIDComm
+    /// profile's signing keys.
     pub fn for_config(config: &crate::configs::TrustRegistryConfig) -> Option<Self> {
         let profile = &config.didcomm_config.profile_config;
         Self::from_profile(&profile.did, &profile.secrets)
     }
 
-    /// The verification method replies are signed with.
+    /// The verification method that answers requests not signed with ML-DSA.
     pub fn verification_method(&self) -> &str {
-        &self.secret.id
+        &self.default.secret.id
     }
 
-    /// `doc` with a proof by this key. `doc.issuer` must already be the DID
-    /// this key belongs to.
+    /// `doc` with a proof by the key that answers requests not signed with
+    /// ML-DSA. `doc.issuer` must already be the DID this key belongs to.
     pub async fn sign<P: Serialize + DeserializeOwned>(
         &self,
         doc: &TrustTask<P>,
     ) -> Result<TrustTask<P>, String> {
-        let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
-        let signed = sign_trust_task(
-            &value,
-            self.secret.as_ref(),
-            SignOptions::new()
-                .with_proof_purpose(WRITE_PROOF_PURPOSE)
-                .with_cryptosuite(self.suite),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        serde_json::from_value(signed).map_err(|e| e.to_string())
+        self.default.sign(doc).await
+    }
+
+    /// `doc`, a reply to a request whose proof is under `request_cryptosuite`
+    /// (`None`: the request carried none), with a proof by the key that
+    /// answers it (see [`ReplySigner`]). `doc.issuer` must already be the DID
+    /// the keys belong to.
+    pub async fn sign_answering<P: Serialize + DeserializeOwned>(
+        &self,
+        doc: &TrustTask<P>,
+        request_cryptosuite: Option<&str>,
+    ) -> Result<TrustTask<P>, String> {
+        let key = self.key_answering(request_cryptosuite);
+        let signed = key.sign(doc).await?;
+        debug!(
+            reply = %doc.id,
+            key = %key.secret.id,
+            cryptosuite = %key.suite,
+            request_cryptosuite = request_cryptosuite.unwrap_or("none"),
+            "Trust Task reply signed"
+        );
+        Ok(signed)
+    }
+
+    /// The key that answers a request whose proof is under
+    /// `request_cryptosuite`: an ML-DSA key of the same parameter set when the
+    /// profile holds one, else its first ML-DSA key, for an ML-DSA suite; the
+    /// default key for anything else, or when the profile has no ML-DSA key.
+    ///
+    /// The suite is the requester's claim, read whether or not its proof
+    /// verifies (a refusal is signed too). Following it is safe: it only
+    /// chooses which of the registry's own keys signs, and a requester that
+    /// claims an ML-DSA suite it cannot verify refuses only its own reply.
+    fn key_answering(&self, request_cryptosuite: Option<&str>) -> &SigningKey {
+        match request_cryptosuite {
+            Some(suite) if suite.starts_with("mldsa") => self
+                .post_quantum
+                .iter()
+                .find(|k| k.suite.to_string() == suite)
+                .or_else(|| self.post_quantum.first())
+                .unwrap_or(&self.default),
+            _ => &self.default,
+        }
+    }
+
+    /// Log, once at startup, which keys sign replies.
+    pub(crate) fn log_keys(&self) {
+        match self.post_quantum.first() {
+            Some(post_quantum) if !self.default.is_ml_dsa() => info!(
+                key = %self.default.secret.id,
+                suite = %self.default.suite,
+                post_quantum_key = %post_quantum.secret.id,
+                post_quantum_suite = %post_quantum.suite,
+                "Trust Task replies follow the request's proof: a request whose proof names an \
+                 ML-DSA suite is answered with the post-quantum key, any other with the \
+                 classical key"
+            ),
+            _ => info!(
+                key = %self.default.secret.id,
+                suite = %self.default.suite,
+                "Trust Task replies are signed with this key"
+            ),
+        }
     }
 }
 
@@ -243,7 +378,136 @@ mod tests {
 
             let signer = ReplySigner::from_profile(did, &[read]).expect("a signer");
             assert_eq!(signer.verification_method(), format!("{did}#key-1"));
-            assert_eq!(Some(signer.suite), suite_for(generated.get_key_type()));
+            assert_eq!(
+                Some(signer.default.suite),
+                suite_for(generated.get_key_type())
+            );
+        }
+    }
+
+    /// A profile as `setup-trust-registry --post-quantum` generates it.
+    fn post_quantum_profile(did: &str) -> Vec<Secret> {
+        vec![
+            Secret::generate_ed25519(Some(&format!("{did}#key-1")), Some(&[1; 32])),
+            Secret::generate_x25519(Some(&format!("{did}#key-2")), Some(&[2; 32])).unwrap(),
+            Secret::generate_ml_dsa_87(Some(&format!("{did}#key-3")), Some(&[3; 32])),
+            Secret::generate_ml_kem_768(Some(&format!("{did}#key-4")), None),
+        ]
+    }
+
+    /// An ML-DSA-signed request, of any parameter set, is answered with the
+    /// ML-DSA-87 key; a classical, unknown or missing suite with the Ed25519
+    /// key, whichever order the profile lists them in.
+    #[test]
+    fn a_reply_follows_the_family_of_the_requests_proof() {
+        let did = "did:web:registry.example";
+        let mut reversed = post_quantum_profile(did);
+        reversed.reverse();
+        for secrets in [post_quantum_profile(did), reversed] {
+            let signer = ReplySigner::from_profile(did, &secrets).expect("a signer");
+            assert_eq!(signer.verification_method(), format!("{did}#key-1"));
+            for (request, key, suite) in [
+                (
+                    Some("mldsa87-jcs-2024"),
+                    "key-3",
+                    CryptoSuite::MlDsa87Jcs2024,
+                ),
+                (
+                    Some("mldsa44-jcs-2024"),
+                    "key-3",
+                    CryptoSuite::MlDsa87Jcs2024,
+                ),
+                (
+                    Some("mldsa65-rdfc-2024"),
+                    "key-3",
+                    CryptoSuite::MlDsa87Jcs2024,
+                ),
+                (Some("eddsa-jcs-2022"), "key-1", CryptoSuite::EddsaJcs2022),
+                (Some("ecdsa-jcs-2019"), "key-1", CryptoSuite::EddsaJcs2022),
+                (
+                    Some("some-future-suite"),
+                    "key-1",
+                    CryptoSuite::EddsaJcs2022,
+                ),
+                (None, "key-1", CryptoSuite::EddsaJcs2022),
+            ] {
+                let chosen = signer.key_answering(request);
+                assert_eq!(chosen.secret.id, format!("{did}#{key}"), "{request:?}");
+                assert_eq!(chosen.suite, suite, "{request:?}");
+            }
+        }
+    }
+
+    /// With more than one ML-DSA key, the request's own parameter set answers
+    /// it when the profile holds that set.
+    #[test]
+    fn the_requests_ml_dsa_parameter_set_answers_when_the_profile_has_it() {
+        let did = "did:web:registry.example";
+        let mut secrets = post_quantum_profile(did);
+        secrets.push(Secret::generate_ml_dsa_44(
+            Some(&format!("{did}#key-5")),
+            Some(&[5; 32]),
+        ));
+        let signer = ReplySigner::from_profile(did, &secrets).expect("a signer");
+        for (request, key) in [
+            ("mldsa44-jcs-2024", "key-5"),
+            ("mldsa87-jcs-2024", "key-3"),
+            ("mldsa65-jcs-2024", "key-3"),
+        ] {
+            let chosen = signer.key_answering(Some(request));
+            assert_eq!(chosen.secret.id, format!("{did}#{key}"), "{request}");
+        }
+    }
+
+    /// A classical profile answers an ML-DSA-signed request with its classical
+    /// key; a profile with only an ML-DSA key answers every request with it.
+    #[test]
+    fn a_profile_answers_with_the_only_family_it_has() {
+        let did = "did:web:registry.example";
+        let classical: Vec<Secret> = post_quantum_profile(did).into_iter().take(2).collect();
+        let signer = ReplySigner::from_profile(did, &classical).expect("a signer");
+        let chosen = signer.key_answering(Some("mldsa87-jcs-2024"));
+        assert_eq!(chosen.suite, CryptoSuite::EddsaJcs2022);
+
+        let ml_dsa_only = vec![Secret::generate_ml_dsa_87(
+            Some(&format!("{did}#key-1")),
+            Some(&[3; 32]),
+        )];
+        let signer = ReplySigner::from_profile(did, &ml_dsa_only).expect("a signer");
+        for request in [None, Some("eddsa-jcs-2022"), Some("mldsa87-jcs-2024")] {
+            let chosen = signer.key_answering(request);
+            assert_eq!(chosen.suite, CryptoSuite::MlDsa87Jcs2024, "{request:?}");
+        }
+    }
+
+    /// The proof on the reply is the chosen key's: its suite, its
+    /// verification method, the `authentication` purpose.
+    #[tokio::test]
+    #[allow(deprecated)] // the 0.1 record type names the document
+    async fn sign_answering_puts_the_chosen_keys_proof_on_the_reply() {
+        use trust_tasks_rs::Payload as _;
+
+        let did = "did:web:registry.example";
+        let signer = ReplySigner::from_profile(did, &post_quantum_profile(did)).expect("a signer");
+        let mut doc = TrustTask::new(
+            "reply-1",
+            crate::trust_tasks::payloads::RecordPutRequest::type_uri(),
+            serde_json::json!({}),
+        );
+        doc.issuer = Some(did.to_string());
+        for (request, key, suite) in [
+            (Some("mldsa87-jcs-2024"), "key-3", "mldsa87-jcs-2024"),
+            (None, "key-1", "eddsa-jcs-2022"),
+        ] {
+            let signed = signer
+                .sign_answering(&doc, request)
+                .await
+                .unwrap_or_else(|e| panic!("{request:?}: {e}"));
+            let proof = signed.proof.as_ref().expect("a proof");
+            assert_eq!(proof.cryptosuite, suite);
+            assert_eq!(proof.verification_method, format!("{did}#{key}"));
+            assert_eq!(proof.proof_purpose, WRITE_PROOF_PURPOSE);
+            assert!(proof.proof_value.starts_with('z'), "{}", proof.proof_value);
         }
     }
 

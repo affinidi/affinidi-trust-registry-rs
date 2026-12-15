@@ -932,15 +932,19 @@ impl TaskHandler {
     /// Returns the response document to send back, or the error document to
     /// send back. Both are conformant Trust Task documents; neither is a
     /// transport-level failure. Both are issued by this registry and, with a
-    /// [`ReplySigner`], signed by it.
+    /// [`ReplySigner`], signed by it, in the family of the suite `doc`'s proof
+    /// names. That suite is read before the proof is checked: it only chooses
+    /// how the requester's own reply is signed (see [`ReplySigner`]).
     pub async fn handle(
         &self,
         doc: TrustTask<Value>,
         sender_did: Option<&str>,
     ) -> Result<TrustTask<Value>, ErrorResponse> {
+        let request_cryptosuite = doc.proof.as_ref().map(|p| p.cryptosuite.clone());
+        let answering = request_cryptosuite.as_deref();
         match self.handle_unsealed(doc, sender_did).await {
-            Ok(response) => Ok(self.seal_reply(response).await),
-            Err(error) => Err(self.seal_reply(error).await),
+            Ok(response) => Ok(self.seal_reply_answering(response, answering).await),
+            Err(error) => Err(self.seal_reply_answering(error, answering).await),
         }
     }
 
@@ -954,8 +958,25 @@ impl TaskHandler {
     /// checks proofs will not accept it, which is the safe failure.
     ///
     /// [`handle`](Self::handle) does this to everything it returns; a binding
-    /// calls it only for a reply it builds itself.
-    pub async fn seal_reply<P>(&self, mut reply: TrustTask<P>) -> TrustTask<P>
+    /// calls it only for a reply it builds itself. Signed as a reply to an
+    /// unsigned request; see [`seal_reply_answering`](Self::seal_reply_answering).
+    pub async fn seal_reply<P>(&self, reply: TrustTask<P>) -> TrustTask<P>
+    where
+        P: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        self.seal_reply_answering(reply, None).await
+    }
+
+    /// [`seal_reply`](Self::seal_reply) for a reply to a request whose proof
+    /// names `request_cryptosuite`: signed in that suite's family, with the
+    /// registry's ML-DSA key when it is an ML-DSA suite and the profile holds
+    /// one. The suite is the request's claim, whether or not its proof
+    /// verifies (see [`ReplySigner`]).
+    pub async fn seal_reply_answering<P>(
+        &self,
+        mut reply: TrustTask<P>,
+        request_cryptosuite: Option<&str>,
+    ) -> TrustTask<P>
     where
         P: serde::Serialize + serde::de::DeserializeOwned,
     {
@@ -964,14 +985,10 @@ impl TaskHandler {
         let Some(signer) = &self.reply_signer else {
             return reply;
         };
-        match signer.sign(&reply).await {
+        match signer.sign_answering(&reply, request_cryptosuite).await {
             Ok(signed) => signed,
             Err(e) => {
-                tracing::error!(
-                    "could not sign the reply {} with {}: {e}",
-                    reply.id,
-                    signer.verification_method()
-                );
+                tracing::error!("could not sign the reply {} {e}", reply.id);
                 reply
             }
         }
@@ -3311,6 +3328,95 @@ mod tests {
             .expect_err("the in-band issuer is not the sender");
 
         assert_signed_by(&err, &registry).await;
+    }
+
+    /// A reply follows the family of the request's proof: an ML-DSA-signed
+    /// request is answered with the registry's ML-DSA key, an Ed25519-signed
+    /// one and an unsigned read with its Ed25519 key. Refusals included: the
+    /// writers here are not admins.
+    #[tokio::test]
+    async fn a_reply_is_signed_in_the_family_of_the_requests_proof() {
+        use trust_tasks_proof::affinidi::CryptoSuite;
+
+        let registry = "did:web:registry.example";
+        let f = fixture(Vec::new()).await;
+        let signer = ReplySigner::from_profile(
+            registry,
+            &[
+                Secret::generate_ed25519(Some(&format!("{registry}#key-1")), Some(&[1; 32])),
+                Secret::generate_x25519(Some(&format!("{registry}#key-2")), Some(&[2; 32]))
+                    .expect("x25519"),
+                Secret::generate_ml_dsa_87(Some(&format!("{registry}#key-3")), Some(&[3; 32])),
+            ],
+        )
+        .expect("signing keys");
+        let handler = TaskHandler::new(
+            f.capabilities.dispatcher(),
+            registry,
+            Vec::new(),
+            trust_tasks_rs::erase_verifier(trust_tasks_proof::affinidi::Verifier::for_did_key()),
+        )
+        .with_dedup(Arc::new(MemoryMessageIdStore::default()))
+        .with_capabilities(f.capabilities.clone())
+        .with_reply_signer(signer);
+
+        // did:key:u…#vm, the did:key form for ML-DSA (w3c-ccg/did-key-spec#78).
+        let throwaway = Secret::generate_ml_dsa_87(None, Some(&[5; 32]));
+        let public = throwaway.get_public_multikey().expect("multikey");
+        let ml_dsa_writer = format!("did:key:{public}");
+        let mut ml_dsa = throwaway;
+        ml_dsa.id = format!("{ml_dsa_writer}#vm");
+        let (ed25519, ed25519_writer) = did_key(1);
+
+        for (key, writer, suite, expected_suite, expected_key) in [
+            (
+                &ml_dsa,
+                &ml_dsa_writer,
+                CryptoSuite::MlDsa87Jcs2024,
+                "mldsa87-jcs-2024",
+                "key-3",
+            ),
+            (
+                &ed25519,
+                &ed25519_writer,
+                CryptoSuite::EddsaJcs2022,
+                "eddsa-jcs-2022",
+                "key-1",
+            ),
+        ] {
+            let mut doc = unsigned(Some(writer), put_payload(writer));
+            doc.recipient = Some(registry.to_string());
+            let doc = sign_with(
+                doc,
+                key,
+                SignOptions::new()
+                    .with_proof_purpose(WRITE_PROOF_PURPOSE)
+                    .with_cryptosuite(suite),
+            )
+            .await;
+            assert_eq!(
+                doc.proof.as_ref().expect("signed").cryptosuite,
+                expected_suite
+            );
+
+            let err = handler
+                .handle(doc, Some(writer))
+                .await
+                .expect_err("not on the admin list");
+            let proof = err.proof.as_ref().expect("the refusal is signed");
+            assert_eq!(proof.cryptosuite, expected_suite, "{expected_suite}");
+            assert_eq!(
+                proof.verification_method,
+                format!("{registry}#{expected_key}")
+            );
+        }
+
+        let mut doc = read_doc();
+        doc.recipient = Some(registry.to_string());
+        let response = handler.handle(doc, None).await.expect("a read is answered");
+        let proof = response.proof.as_ref().expect("the answer is signed");
+        assert_eq!(proof.cryptosuite, "eddsa-jcs-2022");
+        assert_eq!(proof.verification_method, format!("{registry}#key-1"));
     }
 
     /// One locked request version: its Type URI, the schema its generated
