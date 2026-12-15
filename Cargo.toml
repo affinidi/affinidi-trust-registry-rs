@@ -77,9 +77,9 @@ trust-tasks-build = "0.4.0"
 # encodings (`u` and `z`), and its `CachedDidResolver` maps ML-DSA keys
 # (`ml-dsa` feature).
 trust-tasks-proof = "0.48.1"
-vti-secrets = { version = "0.59.0", default-features = false }
+vti-secrets = { version = "0.60.0", default-features = false }
 fjall = "3.1.13"
-vta-sdk = { version = "0.110.0", default-features = false }
+vta-sdk = { version = "0.111.0", default-features = false }
 trust-tasks-https = { version = "0.47.0", default-features = false }
 trust-tasks-tsp = "0.48.0"
 trust-tasks-didcomm = "0.48.0"
