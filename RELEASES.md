@@ -134,6 +134,12 @@ if it does not apply cleanly. A conflict in `CHANGELOG.md` is expected — main'
 `## Unreleased` is not on a GA'd branch — drop that hunk: a patch's changelog is
 generated from the commit subjects it ships.
 
+`backport.yml` runs on main when the PR merges, and backports it if the label
+is already there. A label added after the merge starts the same run on main
+for you. On a PR from a fork it cannot (that run's token is read-only), so
+someone with write access runs it by hand: Actions → Backport → Run workflow
+from `main` with `pr`, or `gh workflow run backport.yml --ref main -f pr=<number>`.
+
 Only fix on the release branch directly when the code there no longer exists on
 `main`: a maintainer adds the `release-direct` label to that PR, and its
 description says why.
