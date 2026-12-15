@@ -386,6 +386,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Changed
 
+- **didwebvh-rs 0.11, vta-sdk 0.111 and vti-secrets 0.60.** The VTI release
+  built on didwebvh-rs 0.11 moves together with it. A did:webvh log whose
+  `parameters.method` is unknown is now refused (it was read as
+  `did:webvh:1.0`), and every proof of a proof set is verified. The lockfile
+  takes vta-signing 0.3.1, which vta-sdk 0.111 needs.
 - **`affinidi-messaging-sdk` 0.55.1 → 0.55.4**, with
   `affinidi-messaging-didcomm` 0.17.3 and `affinidi-did-authentication`
   0.6.1; `affinidi-secrets-resolver` floor 0.7.2 → 0.7.4. The hybrid envelope
