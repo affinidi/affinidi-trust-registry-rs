@@ -31,7 +31,7 @@ pub enum KeyPurpose {
 /// The purpose a key of `key_type` serves, or `None` when the registry does
 /// not publish keys of that type.
 ///
-/// Ed25519 and ML-DSA sign; X25519 and ML-KEM-768 agree keys; P-256 and
+/// Ed25519 and ML-DSA sign; X25519 and ML-KEM agree keys; P-256 and
 /// secp256k1 can do both. An X25519 key under `authentication`, or an Ed25519
 /// or ML-DSA key under `keyAgreement`, would let a peer pick a key that cannot
 /// perform the operation.
@@ -44,8 +44,9 @@ pub enum KeyPurpose {
 /// `mldsa87-jcs-2024` is TDK-defined), and TSP binds only ML-DSA-65. A peer picks the key its binding defines; the parameter set is
 /// fixed by the key, never by a header.
 ///
-/// An ML-KEM-768 key (FIPS 203, `mlkem-768-pub`, 0x120c) is the post-quantum
-/// half of the hybrid DIDComm envelope (`ECDH-1PU+MLKEM768+A256KW`): it is
+/// An ML-KEM-768 or ML-KEM-1024 key (FIPS 203, `mlkem-768-pub` 0x120c,
+/// `mlkem-1024-pub` 0x120d) is the post-quantum half of the hybrid DIDComm
+/// envelope (`ECDH-1PU+MLKEM768+A256KW`, `ECDH-1PU+MLKEM1024+A256KW`): it is
 /// never used alone, so a document with one must also list a classical
 /// key-agreement key ([`build_verification_methods_for`] refuses one that
 /// does not). See [`PQ_HYBRID_ACCEPT`].
@@ -55,25 +56,34 @@ pub fn key_purpose(key_type: KeyType) -> Option<KeyPurpose> {
             Some(KeyPurpose::Signing)
         }
         KeyType::P256 | KeyType::Secp256k1 => Some(KeyPurpose::SigningOrAgreement),
-        KeyType::X25519 | KeyType::MlKem768 => Some(KeyPurpose::KeyAgreement),
+        KeyType::X25519 | KeyType::MlKem768 | KeyType::MlKem1024 => Some(KeyPurpose::KeyAgreement),
         _ => None,
     }
 }
 
+/// Whether `key_type` is an ML-KEM key: the post-quantum half of the hybrid
+/// envelope, never a key-agreement key on its own.
+fn is_ml_kem(key_type: KeyType) -> bool {
+    matches!(key_type, KeyType::MlKem768 | KeyType::MlKem1024)
+}
+
 /// The `accept` profile a `DIDCommMessaging` service lists to say its
-/// endpoint opens the hybrid post-quantum envelope: `ECDH-1PU+MLKEM768+A256KW`
-/// (authcrypt) and `ECDH-ES+MLKEM768+A256KW` (anoncrypt), which combine an
-/// X25519 (or other classical) agreement with ML-KEM-768, so a message stays
-/// confidential unless both are broken.
+/// endpoint opens the hybrid post-quantum envelope: `ECDH-1PU+MLKEM…+A256KW`
+/// (authcrypt) and `ECDH-ES+MLKEM…+A256KW` (anoncrypt), which combine an
+/// X25519 (or other classical) agreement with ML-KEM-1024 or ML-KEM-768, so a
+/// message stays confidential unless both are broken.
 ///
 /// A peer uses the hybrid envelope only when the recipient's document lists an
-/// ML-KEM-768 key under `keyAgreement` **and** this profile (authcrypt also
-/// needs the sender's document to opt in the same way); otherwise it sends
-/// standard DIDComm v2.1. The registry advertises it exactly when its profile
-/// holds an ML-KEM-768 key, so the document never claims an envelope the
-/// registry cannot open. An Affinidi extension to DIDComm v2.1, opened by
-/// affinidi-messaging-sdk 0.54.3 and affinidi-messaging-mediator 0.61.0 and
-/// later.
+/// ML-KEM key under `keyAgreement` **and** this profile (authcrypt also needs
+/// the sender's document to opt in the same way); otherwise it sends standard
+/// DIDComm v2.1. A sender on affinidi-messaging-sdk 0.55.2 or later encrypts
+/// to the recipient's strongest ML-KEM key (1024, then 768); one on 0.54.3 to
+/// 0.55.1 knows ML-KEM-768 only, so a document that lists both serves either.
+/// The registry advertises the profile exactly when its profile holds an
+/// ML-KEM key, so the document never claims an envelope the registry cannot
+/// open. An Affinidi extension to DIDComm v2.1, opened by affinidi-messaging-sdk
+/// 0.54.3 and affinidi-messaging-mediator 0.61.0 and later (ML-KEM-1024 from
+/// affinidi-messaging-sdk 0.55.2).
 pub const PQ_HYBRID_ACCEPT: &str = affinidi_did_common::key_negotiation::PQ_HYBRID_PROFILE;
 
 /// The `accept` profile of standard DIDComm v2.
@@ -113,7 +123,7 @@ fn verification_method_id(did: &str, secret: &Secret) -> Result<String, String> 
 ///
 /// A secret whose key cannot be published (an unsupported type, or material
 /// with no public multibase form) is an error: emitting an empty key would
-/// publish a document that names a key nobody can use. So is an ML-KEM-768
+/// publish a document that names a key nobody can use. So is an ML-KEM
 /// key without a classical key-agreement key beside it (X25519, P-256 or
 /// secp256k1): the hybrid envelope needs both, and a peer would have no key
 /// to encrypt to.
@@ -160,19 +170,17 @@ fn build_methods(
         .collect::<Result<Vec<_>, String>>()?;
 
     let classical_agreement = methods.iter().any(|(_, purpose, key_type)| {
-        *key_type != KeyType::MlKem768
+        !is_ml_kem(*key_type)
             && matches!(
                 purpose,
                 KeyPurpose::KeyAgreement | KeyPurpose::SigningOrAgreement
             )
     });
-    if let Some((method, ..)) = methods
-        .iter()
-        .find(|(_, _, key_type)| *key_type == KeyType::MlKem768)
+    if let Some((method, ..)) = methods.iter().find(|(_, _, key_type)| is_ml_kem(*key_type))
         && !classical_agreement
     {
         return Err(format!(
-            "{}: an ML-KEM-768 key needs a classical key-agreement key (X25519, P-256 or \
+            "{}: an ML-KEM key needs a classical key-agreement key (X25519, P-256 or \
              secp256k1) in the same profile: the hybrid post-quantum envelope combines the two",
             method["id"].as_str().unwrap_or_default()
         ));
@@ -445,8 +453,8 @@ pub fn build_services(
 /// relationships follow key type, and the service entries come from
 /// [`build_services`].
 ///
-/// A profile with an ML-KEM-768 key opts in to hybrid post-quantum DIDComm:
-/// the key is listed under `keyAgreement` after the classical ones, and the
+/// A profile with an ML-KEM key opts in to hybrid post-quantum DIDComm: its
+/// ML-KEM keys are listed under `keyAgreement` after the classical ones, and the
 /// `DIDCommMessaging` entry accepts [`PQ_HYBRID_ACCEPT`] ahead of
 /// `didcomm/v2`. Without one the document is exactly as before.
 pub fn build_did_document_value(
@@ -470,9 +478,8 @@ pub fn build_did_document_value(
             KeyPurpose::Signing | KeyPurpose::SigningOrAgreement
         )
     });
-    let mut key_agreement = refs(&|purpose, key_type| {
-        purpose == KeyPurpose::KeyAgreement && key_type != KeyType::MlKem768
-    });
+    let mut key_agreement =
+        refs(&|purpose, key_type| purpose == KeyPurpose::KeyAgreement && !is_ml_kem(key_type));
     if key_agreement.is_empty() {
         // A profile with no X25519 key agrees keys with its EC keys.
         key_agreement = refs(&|purpose, _| purpose == KeyPurpose::SigningOrAgreement);
@@ -485,7 +492,7 @@ pub fn build_did_document_value(
     }
     // After the classical keys; `build_methods` refuses an ML-KEM key that
     // has none beside it.
-    let post_quantum = refs(&|_, key_type| key_type == KeyType::MlKem768);
+    let post_quantum = refs(&|_, key_type| is_ml_kem(key_type));
     key_agreement.extend(post_quantum.iter().cloned());
     let verification_methods: Vec<Value> = methods.iter().map(|(m, ..)| m.clone()).collect();
 
@@ -505,16 +512,17 @@ pub fn build_did_document_value(
     }))
 }
 
-/// The id of the ML-KEM-768 key `doc` lists under `keyAgreement`, when its
-/// `DIDCommMessaging` service also accepts [`PQ_HYBRID_ACCEPT`]: the key a
-/// peer encrypts the post-quantum half of a hybrid envelope to. `None` when
-/// the document does not opt in to hybrid post-quantum DIDComm, or is not a
-/// DID document.
+/// The id of the strongest ML-KEM key `doc` lists under `keyAgreement`
+/// (ML-KEM-1024, then ML-KEM-768), when its `DIDCommMessaging` service also
+/// accepts [`PQ_HYBRID_ACCEPT`]: the key a peer on affinidi-messaging-sdk
+/// 0.55.2 or later encrypts the post-quantum half of a hybrid envelope to.
+/// `None` when the document does not opt in to hybrid post-quantum DIDComm,
+/// or is not a DID document.
 pub fn pq_hybrid_key(doc: &Value) -> Option<String> {
     use affinidi_did_common::DocumentExt as _;
     let doc: affinidi_did_common::Document = serde_json::from_value(doc.clone()).ok()?;
     let kids = doc.find_key_agreement(None);
-    affinidi_did_common::key_negotiation::recipient_pq_key(&doc, &kids)
+    affinidi_did_common::key_negotiation::recipient_ml_kem_key(&doc, &kids)
         .map(|(kid, _)| kid.to_string())
 }
 
@@ -726,6 +734,11 @@ mod tests {
         serde_json::from_value(serde_json::to_value(&generated).unwrap()).unwrap()
     }
 
+    fn ml_kem_1024(id: &str) -> Secret {
+        let generated = Secret::generate_ml_kem_1024(Some(id), None);
+        serde_json::from_value(serde_json::to_value(&generated).unwrap()).unwrap()
+    }
+
     fn didcomm_accept(doc: &Value) -> &Value {
         &doc["service"]
             .as_array()
@@ -789,6 +802,50 @@ mod tests {
         assert_eq!(pq_hybrid_key(&doc), Some(format!("{did}#key-4")));
     }
 
+    /// The full `setup-trust-registry --post-quantum` profile: ML-KEM-768
+    /// `#key-4` and ML-KEM-1024 `#key-5` both under `keyAgreement`, after
+    /// X25519. The 1024 key is an `mlkem-1024-pub` Multikey, and it is the one
+    /// a peer on affinidi-messaging-sdk 0.55.2 or later encrypts to, whatever
+    /// order the profile lists the two in.
+    #[test]
+    fn ml_kem_1024_is_published_beside_ml_kem_768_and_preferred() {
+        let did = "did:web:registry.example";
+        let mut secrets = vec![
+            ed25519(&format!("{did}#key-1")),
+            x25519(&format!("{did}#key-2")),
+            Secret::generate_ml_dsa_87(Some(&format!("{did}#key-3")), None),
+            ml_kem(&format!("{did}#key-4")),
+            ml_kem_1024(&format!("{did}#key-5")),
+        ];
+        let doc =
+            build_did_document_value(did, &secrets, MEDIATOR, None, TransportFlags::default())
+                .unwrap();
+        assert_eq!(
+            doc["keyAgreement"],
+            json!([
+                format!("{did}#key-2"),
+                format!("{did}#key-4"),
+                format!("{did}#key-5")
+            ])
+        );
+        assert_eq!(
+            *didcomm_accept(&doc),
+            json!(["didcomm/v2;env=pq-hybrid", "didcomm/v2"])
+        );
+        let parsed: affinidi_tdk::did_common::verification_method::VerificationMethod =
+            serde_json::from_value(doc["verificationMethod"][4].clone()).unwrap();
+        let (codec, key) = parsed.decode_public_key().unwrap();
+        assert_eq!(codec, 0x120d, "mlkem-1024-pub");
+        assert_eq!(key.len(), 1568);
+        assert_eq!(pq_hybrid_key(&doc), Some(format!("{did}#key-5")));
+
+        secrets.swap(3, 4);
+        let doc =
+            build_did_document_value(did, &secrets, MEDIATOR, None, TransportFlags::default())
+                .unwrap();
+        assert_eq!(pq_hybrid_key(&doc), Some(format!("{did}#key-5")));
+    }
+
     /// The ML-KEM key goes after the classical key-agreement keys whatever
     /// order the profile lists them in, and beside a legacy EC profile's keys
     /// too.
@@ -844,17 +901,19 @@ mod tests {
     #[test]
     fn an_ml_kem_key_without_a_classical_agreement_key_is_refused() {
         let did = "did:web:registry.example";
-        let secrets = vec![
-            ed25519(&format!("{did}#key-1")),
+        for ml_kem_key in [
             ml_kem(&format!("{did}#key-2")),
-        ];
-        let err = build_verification_methods_for(did, &secrets).unwrap_err();
-        assert!(err.contains("classical key-agreement key"), "{err}");
-        assert!(err.starts_with(&format!("{did}#key-2")), "{err}");
-        let err =
-            build_did_document_value(did, &secrets, MEDIATOR, None, TransportFlags::default())
-                .unwrap_err();
-        assert!(err.contains("ML-KEM-768"), "{err}");
+            ml_kem_1024(&format!("{did}#key-2")),
+        ] {
+            let secrets = vec![ed25519(&format!("{did}#key-1")), ml_kem_key];
+            let err = build_verification_methods_for(did, &secrets).unwrap_err();
+            assert!(err.contains("classical key-agreement key"), "{err}");
+            assert!(err.starts_with(&format!("{did}#key-2")), "{err}");
+            let err =
+                build_did_document_value(did, &secrets, MEDIATOR, None, TransportFlags::default())
+                    .unwrap_err();
+            assert!(err.contains("an ML-KEM key"), "{err}");
+        }
     }
 
     /// With DIDComm off there is no DIDComm service to accept the hybrid

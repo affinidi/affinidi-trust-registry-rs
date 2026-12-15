@@ -456,10 +456,22 @@ struct HostedParty {
     doc: serde_json::Value,
 }
 
+/// The ML-KEM keys a [`hosted_party`] publishes.
+#[derive(Clone, Copy, Debug)]
+enum MlKem {
+    /// None: a classical party.
+    None,
+    /// ML-KEM-768 only, as a party made before ML-KEM-1024.
+    Only768,
+    /// ML-KEM-768 and ML-KEM-1024, as `setup-trust-registry --post-quantum`
+    /// generates them.
+    Both,
+}
+
 /// `did` with Ed25519 `#key-1` and X25519 `#key-2`, plus ML-KEM-768 `#key-4`
-/// when `post_quantum` (the keys `setup-trust-registry --post-quantum` adds
-/// for agreement), each through JSON as a profile bundle delivers it.
-fn hosted_party(did: &str, post_quantum: bool) -> HostedParty {
+/// and ML-KEM-1024 `#key-5` as `ml_kem` says, each through JSON as a profile
+/// bundle delivers it.
+fn hosted_party(did: &str, ml_kem: MlKem) -> HostedParty {
     use crate::didcomm::did_document::{TransportFlags, build_did_document_value};
     use affinidi_tdk::secrets_resolver::secrets::Secret;
 
@@ -467,9 +479,15 @@ fn hosted_party(did: &str, post_quantum: bool) -> HostedParty {
         Secret::generate_ed25519(Some(&format!("{did}#key-1")), None),
         Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap(),
     ];
-    if post_quantum {
+    if matches!(ml_kem, MlKem::Only768 | MlKem::Both) {
         secrets.push(Secret::generate_ml_kem_768(
             Some(&format!("{did}#key-4")),
+            None,
+        ));
+    }
+    if matches!(ml_kem, MlKem::Both) {
+        secrets.push(Secret::generate_ml_kem_1024(
+            Some(&format!("{did}#key-5")),
             None,
         ));
     }
@@ -525,25 +543,32 @@ fn jwe_alg(packed: &str) -> String {
     header["alg"].as_str().unwrap().to_string()
 }
 
-/// With the ML-KEM-768 key the registry's builder publishes (and the
-/// `pq-hybrid` accept profile it adds with it), a peer whose document opts
-/// in the same way authcrypts to the registry with the hybrid envelope, and
-/// the registry's unpack opens it with its ML-KEM secret and reports it as
-/// post-quantum. Either document without the key keeps standard DIDComm v2.1,
-/// and the registry still opens it.
+/// With the ML-KEM keys the registry's builder publishes (and the
+/// `pq-hybrid` accept profile it adds with them), a peer whose document opts
+/// in the same way authcrypts to the registry with the hybrid envelope, to the
+/// recipient's strongest ML-KEM key (1024, then 768), and the receiver's
+/// unpack opens it with its ML-KEM secret and reports it as post-quantum. Both
+/// directions: a request to the registry and its reply to the client. Either
+/// document without an ML-KEM key keeps standard DIDComm v2.1, and the
+/// receiver still opens it.
 #[tokio::test]
 async fn a_peer_that_opts_in_too_authcrypts_to_the_registry_with_the_hybrid_envelope() {
     use affinidi_tdk::did_common::Document;
     use affinidi_tdk::did_resolver::{DIDCacheClient, config::DIDCacheConfigBuilder};
     use affinidi_tdk::didcomm::Message;
 
-    for (registry_pq, client_pq, hybrid) in [
-        (true, true, true),
-        (true, false, false),
-        (false, true, false),
+    const PQ_1024: &str = "ECDH-1PU+MLKEM1024+A256KW";
+    const PQ_768: &str = "ECDH-1PU+MLKEM768+A256KW";
+    const CLASSICAL: &str = "ECDH-1PU+A256KW";
+    for (registry_keys, client_keys, to_registry, to_client) in [
+        (MlKem::Both, MlKem::Both, PQ_1024, PQ_1024),
+        (MlKem::Both, MlKem::Only768, PQ_1024, PQ_768),
+        (MlKem::Only768, MlKem::Both, PQ_768, PQ_1024),
+        (MlKem::Both, MlKem::None, CLASSICAL, CLASSICAL),
+        (MlKem::None, MlKem::Both, CLASSICAL, CLASSICAL),
     ] {
-        let registry = hosted_party("did:web:registry.example", registry_pq);
-        let client = hosted_party("did:web:client.example", client_pq);
+        let registry = hosted_party("did:web:registry.example", registry_keys);
+        let client = hosted_party("did:web:client.example", client_keys);
         let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
             .unwrap();
@@ -551,36 +576,39 @@ async fn a_peer_that_opts_in_too_authcrypts_to_the_registry_with_the_hybrid_enve
             let doc: Document = serde_json::from_value(party.doc.clone()).unwrap();
             resolver.add_did_document(&party.did, doc).await;
         }
-        let case = format!("registry_pq={registry_pq} client_pq={client_pq}");
 
-        let message = Message::build(
-            "pq-1".to_string(),
-            "https://didcomm.org/test/1.0/msg".to_string(),
-            json!({}),
-        )
-        .from(client.did.clone())
-        .to(registry.did.clone())
-        .finalize();
-        let (packed, _) = atm_for(&client, &resolver)
-            .await
-            .pack_encrypted(&message, &registry.did, Some(&client.did), None)
-            .await
-            .unwrap_or_else(|e| panic!("{case}: {e}"));
-        let expected_alg = if hybrid {
-            "ECDH-1PU+MLKEM768+A256KW"
-        } else {
-            "ECDH-1PU+A256KW"
-        };
-        assert_eq!(jwe_alg(&packed), expected_alg, "{case}");
+        for (sender, recipient, expected_alg) in [
+            (&client, &registry, to_registry),
+            (&registry, &client, to_client),
+        ] {
+            let case = format!(
+                "registry={registry_keys:?} client={client_keys:?} to {}",
+                recipient.did
+            );
+            let message = Message::build(
+                "pq-1".to_string(),
+                "https://didcomm.org/test/1.0/msg".to_string(),
+                json!({}),
+            )
+            .from(sender.did.clone())
+            .to(recipient.did.clone())
+            .finalize();
+            let (packed, _) = atm_for(sender, &resolver)
+                .await
+                .pack_encrypted(&message, &recipient.did, Some(&sender.did), None)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(jwe_alg(&packed), expected_alg, "{case}");
 
-        let (unpacked, meta) = atm_for(&registry, &resolver)
-            .await
-            .unpack(&packed)
-            .await
-            .unwrap_or_else(|e| panic!("{case}: {e}"));
-        assert_eq!(unpacked.id, "pq-1", "{case}");
-        assert_eq!(unpacked.from.as_deref(), Some(client.did.as_str()));
-        assert!(meta.authenticated && !meta.anonymous_sender, "{case}");
-        assert_eq!(meta.post_quantum, hybrid, "{case}");
+            let (unpacked, meta) = atm_for(recipient, &resolver)
+                .await
+                .unpack(&packed)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(unpacked.id, "pq-1", "{case}");
+            assert_eq!(unpacked.from.as_deref(), Some(sender.did.as_str()));
+            assert!(meta.authenticated && !meta.anonymous_sender, "{case}");
+            assert_eq!(meta.post_quantum, expected_alg != CLASSICAL, "{case}");
+        }
     }
 }

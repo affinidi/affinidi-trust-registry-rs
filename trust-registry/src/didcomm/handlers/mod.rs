@@ -90,8 +90,8 @@ impl MessageHandler for BaseHandler {
                 );
                 return Ok(());
             };
-            // `post_quantum`: every encryption layer was the hybrid
-            // ML-KEM-768 envelope, which both sides' DID documents opt in to.
+            // `post_quantum`: every encryption layer was the hybrid ML-KEM
+            // envelope (768 or 1024), which both sides' DID documents opt in to.
             info!(
                 message_type = ?message_type,
                 from = %authenticated_sender,

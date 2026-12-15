@@ -123,14 +123,15 @@ struct Args {
     no_scid_alias: bool,
 
     /// Also give the new DID post-quantum keys: an ML-DSA-87 signing key
-    /// (`#key-3`) and an ML-KEM-768 key-agreement key (`#key-4`), beside the
-    /// Ed25519 (`#key-1`) and X25519 (`#key-2`) pair. The DID document then
-    /// opts in to hybrid post-quantum DIDComm (`didcomm/v2;env=pq-hybrid`):
-    /// peers whose documents opt in too, a mediator included, encrypt to the
-    /// registry with X25519 and ML-KEM-768 together. A Trust Task signed with
-    /// ML-DSA is answered with ML-DSA-87, any other with Ed25519. Needs --did-method web,
-    /// webvh or scid: a did:peer holding these keys is longer than DID
-    /// resolvers accept.
+    /// (`#key-3`) and ML-KEM-768 (`#key-4`) and ML-KEM-1024 (`#key-5`)
+    /// key-agreement keys, beside the Ed25519 (`#key-1`) and X25519 (`#key-2`)
+    /// pair. The DID document then opts in to hybrid post-quantum DIDComm
+    /// (`didcomm/v2;env=pq-hybrid`): peers whose documents opt in too, a
+    /// mediator included, encrypt to the registry with X25519 and ML-KEM
+    /// together (ML-KEM-1024 from affinidi-messaging-sdk 0.55.2, ML-KEM-768
+    /// before). A Trust Task signed with ML-DSA is answered with ML-DSA-87, any
+    /// other with Ed25519. Needs --did-method web, webvh or scid: a did:peer
+    /// holding these keys is longer than DID resolvers accept.
     #[arg(long, action = ArgAction::SetTrue, requires = "did_method")]
     post_quantum: bool,
 
@@ -301,7 +302,7 @@ fn select_mode(args: &Args) -> Result<Mode, String> {
         }),
         (None, None, Some(method), _) if args.post_quantum && method == "peer" => Err(
             "--post-quantum needs --did-method web, webvh or scid: a did:peer carries its \
-             keys in the DID itself, and with an ML-KEM-768 key it is longer than DID \
+             keys in the DID itself, and with ML-KEM keys it is longer than DID \
              resolvers accept (1000 bytes)"
                 .into(),
         ),
@@ -565,17 +566,21 @@ fn create_keys() -> Result<(Secret, Secret), String> {
     Ok((verification_key, encryption_key))
 }
 
-/// The post-quantum keys `--post-quantum` adds: ML-DSA-87 to sign and
-/// ML-KEM-768 to agree keys, the parameter sets a mediator verifies and opens
-/// (affinidi-messaging-mediator 0.61 and later).
+/// The post-quantum keys `--post-quantum` adds, in profile order: ML-DSA-87
+/// to sign, ML-KEM-768 and ML-KEM-1024 to agree keys.
+///
+/// Both ML-KEM sets are published: a peer on affinidi-messaging-sdk 0.55.2 or
+/// later encrypts to the ML-KEM-1024 key (the CNSA 2.0 parameter set), one on
+/// 0.54.3 to 0.55.1, a mediator 0.61 included, knows ML-KEM-768 only.
 ///
 /// They are kept in their Multikey (`privateKeyMultibase`) form: ML-KEM has no
 /// JWK form, and ML-DSA's (an RFC 9964 AKP JWK) holds the same key.
-fn create_post_quantum_keys() -> (Secret, Secret) {
-    (
+fn create_post_quantum_keys() -> [Secret; 3] {
+    [
         Secret::generate_ml_dsa_87(None, None),
         Secret::generate_ml_kem_768(None, None),
-    )
+        Secret::generate_ml_kem_1024(None, None),
+    ]
 }
 
 /// `secret` under `id`, in the form it was generated in.
@@ -703,9 +708,10 @@ async fn create_web_did(
             jwk_secret(&format!("{did}#key-1"), &verification_key)?,
             jwk_secret(&format!("{did}#key-2"), &encryption_key)?,
         ];
-        if let Some((signing, agreement)) = &post_quantum_keys {
+        if let Some([signing, ml_kem_768, ml_kem_1024]) = &post_quantum_keys {
             keys.push(with_id(&format!("{did}#key-3"), signing));
-            keys.push(with_id(&format!("{did}#key-4"), agreement));
+            keys.push(with_id(&format!("{did}#key-4"), ml_kem_768));
+            keys.push(with_id(&format!("{did}#key-5"), ml_kem_1024));
         }
         Ok(keys)
     };
@@ -948,8 +954,10 @@ async fn prepare_identity(
             println!("✓ Trust Registry DID created: {did}");
             if args.post_quantum {
                 println!(
-                    "  Post-quantum keys: #key-3 (ML-DSA-87) and #key-4 (ML-KEM-768). The DID \
-                     document opts in to hybrid post-quantum DIDComm (ML-KEM-768 + X25519).\n  \
+                    "  Post-quantum keys: #key-3 (ML-DSA-87), #key-4 (ML-KEM-768) and #key-5 \
+                     (ML-KEM-1024). The DID document opts in to hybrid post-quantum DIDComm \
+                     (ML-KEM + X25519): peers on affinidi-messaging-sdk 0.55.2 or later use \
+                     ML-KEM-1024, older ones ML-KEM-768.\n  \
                      A Trust Task signed with ML-DSA is answered with #key-3 (ML-DSA-87), \
                      any other with #key-1 (Ed25519)."
                 );
@@ -1559,7 +1567,8 @@ mod tests {
         );
     }
 
-    /// `--post-quantum`: ML-DSA-87 `#key-3` and ML-KEM-768 `#key-4` beside
+    /// `--post-quantum`: ML-DSA-87 `#key-3`, ML-KEM-768 `#key-4` and
+    /// ML-KEM-1024 `#key-5` beside
     /// the classical pair, published by the registry's own builder (so the
     /// document opts in to hybrid DIDComm), and kept in the profile bundle in
     /// a form the registry loads back to the same keys.
@@ -1585,7 +1594,8 @@ mod tests {
                     KeyType::Ed25519,
                     KeyType::X25519,
                     KeyType::MlDsa87,
-                    KeyType::MlKem768
+                    KeyType::MlKem768,
+                    KeyType::MlKem1024
                 ],
                 "{method}"
             );
@@ -1594,22 +1604,27 @@ mod tests {
                 .iter()
                 .map(|s| s.id.rsplit_once('#').unwrap().1)
                 .collect();
-            assert_eq!(fragments, ["key-1", "key-2", "key-3", "key-4"]);
+            assert_eq!(fragments, ["key-1", "key-2", "key-3", "key-4", "key-5"]);
 
             let doc: Value = serde_json::from_str(&web.did_json).unwrap();
             let doc_did = doc["id"].as_str().unwrap();
             assert_eq!(
                 doc["keyAgreement"],
-                json!([format!("{doc_did}#key-2"), format!("{doc_did}#key-4")]),
+                json!([
+                    format!("{doc_did}#key-2"),
+                    format!("{doc_did}#key-4"),
+                    format!("{doc_did}#key-5")
+                ]),
                 "{method}"
             );
             assert_eq!(
                 doc["authentication"],
                 json!([format!("{doc_did}#key-1"), format!("{doc_did}#key-3")])
             );
+            // The strongest set: what a peer on SDK 0.55.2 or later encrypts to.
             assert_eq!(
                 pq_hybrid_key(&doc),
-                Some(format!("{doc_did}#key-4")),
+                Some(format!("{doc_did}#key-5")),
                 "{method}"
             );
             if let Some(log) = &web.did_jsonl {
@@ -1617,7 +1632,7 @@ mod tests {
                 let entry: Value = serde_json::from_str(log).unwrap();
                 assert_eq!(
                     pq_hybrid_key(&entry["state"]),
-                    Some(format!("{doc_did}#key-4")),
+                    Some(format!("{doc_did}#key-5")),
                     "{method}: the log's document"
                 );
             }

@@ -1636,7 +1636,7 @@ The document served at `/.well-known/did.json` is the one set in `DID_DOCUMENT`
 same builder `setup-trust-registry` uses for a did:web / did:webvh: one
 `Multikey` verification method per secret, under the secret's own id, with
 signing keys (Ed25519, ML-DSA, P-256, secp256k1) under `authentication` and
-`assertionMethod` and X25519 and ML-KEM-768 keys under `keyAgreement`. A
+`assertionMethod` and X25519 and ML-KEM keys under `keyAgreement`. A
 profile with no X25519 key (one generated before the move to Curve25519) lists
 its P-256 / secp256k1 keys under `keyAgreement` too. A secret that cannot be
 published this way stops startup, and so does a `DID_DOCUMENT` that is not a
@@ -1644,15 +1644,19 @@ JSON object. The document is parsed once, at startup, and served as is.
 
 #### Hybrid post-quantum DIDComm
 
-A profile with an ML-KEM-768 key (`setup-trust-registry --post-quantum`
-generates one) opts the registry in to the hybrid post-quantum DIDComm
-envelope, an Affinidi extension to DIDComm v2.1: the key is listed under
-`keyAgreement` after the classical key-agreement key, and the
-`DIDCommMessaging` service accepts `didcomm/v2;env=pq-hybrid` ahead of
-`didcomm/v2`. A peer whose own DID document opts in the same way encrypts
-with `ECDH-1PU+MLKEM768+A256KW`, which combines X25519 with ML-KEM-768, so a
+A profile with an ML-KEM key (`setup-trust-registry --post-quantum`
+generates an ML-KEM-768 and an ML-KEM-1024 key) opts the registry in to the
+hybrid post-quantum DIDComm envelope, an Affinidi extension to DIDComm v2.1:
+the ML-KEM keys are listed under `keyAgreement` after the classical
+key-agreement key, and the `DIDCommMessaging` service accepts
+`didcomm/v2;env=pq-hybrid` ahead of `didcomm/v2`. A peer whose own DID
+document opts in the same way encrypts with X25519 and ML-KEM together, so a
 message stays confidential unless both are broken (recorded traffic cannot be
-decrypted later by a quantum computer that breaks X25519). Everyone else,
+decrypted later by a quantum computer that breaks X25519). The sender uses
+the recipient's strongest ML-KEM key: `ECDH-1PU+MLKEM1024+A256KW` (the CNSA
+2.0 parameter set) from affinidi-messaging-sdk 0.55.2, which the registry
+uses, and `ECDH-1PU+MLKEM768+A256KW` for a recipient with only an ML-KEM-768
+key or a sender on affinidi-messaging-sdk 0.54.3 to 0.55.1. Everyone else,
 and anything sent to a peer that does not opt in, uses standard DIDComm v2.1
 exactly as before.
 
@@ -1660,10 +1664,13 @@ exactly as before.
   every reply, Message Pickup, its account Trust Tasks) and the mediator's
   messages to the registry are hybrid only when the mediator's DID document
   opts in too: affinidi-messaging-mediator 0.61 and later opens the envelope,
-  but its setup does not give it an ML-KEM-768 key, so add one to its DID
+  but its setup does not give it an ML-KEM key, so add one to its DID
   document and secrets, and the accept profile to its `DIDCommMessaging`
-  service. Logging in to the mediator (its authentication challenge) stays
-  classical.
+  service. Logging in to the mediator (its authentication challenge) is
+  hybrid too when both documents opt in, so such a mediator must open hybrid
+  envelopes on `/authenticate` as well (its `post-quantum` build), or the
+  registry cannot log in. With a mediator that does not opt in, the login
+  stays classical.
 - **A message is hybrid end to end** only when every layer is: the sender's,
   the registry's and the mediator's documents all opt in. The registry logs
   `post_quantum=true` on its `new message` line for such a message.
@@ -1677,7 +1684,7 @@ exactly as before.
   (the registry verifies all three; the test client signs with the key
   `TEST_CLIENT_SIGNING_KEY` names), and the registry logs the `cryptosuite`
   of each proof it verifies (`Trust Task proof verified`).
-- An ML-KEM-768 key without a classical key-agreement key beside it stops
+- An ML-KEM key without a classical key-agreement key beside it stops
   startup: the hybrid envelope needs both. A `did:peer` cannot hold one (it
   would be longer than DID resolvers accept), so the registry's DID must be a
   did:web, did:webvh or did:scid.

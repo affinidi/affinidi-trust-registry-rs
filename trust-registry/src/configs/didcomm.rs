@@ -548,7 +548,7 @@ impl Configs for DidcommConfig {
             info!(
                 key = %kid,
                 "the DID document opts in to hybrid post-quantum DIDComm \
-                 (ML-KEM-768 + X25519, accept {PQ_HYBRID_ACCEPT})"
+                 (ML-KEM + X25519, accept {PQ_HYBRID_ACCEPT}); key is its strongest ML-KEM key"
             );
         }
         if let Some(signer) =
