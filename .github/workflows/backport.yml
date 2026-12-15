@@ -113,7 +113,23 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      pull-requests: read  # re-check the PR before the bot token is minted
     steps:
+      # find already checked this, but this job holds the release bot's token,
+      # so it re-checks for itself: a PR merged into main that carries a
+      # backport label.
+      - name: Check the PR before using the release bot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo "::error::find gave no PR number"; exit 1; }
+          ok=$(gh pr view "$PR" --json mergedAt,baseRefName,labels --jq \
+            '.mergedAt != null and .baseRefName == "main" and
+             ([.labels[].name | select(test("^backport release/[0-9]+\\.[0-9]+$"))] | length > 0)')
+          [ "$ok" = true ] || { echo "::error::#$PR is not a PR merged into main with a backport label"; exit 1; }
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: app-token
         with:
