@@ -45,7 +45,7 @@ affinidi-messaging-core = "0.1.15"
 # (`scid::same_reference`). 0.6 is the line affinidi-tdk 0.55 is built on
 # (affinidi-crypto 0.5). 0.6.3 is the first that resolves an ML-DSA `did:key`
 # (with its `ml-dsa` feature, which affinidi-messaging-sdk turns on).
-affinidi-did-common = "0.6.3"
+affinidi-did-common = "0.6.5"
 # Floors only, reached through affinidi-tdk and trust-tasks-proof: 0.11 is the
 # affinidi-data-integrity line affinidi-tdk 0.55 and trust-tasks-proof 0.48
 # are built on (`SignOptions::with_created` takes a `SystemTime`). Like 0.10.2
@@ -55,7 +55,7 @@ affinidi-did-common = "0.6.3"
 # that reads an ML-DSA secret from an RFC 9964 AKP `privateKeyJwk`. A
 # requester on trust-tasks-proof <= 0.46.0 refuses the registry's ML-DSA-44
 # replies.
-affinidi-data-integrity = { version = "0.11.0", default-features = false }
+affinidi-data-integrity = { version = "0.11.1", default-features = false }
 # Feature only: the resolver cache affinidi-tdk re-exports as
 # `affinidi_tdk::did_resolver`. 0.11 is affinidi-tdk 0.55's line; it keeps
 # 0.10.4's `ml-dsa` size-guard fix.
@@ -73,7 +73,7 @@ trust-tasks-build = "0.4.0"
 # `affinidi_time::Rfc3339Timestamp`). Its verifier admits `mldsa44-*` in both
 # encodings (`u` and `z`), and its `CachedDidResolver` maps ML-DSA keys
 # (`ml-dsa` feature).
-trust-tasks-proof = "0.48.0"
+trust-tasks-proof = "0.48.1"
 vti-secrets = { version = "0.59.0", default-features = false }
 fjall = "3.1.13"
 vta-sdk = { version = "0.110.0", default-features = false }
