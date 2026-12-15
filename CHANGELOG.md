@@ -79,21 +79,22 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   0.10 → 0.11 (0.11.1), `trust-tasks-rs` 0.45 → 0.46, `trust-tasks-build`
   0.3 → 0.4, `trust-tasks-proof` 0.46 → 0.48, `trust-tasks-https` 0.46 →
   0.47, `trust-tasks-tsp` 0.46 → 0.48, `trust-tasks-didcomm` 0.47 → 0.48,
-  `didwebvh-rs` 0.8 → 0.10 (0.10.1, `dev-tools`), `vta-sdk` 0.102 → 0.109,
-  `vti-secrets` 0.51 → 0.58 (with `vti-common` 0.78 → 0.85), and (test
-  only) `affinidi-messaging-test-mediator` 0.60 → 0.62. New:
+  `didwebvh-rs` 0.8 → 0.10 (0.10.1, `dev-tools`), `vta-sdk` 0.102 → 0.110,
+  `vti-secrets` 0.51 → 0.59 (with `vti-common` 0.78 → 0.86, `vti-specs`
+  0.30, and through them `affinidi-did-webs` 0.17 / `affinidi-vc` 0.4 on
+  the same affinidi-tdk 0.55), and (test only)
+  `affinidi-messaging-test-mediator` 0.60 → 0.63. New:
   `affinidi-time` 0.1. Types from `affinidi-tdk`, `affinidi-messaging-sdk`
   and `trust-tasks-rs` cross the public API of `trust-registry` and
   `trql-client`, so an embedder moves with them. affinidi-tdk stays on the
   0.55 line (not 0.56) to match the VTI crates; every build, the default
   one and `--all-features`, has one affinidi-tdk, one resolver cache (with
   `ml-dsa`) and one affinidi-data-integrity.
-  - chrono is still in the graph, only transitively: vta-sdk 0.109 and
-    vti-common 0.85 (under vti-secrets, so also the default build through
-    `secrets-config`) depend on it directly, and in tests the mediator
-    inside `affinidi-messaging-test-mediator`. `trql-client` and a
-    `trust-registry` built without `secrets-*` / `vta` resolve no chrono.
-    The RUSTSEC-2026-0543 ignore stays, for that path only; the
+  - No build of this workspace compiles chrono, with any features:
+    vta-sdk 0.110, vti-common 0.86, vti-secrets 0.59 and the test mediator
+    0.63 no longer depend on it. The RUSTSEC-2026-0543 ignore is removed
+    from deny.toml; cargo-audit keeps it, because Cargo.lock still lists
+    chrono as serde_with's optional (never enabled) dependency. The
     RUSTSEC-2026-0542 (humantime) ignore is removed, as nothing here
     depends on humantime.
 
@@ -376,6 +377,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
     still refused.
 
 ### Changed
+
+- **did:key verification methods follow w3c-ccg/did-key-spec#78.** Moves to
+  affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1, didwebvh-rs
+  0.10.2 and trust-tasks-proof 0.48.1: an ML-DSA or SLH-DSA did:key is `did:key:u…#vm`, a base58btc (`z`)
+  one is refused, and a Data Integrity proof naming a did:key method under any
+  other fragment is refused. The registry's own did:keys are Ed25519, whose
+  `did:key:z…#z…` form is unchanged.
 
 - **A mediator reconnect is logged when it completes.** The delivery-layer
   receive path logged only `the mediator connection dropped; reconnecting`,

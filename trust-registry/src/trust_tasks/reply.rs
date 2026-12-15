@@ -298,10 +298,12 @@ mod tests {
                 'z',
             ),
         ] {
-            let public = throwaway.get_public_keymultibase().expect("multikey");
+            // did:key:u…#vm, the did:key form for ML-DSA
+            // (w3c-ccg/did-key-spec#78).
+            let public = throwaway.get_public_multikey().expect("multikey");
             let did = format!("did:key:{public}");
             let mut key = throwaway;
-            key.id = format!("{did}#{public}");
+            key.id = format!("{did}#vm");
 
             let signer = ReplySigner::new(key).expect("ML-DSA signs");
             let mut doc = TrustTask::new(

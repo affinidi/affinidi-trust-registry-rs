@@ -605,12 +605,19 @@ pub(crate) mod tests {
     };
 
     /// A `did:key` for `generated`, and the secret renamed to its own
-    /// verification method.
+    /// verification method: `did:key:z…#z…` for a classical key,
+    /// `did:key:u…#vm` for ML-DSA, whose did:key is base64url with a fixed
+    /// `#vm` fragment (w3c-ccg/did-key-spec#78).
     fn did_key_of(generated: Secret) -> (Secret, String) {
-        let public = generated.get_public_keymultibase().expect("multikey");
+        let public = generated.get_public_multikey().expect("multikey");
         let did = format!("did:key:{public}");
+        let fragment = if public.starts_with('u') {
+            "vm"
+        } else {
+            public.as_str()
+        };
         let mut key = generated;
-        key.id = format!("{did}#{public}");
+        key.id = format!("{did}#{fragment}");
         (key, did)
     }
 
@@ -1027,9 +1034,10 @@ pub(crate) mod tests {
                 KeyType::MlDsa87,
             ),
         ] {
-            let multikey = generated.get_public_keymultibase().expect("multikey");
+            let multikey = generated.get_public_multikey().expect("multikey");
             let public = generated.get_public_bytes().to_vec();
             let (key, did) = did_key_of(generated);
+            assert!(key.id.ends_with("#vm"), "{}", key.id);
             assert!(did.len() > 1000, "{}", did.len());
 
             let resolved = client
@@ -1179,7 +1187,13 @@ pub(crate) mod tests {
             "mldsa44-jcs-2024",
         );
         let reason = refusal_reason(&registry_verifier(), &doc).await;
-        assert!(reason.contains("does not match cryptosuite"), "{reason}");
+        // Refused before the key is resolved: an ML-DSA suite's did:key is
+        // base64url, and an Ed25519 did:key is base58btc.
+        assert!(
+            reason.contains("does not match cryptosuite")
+                || reason.contains("expected the 'u' prefix"),
+            "{reason}"
+        );
 
         let (ml_dsa, did) = did_key_of(Secret::generate_ml_dsa_44(None, Some(&[52; 32])));
         let doc = relabelled(
