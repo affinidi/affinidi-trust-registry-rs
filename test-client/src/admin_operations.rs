@@ -355,8 +355,8 @@ pub async fn await_reply(
 }
 
 /// The suite and key of the reply's proof, as the registry put it there (this
-/// client does not verify it). The registry answers an ML-DSA-signed Trust
-/// Task with ML-DSA, any other with its classical key.
+/// client does not verify it). The registry answers a Trust Task whose proof
+/// names an ML-DSA suite with ML-DSA, any other with its classical key.
 fn reply_proof(document: &Value) -> String {
     let field = |name: &str| {
         document
@@ -369,13 +369,16 @@ fn reply_proof(document: &Value) -> String {
     }
 }
 
-/// How the reply was encrypted: the hybrid post-quantum envelope when both
-/// this client's and the registry's DID documents opt in to it.
+/// How the reply was encrypted, as the SDK's unpack reports it: hybrid only
+/// when every layer this client opened was. A layer is hybrid when both its
+/// sender's and its recipient's DID documents opt in, so a reply the registry
+/// encrypted hybrid but delivered through a mediator with no ML-KEM key reads
+/// as not hybrid on every layer, rather than as classical.
 fn envelope(post_quantum: bool) -> &'static str {
     if post_quantum {
-        "hybrid post-quantum (ML-KEM-768 + X25519)"
+        "hybrid post-quantum on every layer (ML-KEM + X25519)"
     } else {
-        "classical (X25519)"
+        "not hybrid on every layer"
     }
 }
 
@@ -580,5 +583,17 @@ mod tests {
             "mldsa87-jcs-2024 with did:web:registry.example#key-3"
         );
         assert_eq!(reply_proof(&serde_json::json!({})), "no proof");
+    }
+
+    /// The envelope line claims hybrid only when every layer was, and does
+    /// not call a partly hybrid reply classical.
+    #[test]
+    fn envelope_says_hybrid_only_when_every_layer_was() {
+        assert_eq!(
+            envelope(true),
+            "hybrid post-quantum on every layer (ML-KEM + X25519)"
+        );
+        assert_eq!(envelope(false), "not hybrid on every layer");
+        assert!(!envelope(false).contains("classical"));
     }
 }

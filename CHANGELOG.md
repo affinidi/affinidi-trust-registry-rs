@@ -233,8 +233,8 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   of a `--post-quantum` identity, signs `mldsa87-jcs-2024`); unset, the first
   Ed25519 or P-256 key signs, as before. A key the identity lacks, or one that
   cannot sign, stops the client. It also prints the suite of each Trust Task
-  and the envelope of each reply: hybrid post-quantum (ML-KEM + X25519) or
-  classical.
+  and the envelope of each reply: hybrid post-quantum (ML-KEM + X25519) on
+  every layer, or not hybrid on every layer.
 - **The registry logs each verified Trust Task proof** (`Trust Task proof
   verified`, with `task`, `cryptosuite` and `verification_method`), so which
   writers sign post-quantum is visible.
