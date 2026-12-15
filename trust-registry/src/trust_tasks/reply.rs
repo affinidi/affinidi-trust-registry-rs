@@ -507,6 +507,7 @@ mod tests {
             assert_eq!(proof.cryptosuite, suite);
             assert_eq!(proof.verification_method, format!("{did}#{key}"));
             assert_eq!(proof.proof_purpose, WRITE_PROOF_PURPOSE);
+            assert!(proof.proof_value.starts_with('z'), "{}", proof.proof_value);
         }
     }
 

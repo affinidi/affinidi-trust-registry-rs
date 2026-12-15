@@ -121,7 +121,7 @@ Also give the new DID post-quantum keys, beside the Ed25519 (`#key-1`) and X2551
 
 The DID document's `DIDCommMessaging` service then accepts `didcomm/v2;env=pq-hybrid` ahead of `didcomm/v2`: it opts in to [hybrid post-quantum DIDComm](README.md#hybrid-post-quantum-didcomm). A peer whose own document opts in the same way (affinidi-messaging-mediator 0.61 and later, once given an ML-KEM key; agents on affinidi-messaging-sdk 0.54.3 and later) encrypts to the registry with X25519 and ML-KEM together: to `#key-5` (ML-KEM-1024) from affinidi-messaging-sdk 0.55.2, to `#key-4` (ML-KEM-768) before. Anyone else keeps using standard DIDComm v2.1.
 
-Replies follow the suite the request's proof names (read before the proof is checked; it only chooses how the requester's own reply is signed): an ML-DSA suite of any parameter set is answered with `#key-3` (ML-DSA-87, `mldsa87-jcs-2024`, an Affinidi suite that trust-tasks-proof verifies), any other (Ed25519, P-256, or unsigned) with `#key-1` (Ed25519), which requesters on every trust-tasks-proof release accept.
+Replies follow the suite the request's proof names (read before the proof is checked; it only chooses how the requester's own reply is signed): an ML-DSA suite of any parameter set is answered with `#key-3` (ML-DSA-87, `mldsa87-jcs-2024`), any other (Ed25519, P-256, or unsigned) with `#key-1` (Ed25519), which requesters on every trust-tasks-proof release accept.
 
 The private keys are kept in the profile in their Multikey form (`privateKeyMultibase`): ML-KEM has no JWK form.
 

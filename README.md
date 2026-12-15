@@ -1689,11 +1689,7 @@ exactly as before.
   `cryptosuite` of each proof it verifies (`Trust Task proof verified`). A
   `setup-trust-registry --post-quantum` profile holds ML-DSA-87 only, so it
   answers an ML-DSA-44 or ML-DSA-65 request with `mldsa87-jcs-2024`, which
-  trust-tasks-proof verifies. Its `proofValue` is base58btc (`z`), as
-  Affinidi's products expect today; the updated did:key and did:webvh specs
-  use base64url (`u`), and the registry, which signs through
-  trust-tasks-proof, moves to `u` when that does. Until then a requester that
-  knows only the W3C Quantum-Resistant Cryptosuites draft may not accept it.
+  trust-tasks-proof verifies.
 - An ML-KEM key without a classical key-agreement key beside it stops
   startup: the hybrid envelope needs both. A `did:peer` cannot hold one (it
   would be longer than DID resolvers accept), so the registry's DID must be a
