@@ -377,6 +377,8 @@ integrity, and authenticity.
 
 - Messages **MUST** use the `authcrypt` encryption envelope (e.g., `authcrypt(plaintext)`). The registry answers only the sender an authcrypt envelope proves. An anoncrypt or plaintext message is dropped unanswered, whatever its `from` header says, because nothing binds that header to the sender.
 
+- A registry whose DID document lists an ML-KEM-768 key under `keyAgreement` and accepts `didcomm/v2;env=pq-hybrid` also opens the hybrid post-quantum authcrypt envelope (`ECDH-1PU+MLKEM768+A256KW`). A sender whose own DID document opts in the same way **SHOULD** use it; it combines X25519 with ML-KEM-768, so recorded traffic stays confidential even if X25519 is later broken. The registry answers such a sender with the same envelope. Sender authentication still rests on the classical agreement. See [Hybrid post-quantum DIDComm](README.md#hybrid-post-quantum-didcomm).
+
 **Trust Registry Administration**
 
 - The Trust Registry **MUST** assign an appropriate ACL to the Administrator's DID.

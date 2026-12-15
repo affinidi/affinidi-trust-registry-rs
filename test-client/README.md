@@ -32,6 +32,12 @@ The test client requires the following environment variables:
 - `TRUST_REGISTRY_DID` - The DID of the Trust Registry to connect to.
 - `MEDIATOR_DID` - The DID of the mediator service to send messages.
 
+Optional:
+
+- `TEST_CLIENT_SIGNING_KEY` - The admin key that signs every Trust Task: its id or fragment (`key-3`, `#key-3`). Name an ML-DSA key for a post-quantum signature (ML-DSA-87 signs `mldsa87-jcs-2024`), for example the `#key-3` of an identity made with `setup-trust-registry --post-quantum`. Unset, the first Ed25519 or P-256 key signs, as before. A key the identity does not hold, or one that cannot sign, stops the client. In a `.env` file write `key-3`: an unquoted value starting with `#` is read as a comment.
+
+The client prints the key and suite it signs with, the envelope each reply arrived in (hybrid post-quantum, ML-KEM-768 + X25519, when both the client's and the registry's DID documents opt in, classical otherwise), and the suite and key of the reply's proof: the registry answers an ML-DSA-signed Trust Task with ML-DSA and any other with its classical key.
+
 The test-client loads the configuration in the following order:
 
 1. **Runtime environment variables** to parse the configuration.

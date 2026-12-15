@@ -12,7 +12,8 @@ publish = false
 affinidi-tdk.workspace = true
 trust-tasks-rs.workspace = true
 # The messaging SDK's trust-tasks line; see the workspace Cargo.toml.
-trust-tasks-proof.workspace = true
+# `ml-dsa`: Trust Tasks signed with an ML-DSA key (TEST_CLIENT_SIGNING_KEY).
+trust-tasks-proof = { workspace = true, features = ["ml-dsa"] }
 trust-tasks-didcomm.workspace = true
 
 anyhow.workspace = true

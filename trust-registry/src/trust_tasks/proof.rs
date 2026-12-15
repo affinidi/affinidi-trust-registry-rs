@@ -502,7 +502,18 @@ pub async fn verify_proof(
         e => RejectReason::ProofInvalid {
             reason: e.to_string(),
         },
-    })
+    })?;
+    // Which suites writers sign with (an ML-DSA one is post-quantum); the
+    // verification method is public, a DID URL.
+    if let Some(proof) = &doc.proof {
+        tracing::info!(
+            task = doc.type_uri.slug(),
+            cryptosuite = %proof.cryptosuite,
+            verification_method = %proof.verification_method,
+            "Trust Task proof verified"
+        );
+    }
+    Ok(())
 }
 
 /// Whether a verifier's `Other` reason says the proof could not be checked

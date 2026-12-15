@@ -5,9 +5,12 @@ use affinidi_tdk::{
 use serde_derive::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::didcomm::did_document::{TransportFlags, build_did_document_value, validate_public_url};
+use crate::didcomm::did_document::{
+    PQ_HYBRID_ACCEPT, TransportFlags, build_did_document_value, pq_hybrid_key, validate_public_url,
+};
+use crate::trust_tasks::reply::ReplySigner;
 
 use super::{
     Configs,
@@ -540,6 +543,19 @@ impl Configs for DidcommConfig {
             )
             .map_err(|e| format!("cannot build the DID document from the profile: {e}"))?
         };
+
+        if let Some(kid) = pq_hybrid_key(&did_document) {
+            info!(
+                key = %kid,
+                "the DID document opts in to hybrid post-quantum DIDComm \
+                 (ML-KEM-768 + X25519, accept {PQ_HYBRID_ACCEPT})"
+            );
+        }
+        if let Some(signer) =
+            ReplySigner::from_profile(&profile_config.did, &profile_config.secrets)
+        {
+            signer.log_keys();
+        }
 
         let retry_config = DidDocumentRetryConfig::from_env()?;
 

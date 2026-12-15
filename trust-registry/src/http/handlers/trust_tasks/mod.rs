@@ -114,7 +114,8 @@ where
     let transport = HttpsHandler::new(Some(my_vid), None);
     if let Err(consistency) = transport.resolve_parties(&doc) {
         let rejection = doc.reject_with(new_id(), RejectReason::from(consistency));
-        return error_response(tasks.seal_reply(rejection).await);
+        let answering = doc.proof.as_ref().map(|p| p.cryptosuite.as_str());
+        return error_response(tasks.seal_reply_answering(rejection, answering).await);
     }
 
     match tasks.handle(doc, None).await {

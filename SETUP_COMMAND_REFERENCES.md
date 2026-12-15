@@ -55,7 +55,7 @@ With `--mediator-did`, it writes `ENABLE_DIDCOMM=true` and `MEDIATOR_DID`, and n
 
 | Mode | Options | What happens |
 |------|---------|--------------|
-| New DID | `--did-method <peer\|web\|webvh\|scid>` (optionally `--profile <URI>` for where it is to live) | Generates a DID with an Ed25519 signing key (`#key-1`) and an X25519 key-agreement key (`#key-2`). |
+| New DID | `--did-method <peer\|web\|webvh\|scid>` (optionally `--profile <URI>` for where it is to live) | Generates a DID with an Ed25519 signing key (`#key-1`) and an X25519 key-agreement key (`#key-2`), plus an ML-DSA-87 key (`#key-3`) and an ML-KEM-768 key (`#key-4`) with [`--post-quantum`](#--post-quantum). |
 | Existing DID | `--tr-did <DID> --tr-did-secret-file <PATH>` | Uses the given DID and secrets. Both options are required together. |
 | Existing profile | `--profile <URI>` without `--did-method` | Loads the profile from the location, checks it parses and that its keys can be published, and points `PROFILE_CONFIG` at it. No key is generated. |
 
@@ -111,7 +111,22 @@ URL the DID is derived from and its document hosted under. Give the base URL, no
 
 Do not list the `did:scid:vh:1` form of a new did:webvh in its `alsoKnownAs`. Listed by default, so peers can recognise the Trust Registry under either form. Not allowed with `--did-method scid`, whose identity is that form.
 
-The DID document written for `web`, `webvh` and `scid` comes from the same builder the registry uses at runtime: one `Multikey` verification method per key under the key's own id, the Ed25519 key under `authentication` and `assertionMethod`, the X25519 key under `keyAgreement`, and the service entries the registry's `ENABLE_*` flags and `TR_PUBLIC_URL` call for (read from the environment of the setup run; DIDComm is always on here).
+#### `--post-quantum`
+
+Also give the new DID post-quantum keys, beside the Ed25519 (`#key-1`) and X25519 (`#key-2`) pair:
+
+- `#key-3`: ML-DSA-87 (FIPS 204), a signing key, under `authentication` and `assertionMethod`;
+- `#key-4`: ML-KEM-768 (FIPS 203), a key-agreement key, under `keyAgreement` after the X25519 key.
+
+The DID document's `DIDCommMessaging` service then accepts `didcomm/v2;env=pq-hybrid` ahead of `didcomm/v2`: it opts in to [hybrid post-quantum DIDComm](README.md#hybrid-post-quantum-didcomm). A peer whose own document opts in the same way (affinidi-messaging-mediator 0.61 and later, once given an ML-KEM-768 key; agents on affinidi-messaging-sdk 0.54.3 and later) encrypts to the registry with X25519 and ML-KEM-768 together; anyone else keeps using standard DIDComm v2.1.
+
+Replies follow the request's signature: a Trust Task signed with ML-DSA is answered with `#key-3` (ML-DSA-87), any other (Ed25519, P-256, or unsigned) with `#key-1` (Ed25519), which requesters on every trust-tasks-proof release accept.
+
+The private keys are kept in the profile in their Multikey form (`privateKeyMultibase`): ML-KEM has no JWK form.
+
+**Requires:** `--did-method` `web`, `webvh` or `scid`. A did:peer carries its keys in the DID itself, and with an ML-KEM-768 key it is longer than DID resolvers accept (1000 bytes), so `--did-method peer --post-quantum` is refused.
+
+The DID document written for `web`, `webvh` and `scid` comes from the same builder the registry uses at runtime: one `Multikey` verification method per key under the key's own id, the Ed25519 (and ML-DSA) key under `authentication` and `assertionMethod`, the X25519 (and ML-KEM) key under `keyAgreement`, and the service entries the registry's `ENABLE_*` flags and `TR_PUBLIC_URL` call for (read from the environment of the setup run; DIDComm is always on here).
 
 ### Profile Location
 

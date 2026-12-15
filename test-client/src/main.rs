@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::{
     admin_operations::{
-        CommonCrudInput, RecordInput, Reply, await_reply, create_record, delete_record,
+        CommonCrudInput, RecordInput, Reply, TaskSigner, await_reply, create_record, delete_record,
         list_records, read_record, update_record,
     },
     service_configs::{ADMIN_ALIAS, UserConfig, load_user_config},
@@ -169,6 +169,30 @@ async fn main() -> Result<()> {
             )
         })?;
 
+    // TEST_CLIENT_SIGNING_KEY: the admin key that signs every Trust Task (an
+    // ML-DSA key for a post-quantum signature); unset, its first Ed25519 or
+    // P-256 key. A key it does not hold, or one that cannot sign, stops here.
+    let named_key = std::env::var("TEST_CLIENT_SIGNING_KEY").ok();
+    if named_key
+        .as_deref()
+        .is_some_and(|key| key.trim().is_empty())
+    {
+        println!(
+            "\nwarning: TEST_CLIENT_SIGNING_KEY is set but empty, so the first Ed25519 or P-256 \
+             key signs. In a .env file an unquoted value starting with # is a comment: write \
+             key-3, not #key-3."
+        );
+    }
+    let signer = Arc::new(
+        TaskSigner::choose(&did, &did_config.secrets, named_key.as_deref())
+            .map_err(|err| anyhow!(err))?,
+    );
+    println!(
+        "\nTrust Tasks are signed with {} ({})",
+        signer.verification_method(),
+        signer.suite()
+    );
+
     let profile = TDKProfile::new(
         &did_config.alias,
         &did,
@@ -200,7 +224,7 @@ async fn main() -> Result<()> {
         atm: Arc::clone(&atm),
         profile: Arc::clone(&profile),
         trust_registry_did: trust_registry_did.clone(),
-        secrets: did_config.secrets.clone(),
+        signer: Arc::clone(&signer),
         record: RecordInput {
             entity_id: entity_id.to_string(),
             authority_id: did.clone(),
