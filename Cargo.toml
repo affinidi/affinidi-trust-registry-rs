@@ -73,7 +73,7 @@ trust-tasks-build = "0.4.0"
 # `affinidi_time::Rfc3339Timestamp`). Its verifier admits `mldsa44-*` in both
 # encodings (`u` and `z`), and its `CachedDidResolver` maps ML-DSA keys
 # (`ml-dsa` feature).
-trust-tasks-proof = "0.48.0"
+trust-tasks-proof = "0.48.1"
 vti-secrets = { version = "0.59.0", default-features = false }
 fjall = "3.1.13"
 vta-sdk = { version = "0.110.0", default-features = false }
