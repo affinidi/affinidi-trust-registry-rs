@@ -3358,11 +3358,12 @@ mod tests {
         .with_capabilities(f.capabilities.clone())
         .with_reply_signer(signer);
 
+        // did:key:u…#vm, the did:key form for ML-DSA (w3c-ccg/did-key-spec#78).
         let throwaway = Secret::generate_ml_dsa_87(None, Some(&[5; 32]));
-        let public = throwaway.get_public_keymultibase().expect("multikey");
+        let public = throwaway.get_public_multikey().expect("multikey");
         let ml_dsa_writer = format!("did:key:{public}");
         let mut ml_dsa = throwaway;
-        ml_dsa.id = format!("{ml_dsa_writer}#{public}");
+        ml_dsa.id = format!("{ml_dsa_writer}#vm");
         let (ed25519, ed25519_writer) = did_key(1);
 
         for (key, writer, suite, expected_suite, expected_key) in [
