@@ -9,44 +9,138 @@ name: Backport
 # CHANGELOG.md is expected (main's `## Unreleased` is not on the branch): drop
 # the hunk; the patch's changelog is generated from commit subjects.
 #
-# pull_request_target, so it runs with this repository's token even for a PR
-# from a fork. It checks out no PR code to run: the action only cherry-picks
-# the commits a maintainer already merged. The PR is opened with the
-# release-bot GitHub App's token because one opened with GITHUB_TOKEN triggers
-# no workflows, and the backport needs CI; besides, the enterprise does not
-# allow GITHUB_TOKEN to open pull requests (RELEASES.md).
+# Triggers. This used `pull_request_target`, which GitHub blocks on public
+# repositories by default since 2026-12-02, so every run ended in
+# startup_failure (see
+# https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target).
+# Instead:
+#   * push to main: `find` looks up the PR the merge commit came from and
+#     backports it if it carries a backport label.
+#   * pull_request `labeled`: a label added after the merge. That job holds no
+#     secrets and checks out nothing; it only starts this workflow on main
+#     through workflow_dispatch, which GITHUB_TOKEN may do. On a PR from a
+#     fork its token is read-only: the job fails with the command to run.
+#   * workflow_dispatch with `pr`: that hand-run, from main. Also for a PR
+#     merged before this workflow: a late label on it runs the old one.
+# Keep this file named backport.yml: the relay starts it by name. Each run
+# backports every backport label on the PR; a branch that already has the
+# fix, or an open backport PR, is skipped.
+#
+# The release-bot secrets (the `release` environment) are only ever used in a
+# run on main, on commits a maintainer already merged. No pull request code is
+# checked out or run. The PR is opened with the release-bot GitHub App's token
+# because one opened with GITHUB_TOKEN triggers no workflows, and the backport
+# needs CI; besides, the enterprise does not allow GITHUB_TOKEN to open pull
+# requests (RELEASES.md).
 on:
-  pull_request_target:
-    types: [closed, labeled]
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the merged PR to backport (its `backport release/X.Y` labels choose the branches)
+        required: true
+        type: number
 
 permissions:
   contents: read
 
 jobs:
+  # A label added to an already-merged PR: hand over to a run on main.
+  relay-label:
+    name: Relay a backport label added after the merge
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.label.name, 'backport release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write  # start this workflow on main (gh workflow run)
+    steps:
+      - name: Start the backport on main
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh workflow run backport.yml --ref main -f pr="$PR"
+      - name: A fork's PR is started by hand
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          echo "::error::This run cannot start a backport for a fork's PR. Someone with write access runs Actions → Backport → Run workflow (from main, pr=$PR), or: gh workflow run backport.yml --ref main -f pr=$PR"
+          exit 1
+
+  # Which merged PR this run is about, and whether it asks for a backport. The
+  # `backport` job enters the `release` environment and mints a bot token, so
+  # it must not run for every merge.
+  find:
+    name: Find the merged PR
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read  # the merged PR and its labels
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+    steps:
+      - id: find
+        uses: affinidi/pipeline-rust/.github/actions/release-backport-find@b09c5a3a8327b6efd192cfefc05a598d4e176312 # main, 2026-12-15
+        with:
+          pr: ${{ inputs.pr }}
+
   backport:
     name: Backport
-    # The release-bot app's secrets live in the `release` environment (as they
-    # did for pipeline-rust's release job), not at repository level. Its branch
-    # policy admits `main` and `release/*`, and it has no required reviewers.
+    needs: find
+    if: needs.find.outputs.pr != ''
+    # One run at a time per PR, so a push and a relayed label never push to the
+    # same backport branch together.
+    concurrency:
+      group: backport-${{ needs.find.outputs.pr }}
+      cancel-in-progress: false
+    # The release-bot app's secrets live in the `release` environment, not at
+    # repository level. Its branch policy admits `main` and `release/*`, and it
+    # has no required reviewers.
     environment: release
-    if: >-
-      github.event.pull_request.merged == true &&
-      (github.event.action == 'closed' || startsWith(github.event.label.name, 'backport '))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+      pull-requests: read  # re-check the PR before the bot token is minted
     steps:
+      # find already checked this, but this job holds the release bot's token,
+      # so it re-checks for itself: a PR merged into main that carries a
+      # backport label.
+      - name: Check the PR before using the release bot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ needs.find.outputs.pr }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo "::error::find gave no PR number"; exit 1; }
+          ok=$(gh pr view "$PR" --json mergedAt,baseRefName,labels --jq \
+            '.mergedAt != null and .baseRefName == "main" and
+             ([.labels[].name | select(test("^backport release/[0-9]+\\.[0-9]+$"))] | length > 0)')
+          [ "$ok" = true ] || { echo "::error::#$PR is not a PR merged into main with a backport label"; exit 1; }
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: app-token
         with:
           app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-      - uses: affinidi/pipeline-rust/.github/actions/release-backport@ac0853ca6d1b4bdbe3a472c82161296de6130755 # main, 2026-11-28
+          permission-contents: write  # push the backport branch
+          permission-pull-requests: write  # open the backport PR
+      - uses: affinidi/pipeline-rust/.github/actions/release-backport@b09c5a3a8327b6efd192cfefc05a598d4e176312 # main, 2026-12-15
         with:
           token: ${{ steps.app-token.outputs.token }}
+          source-pr-number: ${{ needs.find.outputs.pr }}
           pull-description: |-
             Backport of #${pull_number} to `${target_branch}`.
 
