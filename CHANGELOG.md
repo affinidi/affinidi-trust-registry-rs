@@ -386,6 +386,8 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Changed
 
+- **Test mediator 0.66** (`test-trust-registry`): the first mediator on didwebvh-rs
+  0.11, so the test graph no longer carries didwebvh-rs 0.10 beside 0.11.
 - **didwebvh-rs 0.11, vta-sdk 0.111 and vti-secrets 0.60.** The VTI release
   built on didwebvh-rs 0.11 moves together with it. A did:webvh log whose
   `parameters.method` is unknown is now refused (it was read as
