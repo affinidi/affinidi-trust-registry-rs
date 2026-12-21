@@ -65,8 +65,6 @@ async fn load_profile_from_secret_store(
 /// Where the profile bundle came from, for error messages.
 #[derive(Debug, Clone, Copy)]
 enum ProfileSource {
-    #[cfg(feature = "vta")]
-    Vta,
     #[cfg(feature = "secrets")]
     SecretStore,
     ProfileConfig,
@@ -75,8 +73,6 @@ enum ProfileSource {
 impl fmt::Display for ProfileSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(feature = "vta")]
-            Self::Vta => write!(f, "the profile built from the VTA (TR_VTA_CREDENTIAL)"),
             #[cfg(feature = "secrets")]
             Self::SecretStore => write!(f, "the profile bundle in the secret store (TR_SECRETS_*)"),
             Self::ProfileConfig => write!(f, "PROFILE_CONFIG"),
@@ -84,27 +80,31 @@ impl fmt::Display for ProfileSource {
     }
 }
 
-/// The registry's identity bundle and where it came from. Precedence: a
+/// The registry's identity and where it came from. Precedence: a
 /// configured VTA (remote key custody), then a configured secret-store backend,
 /// then the `PROFILE_CONFIG` loader URI.
-async fn load_profile_bundle(
+async fn load_profile(
     #[cfg(feature = "vta")] vta: Option<&super::vta::VtaConfig>,
     #[cfg(feature = "secrets")] secrets: &SecretStoreSettings,
-) -> Result<(String, ProfileSource), String> {
+) -> Result<ProfileConfig, String> {
     #[cfg(feature = "vta")]
     if let Some(vta) = vta {
         let cache =
             super::vta::VtaSecretCache::new(secrets.config.clone(), secrets.data_dir.clone());
-        let bundle = super::vta::startup_profile_json(vta, &cache).await?;
-        return Ok((bundle, ProfileSource::Vta));
+        return super::vta::startup_profile(vta, &cache).await;
     }
     #[cfg(feature = "secrets")]
     if let Some(bundle) = load_profile_from_secret_store(secrets).await? {
-        return Ok((bundle, ProfileSource::SecretStore));
+        return parse_profile(&bundle, ProfileSource::SecretStore);
     }
     let profile_configs_uri = didcomm_required_env("PROFILE_CONFIG")?;
     let bundle = load_setting("PROFILE_CONFIG", &profile_configs_uri).await?;
-    Ok((bundle, ProfileSource::ProfileConfig))
+    parse_profile(&bundle, ProfileSource::ProfileConfig)
+}
+
+fn parse_profile(bundle: &str, source: ProfileSource) -> Result<ProfileConfig, String> {
+    parse_profile_from_secrets_str(bundle)
+        .map_err(|e| format!("{source} is not a valid profile bundle: {e}"))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,15 +502,13 @@ impl Configs for DidcommConfig {
             .await?
             .map(std::sync::Arc::new);
 
-        let (profile_configs_str, profile_source) = load_profile_bundle(
+        let profile_config = load_profile(
             #[cfg(feature = "vta")]
             vta.as_deref(),
             #[cfg(feature = "secrets")]
             &secret_store,
         )
         .await?;
-        let profile_config = parse_profile_from_secrets_str(&profile_configs_str)
-            .map_err(|e| format!("{profile_source} is not a valid profile bundle: {e}"))?;
 
         // Externally reachable base URL for the REST/TRQP surface. Absent =>
         // no `TRQPRest` service entry, so the registry never advertises a

@@ -18,8 +18,26 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ## Unreleased
 
+### Fixed
+
+- **A VTA-managed identity with post-quantum keys loads** (`vta` feature). One
+  hybrid TSP (`mlkem768x25519`), ML-KEM-1024 or ML-DSA key in the VTA's bundle
+  used to make the registry refuse the whole identity at startup. All are now
+  loaded, each by its declared key type: the hybrid TSP and ML-KEM keys open
+  what peers seal to them, and the ML-DSA key signs replies to ML-DSA-signed
+  requests. The DID document the registry builds itself does not list the
+  hybrid TSP key; the VTA-published one does.
+
 ### Breaking
 
+- `trust-registry`: `configs::vta::startup_profile_json` is replaced by
+  `startup_profile`, which returns a `ProfileConfig`. A hybrid TSP key has no
+  serialised private form, so a profile passed on as JSON lost it.
+- **Dependencies in the public API moved**: affinidi-tdk 0.61,
+  affinidi-messaging-sdk 0.59, trust-tasks-rs 0.48 and its bindings, vta-sdk
+  0.117, vti-secrets 0.66. A Trust Task's `proof` may now be a proof set: a
+  write is accepted only when every member is by the issuer, has the
+  `authentication` purpose, and verifies.
 - **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono
   unmaintained; affinidi/affinidi-tdk-rs#1176). Instants in the public API
   are `std::time::SystemTime`, spans `std::time::Duration`, and the clock is

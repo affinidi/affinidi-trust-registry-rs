@@ -54,6 +54,20 @@ pub struct ReplySigner {
     post_quantum: Vec<SigningKey>,
 }
 
+/// The suite of `doc`'s proof, which picks the key that signs the reply.
+///
+/// Of a proof set, an ML-DSA member's when it has one: the requester signs
+/// with ML-DSA, so it can verify it.
+pub(crate) fn requested_suite<P>(doc: &TrustTask<P>) -> Option<&str> {
+    let suites = || doc.proof.iter().flatten().map(|p| p.cryptosuite.as_str());
+    suites()
+        .find(|suite| suite.starts_with(ML_DSA_SUITE_PREFIX))
+        .or_else(|| suites().next())
+}
+
+/// What the name of every ML-DSA cryptosuite starts with.
+const ML_DSA_SUITE_PREFIX: &str = "mldsa";
+
 /// One key a reply can be signed with, and the suite it signs.
 #[derive(Clone)]
 struct SigningKey {
@@ -229,7 +243,7 @@ impl ReplySigner {
     /// claims an ML-DSA suite it cannot verify refuses only its own reply.
     fn key_answering(&self, request_cryptosuite: Option<&str>) -> &SigningKey {
         match request_cryptosuite {
-            Some(suite) if suite.starts_with("mldsa") => self
+            Some(suite) if suite.starts_with(ML_DSA_SUITE_PREFIX) => self
                 .post_quantum
                 .iter()
                 .find(|k| k.suite.to_string() == suite)
@@ -321,6 +335,7 @@ mod tests {
             let signed = signer.sign(&doc).await.expect("signed");
 
             let proof = signed.proof.as_ref().expect("a proof");
+            let proof = proof.as_single().expect("one proof");
             assert_eq!(proof.cryptosuite, suite);
             assert!(proof.proof_value.starts_with(base), "{suite}");
 
@@ -504,6 +519,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{request:?}: {e}"));
             let proof = signed.proof.as_ref().expect("a proof");
+            let proof = proof.as_single().expect("one proof");
             assert_eq!(proof.cryptosuite, suite);
             assert_eq!(proof.verification_method, format!("{did}#{key}"));
             assert_eq!(proof.proof_purpose, WRITE_PROOF_PURPOSE);

@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::SharedData;
 use crate::http::error::AppError;
 use crate::storage::repository::TrustRecordRepository;
+use crate::trust_tasks::reply::requested_suite;
 
 fn new_id() -> String {
     Uuid::new_v4().to_string()
@@ -114,7 +115,7 @@ where
     let transport = HttpsHandler::new(Some(my_vid), None);
     if let Err(consistency) = transport.resolve_parties(&doc) {
         let rejection = doc.reject_with(new_id(), RejectReason::from(consistency));
-        let answering = doc.proof.as_ref().map(|p| p.cryptosuite.as_str());
+        let answering = requested_suite(&doc);
         return error_response(tasks.seal_reply_answering(rejection, answering).await);
     }
 

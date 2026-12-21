@@ -78,7 +78,7 @@ use crate::trust_tasks::descriptor::{
     is_reserved,
 };
 use crate::trust_tasks::proof::{WRITE_PROOF_PURPOSE, verify_proof};
-use crate::trust_tasks::reply::ReplySigner;
+use crate::trust_tasks::reply::{ReplySigner, requested_suite};
 use crate::trust_tasks::router::new_id;
 use crate::trust_tasks::{RegistryDispatcher, handle_document};
 
@@ -614,7 +614,7 @@ impl TaskHandler {
         if !self.is_write(doc.type_uri.slug()) {
             return Ok(());
         }
-        let Some(proof) = doc.proof.as_ref() else {
+        let Some(proofs) = doc.proof.as_ref().filter(|proofs| !proofs.is_empty()) else {
             return Err(RejectReason::ProofRequired);
         };
         let Some(sender_did) = sender_did else {
@@ -637,24 +637,28 @@ impl TaskHandler {
                 },
             ));
         }
-        let vm = proof.verification_method.as_str();
-        let vm_did = vm.split_once('#').map_or(vm, |(did, _)| did);
-        // Exact (Trust Tasks SPEC §4.8): a did:scid producer writes its issuer
-        // and its method in the same form (VTI-KEY-163).
-        if vm_did != issuer {
-            return Err(RejectReason::ProofInvalid {
-                reason: format!(
-                    "the proof's verification method belongs to {vm_did}, not the issuer {issuer}"
-                ),
-            });
-        }
-        if proof.proof_purpose != WRITE_PROOF_PURPOSE {
-            return Err(RejectReason::ProofInvalid {
-                reason: format!(
-                    "a write's proof must have proofPurpose {WRITE_PROOF_PURPOSE}, not {}",
-                    proof.proof_purpose
-                ),
-            });
+        // Every member of a proof set (Trust Tasks SPEC §4.7.4), never just one.
+        for proof in proofs {
+            let vm = proof.verification_method.as_str();
+            let vm_did = vm.split_once('#').map_or(vm, |(did, _)| did);
+            // Exact (Trust Tasks SPEC §4.8): a did:scid producer writes its
+            // issuer and its method in the same form (VTI-KEY-163).
+            if vm_did != issuer {
+                return Err(RejectReason::ProofInvalid {
+                    reason: format!(
+                        "the proof's verification method belongs to {vm_did}, not the issuer \
+                         {issuer}"
+                    ),
+                });
+            }
+            if proof.proof_purpose != WRITE_PROOF_PURPOSE {
+                return Err(RejectReason::ProofInvalid {
+                    reason: format!(
+                        "a write's proof must have proofPurpose {WRITE_PROOF_PURPOSE}, not {}",
+                        proof.proof_purpose
+                    ),
+                });
+            }
         }
         if !self.admin_dids.iter().any(|d| same_reference(d, issuer)) {
             return Err(RejectReason::PermissionDenied {
@@ -940,7 +944,7 @@ impl TaskHandler {
         doc: TrustTask<Value>,
         sender_did: Option<&str>,
     ) -> Result<TrustTask<Value>, ErrorResponse> {
-        let request_cryptosuite = doc.proof.as_ref().map(|p| p.cryptosuite.clone());
+        let request_cryptosuite = requested_suite(&doc).map(str::to_string);
         let answering = request_cryptosuite.as_deref();
         match self.handle_unsealed(doc, sender_did).await {
             Ok(response) => Ok(self.seal_reply_answering(response, answering).await),
@@ -1078,7 +1082,9 @@ impl TaskHandler {
             return Err(doc.reject_with(new_id(), reason));
         }
         progress.proven_issuer = doc.issuer.clone();
-        progress.proof = doc.proof.as_ref().map(|proof| {
+        // Of a proof set, the first member: all are the issuer's and verified,
+        // and `verify_proof` logs each.
+        progress.proof = doc.proof.iter().flatten().next().map(|proof| {
             (
                 proof.verification_method.clone(),
                 proof.created.system_time(),
@@ -1540,7 +1546,7 @@ mod tests {
         let f = fixture(vec![did.clone()]).await;
         let doc = signed(unsigned(Some(&did), put_payload(&did)), &key).await;
         let digest = trust_tasks_rs::document_digest(&doc).unwrap().to_string();
-        let proof = doc.proof.clone().expect("signed");
+        let proof = only_proof(&doc).clone();
 
         f.handler
             .handle(doc, Some(&did))
@@ -2703,6 +2709,67 @@ mod tests {
         assert!(!stored(&f.repo, &did).await);
     }
 
+    /// `doc`'s proof, which must be a single one.
+    fn only_proof<P>(doc: &TrustTask<P>) -> &trust_tasks_rs::Proof {
+        let proof = doc.proof.as_ref().expect("signed");
+        proof.as_single().expect("one proof")
+    }
+
+    fn only_proof_mut(doc: &mut TrustTask<Value>) -> &mut trust_tasks_rs::Proof {
+        let mut proofs = doc.proof.as_mut().expect("signed").iter_mut();
+        proofs.next().expect("one proof")
+    }
+
+    /// `doc` carrying the proofs of `signed`, as a proof set.
+    fn with_proof_set(doc: &TrustTask<Value>, signed: &[&TrustTask<Value>]) -> TrustTask<Value> {
+        let proofs: Vec<_> = signed.iter().map(|doc| only_proof(doc).clone()).collect();
+        let mut doc = doc.clone();
+        doc.proof = Some(proofs.try_into().expect("not empty"));
+        doc
+    }
+
+    /// A write may carry a proof set; each member must be the issuer's own,
+    /// for the write purpose, and verify (Trust Tasks SPEC §4.7.4). A bad
+    /// member is refused wherever it stands.
+    #[tokio::test]
+    async fn every_member_of_a_writes_proof_set_is_checked() {
+        let (key, did) = did_key(41);
+        let (other_key, other) = did_key(42);
+        let f = fixture(vec![did.clone()]).await;
+        let good = signed(unsigned(Some(&did), put_payload(&did)), &key).await;
+
+        // A proof by another party's key.
+        let foreign = signed(unsigned(Some(&other), put_payload(&did)), &other_key).await;
+        let mut other_purpose = good.clone();
+        only_proof_mut(&mut other_purpose).proof_purpose = "assertionMethod".to_string();
+        for bad in [&foreign, &other_purpose] {
+            for set in [[&good, bad], [bad, &good]] {
+                assert!(matches!(
+                    f.handler
+                        .authorize_write(&with_proof_set(&good, &set), Some(&did)),
+                    Err(RejectReason::ProofInvalid { .. })
+                ));
+            }
+        }
+
+        // The issuer's own method, but a signature that does not verify.
+        let mut forged = good.clone();
+        only_proof_mut(&mut forged).proof_value = only_proof(&foreign).proof_value.clone();
+        let err = f
+            .handler
+            .handle(with_proof_set(&good, &[&good, &forged]), Some(&did))
+            .await
+            .expect_err("one member does not verify");
+        assert_eq!(code(&err), "proofInvalid");
+        assert!(!stored(&f.repo, &did).await);
+
+        f.handler
+            .handle(with_proof_set(&good, &[&good, &good]), Some(&did))
+            .await
+            .expect("every member verifies");
+        assert!(stored(&f.repo, &did).await);
+    }
+
     /// A did:scid admin may present its DID with the `?src=` locator it is
     /// resolved through, while the transport authenticates the bare DID: both
     /// name the same identity (VTI-KEY-160, VTI-KEY-163). The proof's method is
@@ -2715,17 +2782,13 @@ mod tests {
         let f = fixture(vec![bare.to_string()]).await;
         let mut doc = signed(unsigned(Some(&did), put_payload(&did)), &key).await;
         doc.issuer = Some(located.to_string());
-        doc.proof.as_mut().expect("signed").verification_method = format!("{located}#key-1");
+        only_proof_mut(&mut doc).verification_method = format!("{located}#key-1");
 
         assert!(f.handler.authorize_write(&doc, Some(bare)).is_ok());
         assert!(f.handler.authorize_write(&doc, Some(located)).is_ok());
         // A method written in another form than the issuer is not bound to it.
         let mut other_form = doc.clone();
-        other_form
-            .proof
-            .as_mut()
-            .expect("signed")
-            .verification_method = format!("{bare}#key-1");
+        only_proof_mut(&mut other_form).verification_method = format!("{bare}#key-1");
         assert!(matches!(
             f.handler.authorize_write(&other_form, Some(bare)),
             Err(RejectReason::ProofInvalid { .. })
@@ -3262,7 +3325,7 @@ mod tests {
             serde_json::from_value(serde_json::to_value(reply).expect("serialise"))
                 .expect("reparse");
         assert_eq!(reply.issuer.as_deref(), Some(registry));
-        let proof = reply.proof.as_ref().expect("the reply carries a proof");
+        let proof = only_proof(&reply);
         assert_eq!(proof.proof_purpose, WRITE_PROOF_PURPOSE);
         assert_eq!(
             proof.verification_method.split('#').next(),
@@ -3394,16 +3457,13 @@ mod tests {
                     .with_cryptosuite(suite),
             )
             .await;
-            assert_eq!(
-                doc.proof.as_ref().expect("signed").cryptosuite,
-                expected_suite
-            );
+            assert_eq!(only_proof(&doc).cryptosuite, expected_suite);
 
             let err = handler
                 .handle(doc, Some(writer))
                 .await
                 .expect_err("not on the admin list");
-            let proof = err.proof.as_ref().expect("the refusal is signed");
+            let proof = only_proof(&err);
             assert_eq!(proof.cryptosuite, expected_suite, "{expected_suite}");
             assert_eq!(
                 proof.verification_method,
@@ -3414,7 +3474,7 @@ mod tests {
         let mut doc = read_doc();
         doc.recipient = Some(registry.to_string());
         let response = handler.handle(doc, None).await.expect("a read is answered");
-        let proof = response.proof.as_ref().expect("the answer is signed");
+        let proof = only_proof(&response);
         assert_eq!(proof.cryptosuite, "eddsa-jcs-2022");
         assert_eq!(proof.verification_method, format!("{registry}#key-1"));
     }
