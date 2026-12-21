@@ -61,6 +61,24 @@ pub fn key_purpose(key_type: KeyType) -> Option<KeyPurpose> {
     }
 }
 
+/// Whether the documents built here list `secret`.
+///
+/// Not a hybrid TSP key (MLKEM768-X25519): a sender uses one only when the
+/// `TSPTransport` service names it as its `encryptionKey`, which these
+/// documents do not. It comes from a VTA, whose own DID document publishes it;
+/// peers reading this one seal to the X25519 key, which the registry opens too.
+fn is_publishable_here(did: &str, secret: &Secret) -> bool {
+    let publishable = secret.get_key_type() != KeyType::MlKem768X25519;
+    if !publishable {
+        tracing::info!(
+            key = %secret.id,
+            "the hybrid TSP key of {did} is loaded but not listed in the DID document the \
+             registry builds; its VTA-published document lists it"
+        );
+    }
+    publishable
+}
+
 /// Whether `key_type` is an ML-KEM key: the post-quantum half of the hybrid
 /// envelope, never a key-agreement key on its own.
 fn is_ml_kem(key_type: KeyType) -> bool {
@@ -144,6 +162,7 @@ fn build_methods(
 ) -> Result<Vec<(Value, KeyPurpose, KeyType)>, String> {
     let methods = secrets
         .iter()
+        .filter(|secret| is_publishable_here(did, secret))
         .map(|secret| {
             let id = verification_method_id(did, secret)?;
             let key_type = secret.get_key_type();

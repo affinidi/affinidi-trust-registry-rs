@@ -47,15 +47,16 @@
 use std::path::{Path, PathBuf};
 
 use affinidi_did_common::scid::strip_scid_src;
-use serde_json::json;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use tracing::warn;
 use vta_sdk::credentials::CredentialBundle;
-use vta_sdk::did_key::secrets_from_bundle;
+use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{SecretCache, VtaServiceConfig, startup};
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
 
+use super::ProfileConfig;
 use super::loaders::{environment::non_empty_env, load_setting};
 use super::secret_store;
 
@@ -236,18 +237,44 @@ impl SecretCache for VtaSecretCache {
     }
 }
 
-/// Authenticate to the configured VTA and pull the Trust Registry's identity,
-/// returning it as a `PROFILE_CONFIG`-shaped JSON string (`{alias, did,
-/// secrets}`) so it flows through the same parsing path as the other sources.
+/// Every key in a VTA bundle, decoded by the key type it declares.
+///
+/// `vta_sdk::did_key::secrets_from_bundle` leaves out the ML-DSA keys, which
+/// are no use to a messaging session; the registry signs its replies to
+/// ML-DSA-signed requests with them
+/// ([`ReplySigner`](crate::trust_tasks::reply::ReplySigner)), so it loads each
+/// entry itself. One key that does not decode refuses the bundle, naming the
+/// key: starting without it would leave the registry unable to open messages
+/// sealed to a key its DID publishes.
+fn bundle_secrets(bundle: &DidSecretsBundle) -> Result<Vec<Secret>, String> {
+    bundle
+        .secrets
+        .iter()
+        .map(|entry| {
+            secret_from_entry(entry).map_err(|e| {
+                format!(
+                    "failed to decode key {} of the VTA secrets bundle: {e}",
+                    entry.key_id
+                )
+            })
+        })
+        .collect()
+}
+
+/// Authenticate to the configured VTA and pull the Trust Registry's identity.
+///
+/// The keys are handed over as loaded, never through JSON: a hybrid TSP key
+/// (MLKEM768-X25519) has no private-key encoding, so a serialised profile
+/// would carry it empty and not load back.
 ///
 /// `cache` is the offline cache, built from the secret-store settings loaded
 /// with the rest of the configuration. Propagates an error when neither the
 /// live fetch nor the offline cache yields a bundle — the caller must not
 /// silently fall back to a different identity.
-pub async fn startup_profile_json(
+pub async fn startup_profile(
     vta: &VtaConfig,
     cache: &VtaSecretCache,
-) -> Result<String, String> {
+) -> Result<ProfileConfig, String> {
     if let Err(e) = cache.check() {
         warn!(
             "VTA offline cache unavailable, so the registry cannot start while the VTA is \
@@ -258,15 +285,11 @@ pub async fn startup_profile_json(
         .await
         .map_err(|e| format!("VTA startup failed: {e}"))?;
 
-    let secrets = secrets_from_bundle(&result.bundle)
-        .map_err(|e| format!("failed to decode VTA secrets bundle: {e}"))?;
-
-    let profile = json!({
-        "alias": vta.alias,
-        "did": result.did,
-        "secrets": secrets,
-    });
-    Ok(profile.to_string())
+    Ok(ProfileConfig {
+        secrets: bundle_secrets(&result.bundle)?,
+        alias: vta.alias.clone(),
+        did: result.did,
+    })
 }
 
 /// Why a rotation did not happen.
@@ -353,6 +376,9 @@ pub async fn rotate_did(
     let body = RotateDidWebvhKeysBody {
         pre_rotation_count,
         label,
+        // A VTA that refuses to rotate keys a service outside it holds is
+        // protecting this registry; the operator overrides that at the VTA.
+        acknowledge_holder_break: None,
     };
     let result = client
         .rotate_did_webvh_keys_by_did(&webvh_did, body)
@@ -426,6 +452,8 @@ async fn webvh_log_did(did: &str) -> Result<String, RotateError> {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
+    use crate::trust_tasks::reply::ReplySigner;
+    use affinidi_tdk::secrets_resolver::secrets::KeyType;
     use serial_test::serial;
 
     fn clear_vta_env() {
@@ -539,6 +567,103 @@ mod tests {
         cfg.backend = Some(SecretBackend::Plaintext);
         cfg.allow_plaintext = true;
         cfg
+    }
+
+    /// One entry of a bundle, as the VTA writes it.
+    fn entry(id: &str, key_type: &str, key: String) -> serde_json::Value {
+        serde_json::json!({
+            "key_id": format!("did:webvh:QmTr:example.com#{id}"),
+            "key_type": key_type,
+            "private_key_multibase": key,
+        })
+    }
+
+    fn exported(secret: &Secret) -> String {
+        secret.get_private_keymultibase().expect("exportable")
+    }
+
+    fn bundle_of(entries: Vec<serde_json::Value>) -> DidSecretsBundle {
+        serde_json::from_value(serde_json::json!({
+            "did": "did:webvh:QmTr:example.com",
+            "secrets": entries,
+        }))
+        .expect("a bundle")
+    }
+
+    /// An `mlkem768x25519` seed: 32 bytes, base64url, no multicodec
+    /// (`keys/_shared/0.5` §10.4).
+    fn hybrid_tsp_seed(seed: [u8; 32]) -> String {
+        multibase::encode(multibase::Base::Base64Url, seed)
+    }
+
+    /// A post-quantum identity loads whole: the hybrid TSP and DIDComm keys
+    /// that open what peers seal, and the ML-DSA key that signs replies.
+    #[test]
+    fn every_key_of_a_post_quantum_bundle_loads() {
+        let ed25519 = Secret::generate_ed25519(None, Some(&[1; 32]));
+        let x25519 = Secret::generate_x25519(None, Some(&[2; 32])).expect("x25519");
+        let ml_dsa = Secret::generate_ml_dsa_65(None, Some(&[3; 32]));
+        let ml_kem = Secret::generate_ml_kem_1024(None, None);
+        let bundle = bundle_of(vec![
+            entry("key-0", "ed25519", exported(&ed25519)),
+            entry("key-1", "x25519", exported(&x25519)),
+            entry("mldsa65-0", "mldsa65", exported(&ml_dsa)),
+            entry("mlkem1024-0", "mlkem1024", exported(&ml_kem)),
+            entry("tsp-kem-0", "mlkem768x25519", hybrid_tsp_seed([4; 32])),
+        ]);
+
+        let secrets = bundle_secrets(&bundle).expect("every key decodes");
+        let expected = [
+            (KeyType::Ed25519, ed25519.get_public_bytes()),
+            (KeyType::X25519, x25519.get_public_bytes()),
+            (KeyType::MlDsa65, ml_dsa.get_public_bytes()),
+            (KeyType::MlKem1024, ml_kem.get_public_bytes()),
+        ];
+        assert_eq!(secrets.len(), expected.len() + 1);
+        for (secret, (key_type, public)) in secrets.iter().zip(expected) {
+            assert_eq!(secret.get_key_type(), key_type);
+            assert_eq!(secret.get_public_bytes(), public, "{key_type:?}");
+        }
+        let tsp = secrets.last().expect("the hybrid TSP key");
+        assert_eq!(tsp.id, "did:webvh:QmTr:example.com#tsp-kem-0");
+        assert_eq!(tsp.get_key_type(), KeyType::MlKem768X25519);
+        assert_eq!(tsp.get_private_bytes(), &[4; 32]);
+
+        // The registry's own uses of the profile accept all of them.
+        assert!(ReplySigner::from_profile(&bundle.did, &secrets).is_some());
+        crate::didcomm::did_document::build_did_document_value(
+            &bundle.did,
+            &secrets,
+            "did:web:mediator.example",
+            None,
+            crate::didcomm::did_document::TransportFlags::default(),
+        )
+        .expect("a DID document");
+    }
+
+    /// Why the profile is not passed on as JSON: the hybrid TSP key would be
+    /// written empty. If this starts passing, that reason is gone.
+    #[test]
+    fn a_hybrid_tsp_key_does_not_survive_json() {
+        let bundle = bundle_of(vec![entry(
+            "tsp-kem-0",
+            "mlkem768x25519",
+            hybrid_tsp_seed([4; 32]),
+        )]);
+        let secrets = bundle_secrets(&bundle).expect("decodes");
+        let json = serde_json::to_string(&secrets).expect("serialises");
+        assert!(serde_json::from_str::<Vec<Secret>>(&json).is_err());
+    }
+
+    /// A key that does not decode refuses the bundle and is named, without
+    /// its private half in the message.
+    #[test]
+    fn an_undecodable_key_is_named_but_not_shown() {
+        let short = multibase::encode(multibase::Base::Base64Url, [9u8; 31]);
+        let bundle = bundle_of(vec![entry("tsp-kem-0", "mlkem768x25519", short.clone())]);
+        let err = bundle_secrets(&bundle).expect_err("a short seed");
+        assert!(err.contains("#tsp-kem-0"), "{err}");
+        assert!(!err.contains(&short), "{err}");
     }
 
     fn bundle() -> DidSecretsBundle {

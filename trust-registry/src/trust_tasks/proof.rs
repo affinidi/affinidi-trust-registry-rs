@@ -304,10 +304,11 @@ impl DynProofVerifier for RegistryVerifier {
         if let Some(verifier) = self.current() {
             return verifier.verify_json(doc).await;
         }
-        let did_key = doc
-            .proof
-            .as_ref()
-            .is_some_and(|proof| proof.verification_method.starts_with("did:key:"));
+        let did_key = doc.proof.as_ref().is_some_and(|proofs| {
+            proofs
+                .iter()
+                .all(|proof| proof.verification_method.starts_with("did:key:"))
+        });
         if did_key {
             self.did_key.verify_json(doc).await
         } else {
@@ -505,7 +506,7 @@ pub async fn verify_proof(
     })?;
     // Which suites writers sign with (an ML-DSA one is post-quantum); the
     // verification method is public, a DID URL.
-    if let Some(proof) = &doc.proof {
+    for proof in doc.proof.iter().flatten() {
         tracing::info!(
             task = doc.type_uri.slug(),
             cryptosuite = %proof.cryptosuite,
@@ -657,7 +658,7 @@ pub(crate) mod tests {
     }
 
     fn proof_value(doc: &TrustTask<Value>) -> &str {
-        &doc.proof.as_ref().unwrap().proof_value
+        &doc.proof.as_ref().unwrap().as_single().unwrap().proof_value
     }
 
     /// The multibase base [`Verifier`] bounds `suite`'s `proofValue` to:
