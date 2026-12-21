@@ -52,6 +52,7 @@ use tracing::warn;
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::secrets_from_bundle;
 use vta_sdk::did_secrets::DidSecretsBundle;
+use vta_sdk::error::VtaError;
 use vta_sdk::integration::{SecretCache, VtaServiceConfig, startup};
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
 
@@ -299,7 +300,26 @@ impl std::fmt::Display for RotateError {
     }
 }
 
+/// Why the VTA did not rotate.
+///
+/// A conflict is a decision, not an outage: a current VTA refuses to rotate
+/// keys that a service outside it holds (`heldElsewhere`), as this registry
+/// does, because the holder cannot decrypt until it reloads them. Repeating
+/// the request changes nothing, so it is not reported as retryable.
+fn rotation_failure(e: VtaError) -> RotateError {
+    match e {
+        VtaError::Conflict(reason) => RotateError::permanent(format!(
+            "the VTA refused the did:webvh key rotation: {reason}. Rotate at the VTA, then \
+             restart the registry so it loads the new keys"
+        )),
+        e => RotateError::transient(format!("VTA did:webvh key rotation failed: {e}")),
+    }
+}
+
 /// Rotate the Trust Registry's VTA-managed `did:webvh` keys.
+///
+/// The running registry keeps the keys it loaded at startup, so it must be
+/// restarted after a rotation.
 ///
 /// Builds a [`vta_sdk::client::VtaClient`] from the credential loaded with the
 /// configuration (`vta`, `None` when no VTA is configured) and calls the VTA's
@@ -337,7 +357,11 @@ pub async fn rotate_did(
     let result = client
         .rotate_did_webvh_keys_by_did(&webvh_did, body)
         .await
-        .map_err(|e| RotateError::transient(format!("VTA did:webvh key rotation failed: {e}")))?;
+        .map_err(rotation_failure)?;
+    warn!(
+        "the keys of {did} were rotated at the VTA; restart the registry, which still decrypts \
+         and signs with the old ones"
+    );
 
     let did = if did.starts_with("did:scid:") {
         strip_scid_src(did).into_owned()
@@ -494,6 +518,20 @@ mod tests {
         assert!(err.reason.contains("not configured"), "{err}");
         assert!(!err.transient, "a missing VTA is not fixed by retrying");
         clear_vta_env();
+    }
+
+    /// The VTA refusing the rotation is final; failing to reach it is not.
+    #[test]
+    fn a_refused_rotation_is_not_retryable() {
+        let refused = rotation_failure(VtaError::Conflict(
+            "vta/webvh:heldElsewhere: its keys were exported".to_string(),
+        ));
+        assert!(!refused.transient);
+        assert!(refused.reason.contains("heldElsewhere"), "{refused}");
+        assert!(refused.reason.contains("restart"), "{refused}");
+
+        let unreachable = rotation_failure(VtaError::DidcommTransport("timed out".to_string()));
+        assert!(unreachable.transient);
     }
 
     fn plaintext_store() -> SecretsConfig {
