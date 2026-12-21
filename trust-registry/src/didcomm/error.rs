@@ -37,3 +37,11 @@ pub enum DIDCommError {
     )]
     PrivateAclNotApplied(String),
 }
+
+impl DIDCommError {
+    /// Whether starting the listener again cannot help: the configuration is
+    /// wrong, not the mediator or the network.
+    pub(crate) fn is_permanent(&self) -> bool {
+        matches!(self, Self::MissingMediator | Self::InvalidDid)
+    }
+}

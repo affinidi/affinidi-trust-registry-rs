@@ -13,7 +13,8 @@ use tracing::{debug, error, info, warn};
 use crate::{
     BoxError,
     configs::{DidcommConfig, TrustRegistryConfig},
-    didcomm::listener::start_didcomm_listener,
+    didcomm::error::DIDCommError,
+    didcomm::listener::{DidCommSource, delivery::Backoff, start_didcomm_listener},
     health::RegistryHealth,
     http::limits::{BoundedListener, bound_requests},
 };
@@ -25,6 +26,14 @@ use crate::{
 /// own mediator connection (at most 10 seconds), with margin. The same bounds
 /// hold on the pickup and the TSP delivery-layer receive paths.
 pub const LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(80);
+
+/// The first and the longest wait before a stopped listener is started again.
+const LISTENER_RESTART_INITIAL: Duration = Duration::from_secs(1);
+const LISTENER_RESTART_MAX: Duration = Duration::from_secs(60);
+
+/// A listener that ran this long before it stopped was working, so its restart
+/// waits [`LISTENER_RESTART_INITIAL`] again rather than the last long delay.
+const LISTENER_SETTLED_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Margin [`ServerHandle::join`] adds to the HTTP request time limit while
 /// waiting for in-flight HTTP requests to drain.
@@ -130,7 +139,8 @@ impl ServerHandle {
     /// The service stops when the shutdown token is cancelled, when the HTTP
     /// server ends, or — with REST disabled — when the DIDComm listener ends.
     /// With REST enabled a DIDComm listener failure does not stop it: health
-    /// is degraded and reads keep being served. Once stopping, the shutdown
+    /// is degraded, reads keep being served, and a listener on the registry's
+    /// own mediator connection is started again with backoff. Once stopping, the shutdown
     /// token is cancelled (if it was not already) and each remaining task is
     /// awaited for a bounded time — the HTTP request time limit plus a margin,
     /// and [`LISTENER_SHUTDOWN_GRACE`] for the listener — then aborted.
@@ -186,9 +196,10 @@ impl ServerHandle {
                     // down: the read path (REST/TRQP) is independent and still
                     // useful. Its task has already degraded /health.
                     error!(
-                        "DIDComm listener stopped; continuing to serve reads. \
-                         Record mutations cannot be received until it recovers \
-                         (/health reports status=degraded)."
+                        "DIDComm listener stopped and will not be started again; \
+                         continuing to serve reads. Record mutations cannot be received \
+                         until the registry is restarted (/health reports \
+                         status=degraded)."
                     );
                 }
             }
@@ -397,27 +408,92 @@ fn build_router(registry: &crate::TrustRegistry) -> Result<Router, BoxError> {
 /// Run the DIDComm listener, reporting on `health` when it stops: a listener
 /// that ends while the service is running means writes are unavailable,
 /// whether or not anyone is awaiting the [`ServerHandle`].
+///
+/// With `restart`, a listener that ends is started again
+/// ([`keep_listening`]).
 async fn start_didcomm_server(
     config: DidcommConfig,
     repository: Arc<dyn TrustRecordAdminRepository>,
     tasks: crate::trust_tasks::TaskHandler,
-    source: crate::didcomm::listener::DidCommSource,
+    source: DidCommSource,
     health: Arc<RegistryHealth>,
     shutdown: CancellationToken,
+    restart: bool,
 ) -> Result<(), BoxError> {
-    supervise_listener(
-        start_didcomm_listener(
-            config,
-            repository,
-            tasks,
-            source,
-            Some(health.clone()),
-            shutdown.clone(),
-        ),
-        &health,
-        &shutdown,
-    )
-    .await
+    let listen = || {
+        supervise_listener(
+            start_didcomm_listener(
+                config.clone(),
+                repository.clone(),
+                tasks.clone(),
+                source.clone(),
+                Some(health.clone()),
+                shutdown.clone(),
+            ),
+            &health,
+            &shutdown,
+        )
+    };
+    if restart {
+        keep_listening(listen, &shutdown).await
+    } else {
+        listen().await
+    }
+}
+
+/// Whether a stopped listener is started again by the registry.
+///
+/// Only one on a connection the registry opened: a connection the host lent is
+/// the host's to restore. And only with REST on: without it the listener is
+/// the whole service, whose end stops the process with a failure for its
+/// supervisor to act on.
+fn restarts_listener(source: &DidCommSource, rest: bool) -> bool {
+    rest && matches!(source, DidCommSource::Managed)
+}
+
+/// Run `listen` until `shutdown`, starting it again with backoff each time it
+/// ends by itself, so a mediator that is down when the registry starts, or a
+/// connection lost for good, costs writes only until the mediator is back.
+///
+/// Each attempt starts from nothing: `listen` has drained its handlers and
+/// closed its connection and store before it returns, and nothing it left
+/// unhandled was acked, so the mediator offers it again. A failure no restart
+/// can fix ([`DIDCommError::is_permanent`]) is returned.
+async fn keep_listening<F, Fut>(mut listen: F, shutdown: &CancellationToken) -> Result<(), BoxError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), BoxError>>,
+{
+    let mut backoff = Backoff::new(LISTENER_RESTART_INITIAL, LISTENER_RESTART_MAX);
+    loop {
+        let started = tokio::time::Instant::now();
+        let result = listen().await;
+        if shutdown.is_cancelled() {
+            return result;
+        }
+        let reason = match result {
+            Err(e)
+                if e.downcast_ref::<DIDCommError>()
+                    .is_some_and(DIDCommError::is_permanent) =>
+            {
+                return Err(e);
+            }
+            Err(e) => e.to_string(),
+            Ok(()) => "it ended without an error".to_string(),
+        };
+        if started.elapsed() >= LISTENER_SETTLED_AFTER {
+            backoff.reset();
+        }
+        let delay = backoff.next_delay();
+        error!(
+            "DIDComm listener stopped: {reason}. Reads are still served; record mutations \
+             wait at the mediator. Starting it again in {delay:?}"
+        );
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
 }
 
 /// Await the listener and, unless it stopped because shutdown was requested,
@@ -523,8 +599,6 @@ pub(crate) async fn serve_registry(
         (None, None)
     };
 
-    use crate::didcomm::listener::DidCommSource;
-
     let didcomm_task = match (config.didcomm_config.is_enabled, &registry.didcomm_source) {
         (false, _) => {
             warn!("DIDComm server is disabled.");
@@ -547,6 +621,7 @@ pub(crate) async fn serve_registry(
             source.clone(),
             registry.health.clone(),
             registry.shutdown.clone(),
+            restarts_listener(source, http_task.is_some()),
         ))),
     };
 
@@ -1035,6 +1110,90 @@ mod tests {
             .await
             .expect_err("an aborted task is not clean");
         assert!(err.to_string().contains("did not stop"), "{err}");
+    }
+
+    /// A listener that keeps failing is started again after a growing, capped
+    /// delay, and after the first one once it has run for a while.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_listener_is_started_again_with_backoff() {
+        let shutdown = CancellationToken::new();
+        let starts = std::cell::RefCell::new(Vec::new());
+        let result = keep_listening(
+            || {
+                let attempt = {
+                    let mut starts = starts.borrow_mut();
+                    starts.push(tokio::time::Instant::now());
+                    starts.len()
+                };
+                let shutdown = shutdown.clone();
+                async move {
+                    match attempt {
+                        1..=8 => Err(DIDCommError::Messaging("mediator down".into()).into()),
+                        // Connected, then lost for good.
+                        9 => {
+                            tokio::time::sleep(LISTENER_SETTLED_AFTER).await;
+                            Err(DIDCommError::Messaging("stream ended".into()).into())
+                        }
+                        _ => {
+                            shutdown.cancel();
+                            Ok(())
+                        }
+                    }
+                }
+            },
+            &shutdown,
+        )
+        .await;
+        result.expect("stopped by the shutdown");
+
+        let starts = starts.into_inner();
+        let mut waits: Vec<_> = starts
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_secs())
+            .collect();
+        let after_settled = waits.pop().expect("the restart after the long run");
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(after_settled, LISTENER_SETTLED_AFTER.as_secs() + 1);
+    }
+
+    /// A shutdown during the wait ends it at once and is a clean stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_the_wait_for_a_restart() {
+        let shutdown = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let stopper = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stopper.cancel();
+        });
+        keep_listening(|| async { Err("mediator down".into()) }, &shutdown)
+            .await
+            .expect("a requested stop");
+        assert!(started.elapsed() < LISTENER_RESTART_INITIAL);
+    }
+
+    /// A wrong configuration is not retried.
+    #[tokio::test(start_paused = true)]
+    async fn a_permanent_listener_failure_is_not_retried() {
+        let starts = std::cell::Cell::new(0);
+        keep_listening(
+            || {
+                starts.set(starts.get() + 1);
+                async { Err(DIDCommError::MissingMediator.into()) }
+            },
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("returned");
+        assert_eq!(starts.get(), 1);
+    }
+
+    /// Without REST the listener is the service, and its end the process's.
+    #[test]
+    fn only_a_listener_beside_rest_is_started_again() {
+        assert!(restarts_listener(&DidCommSource::Managed, true));
+        assert!(!restarts_listener(&DidCommSource::Managed, false));
+        assert!(!restarts_listener(&DidCommSource::HostDriven, true));
     }
 
     /// The listener's own task reports to health when it stops, so health

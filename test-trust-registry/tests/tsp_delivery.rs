@@ -32,6 +32,7 @@ use trust_registry::domain::{
     Action, AuthorityId, EntityId, RecordType, Resource, TrustRecord, TrustRecordBuilder,
 };
 use trust_registry::health::WriteStatus;
+use trust_registry::messaging::kv::MessagingStore;
 use trust_registry::server::{ServerHandle, serve};
 use trust_registry::storage::adapters::local_storage::LocalStorage;
 use trust_registry::storage::repository::TrustRecordAdminRepository;
@@ -245,4 +246,45 @@ async fn a_tsp_enabled_registry_answers_didcomm_and_can_be_rebuilt() {
 
     env.shutdown().await.ok();
     std::fs::remove_dir_all(&store).ok();
+}
+
+/// A listener that cannot start is started again, and answers what reached the
+/// mediator meanwhile. Its first starts fail here on the messaging store,
+/// which another holder has open; a mediator that is down takes the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn a_listener_that_failed_to_start_recovers_by_itself() {
+    let env = TestEnvironment::spawn().await.expect("spawn test mediator");
+    let identity = env
+        .mediator
+        .add_user("trust-registry")
+        .await
+        .expect("mint the registry identity");
+    let client = env.add_user("client").await.expect("add client");
+    let store = tempfile::tempdir().expect("tempdir");
+    // Where the registry keeps the store of the alias "Trust Registry".
+    let path = store.path().join("Trust_Registry");
+    let held = MessagingStore::open(path.to_str().unwrap()).expect("hold the store");
+
+    let registry = spawn_tsp_registry(&env, &identity, store.path()).await;
+    let health = registry.health().clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while health.write_status() != WriteStatus::Unavailable {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the failed start is reported");
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+    });
+    let reply = recognition_over_didcomm(&env, &client, &identity.did).await;
+    release.await.unwrap();
+    assert!(reply.recognized, "answered once the listener was up");
+    assert_eq!(health.write_status(), WriteStatus::Ok);
+
+    registry.shutdown().await;
+    env.shutdown().await.ok();
 }
