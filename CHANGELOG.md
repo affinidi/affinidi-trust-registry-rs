@@ -18,6 +18,19 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ## Unreleased
 
+### Fixed
+
+- **The DIDComm/TSP listener is started again when it stops.** A mediator that
+  was down when the registry started, or a connection lost for good, used to
+  leave the registry read-only until it was restarted. With REST enabled, the
+  registry now starts the listener again after 1 second, doubling to 60, and
+  `/health` stays `degraded` until it is connected. With `ENABLE_REST=false` the
+  process still exits with a failure, for its supervisor to restart; a
+  connection lent by a host is still the host's to restore.
+- `registry/did/rotate`: a rotation the VTA refuses (`heldElsewhere`) is no
+  longer reported as retryable, and says what to do. After a successful one the
+  registry logs that it must be restarted to load the new keys.
+
 ### Breaking
 
 - **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono

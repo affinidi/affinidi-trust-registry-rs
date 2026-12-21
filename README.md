@@ -1204,7 +1204,11 @@ these variables, and the registry cannot start while the VTA is unreachable.
 
 The registry's DID is a VTA-managed `did:webvh`; its keys can be rotated in place
 via the `registry/did/rotate` admin Trust Task (admin-DID + proof gated, by an
-admin that `ADMIN_AUTHORITIES` lists for the registry's own DID).
+admin that `ADMIN_AUTHORITIES` lists for the registry's own DID). The running
+registry keeps the keys it loaded at startup, so **restart it after any
+rotation**, wherever it was made. A current VTA refuses the task
+(`heldElsewhere`) because the registry holds the keys outside the VTA: rotate at
+the VTA instead, then restart the registry.
 
 The same build adds `trust-registry setup`, which provisions the registry at a
 VTA headless, in two phases (`--setup-key-out`, then `--from <toml>`), the way
