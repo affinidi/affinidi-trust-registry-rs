@@ -20,6 +20,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A reply to the registry's own mediator is delivered** (`affinidi-messaging-sdk`
+  0.59.3). It was wrapped in a forward naming that mediator as its own next hop,
+  which the mediator refuses. The TRQL DIDComm client gets the same fix.
 - **A post-quantum client reachable over both DIDComm and TSP is accepted**
   (`affinidi-did-resolver-cache-sdk` 0.11.5). Its `did:peer:2` carries an ML-KEM
   key and an `MLKEM768-X25519` key, and was refused as over the resolver's
