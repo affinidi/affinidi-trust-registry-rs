@@ -20,6 +20,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A post-quantum client reachable over both DIDComm and TSP is accepted**
+  (`affinidi-did-resolver-cache-sdk` 0.11.5). Its `did:peer:2` carries an ML-KEM
+  key and an `MLKEM768-X25519` key, and was refused as over the resolver's
+  1000-byte size limit.
 - **A VTA-managed identity with post-quantum keys loads** (`vta` feature). One
   hybrid TSP (`mlkem768x25519`), ML-KEM-1024 or ML-DSA key in the VTA's bundle
   used to make the registry refuse the whole identity at startup. All are now
