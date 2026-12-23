@@ -20,6 +20,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A signed DIDComm message is accepted only when it is signed with one of the
+  sender's authentication keys** (security, `affinidi-messaging-sdk` 0.59.4). Any other
+  key in the sender's DID document, such as one meant only for `assertionMethod`, was
+  accepted too.
 - **A reply to the registry's own mediator is delivered** (`affinidi-messaging-sdk`
   0.59.3). It was wrapped in a forward naming that mediator as its own next hop,
   which the mediator refuses. The TRQL DIDComm client gets the same fix.
