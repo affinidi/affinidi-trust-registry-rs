@@ -25,9 +25,14 @@
 //!   missed.
 //!
 //! Only admins' identities are kept: their keys authorise the registry's
-//! writes. The file holds at most one record per admin, each at most
-//! [`MAX_RECORD_BYTES`]. It is written whole, through a new temporary file
-//! (mode 0600) and a rename.
+//! writes, and theirs are the only proofs the verifier resolves.
+//! [`TaskHandler::authorize_write`](crate::trust_tasks::TaskHandler::authorize_write)
+//! refuses an issuer that is not an admin before its proof is verified, on
+//! every task that carries a proof. A capability's authority signs nothing:
+//! an admin acts for it. A signer of any other kind whose proof reaches the
+//! verifier needs its floor kept here as well. The file holds at most one
+//! record per admin, each at most [`MAX_RECORD_BYTES`]. It is written whole,
+//! through a new temporary file (mode 0600) and a rename.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};

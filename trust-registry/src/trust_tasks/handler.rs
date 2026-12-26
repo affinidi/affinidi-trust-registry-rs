@@ -2868,6 +2868,116 @@ mod tests {
         assert_eq!(code(&err), "permissionDenied");
     }
 
+    /// Records the verification method of each proof it is asked to verify,
+    /// and verifies none.
+    #[derive(Default)]
+    struct RecordingVerifier {
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DynProofVerifier for RecordingVerifier {
+        async fn verify_json(
+            &self,
+            doc: &TrustTask<Value>,
+        ) -> Result<(), trust_tasks_rs::VerificationError> {
+            self.asked.lock().unwrap().extend(
+                doc.proof
+                    .iter()
+                    .flatten()
+                    .map(|proof| proof.verification_method.clone()),
+            );
+            Err(trust_tasks_rs::VerificationError::Other(
+                "not verified in this test".to_string(),
+            ))
+        }
+    }
+
+    /// `payload` from `issuer`, with a proof under a method of the issuer's
+    /// own. Signed as a `did:key` first, because the signer refuses a method
+    /// that is not the issuer's, then given `issuer` and its method, as
+    /// `a_did_scid_admin_is_matched_by_its_did` does. The signature does not
+    /// verify; [`RecordingVerifier`] does not check it.
+    async fn signed_as<P>(issuer: &str, payload: P) -> TrustTask<Value>
+    where
+        P: trust_tasks_rs::Payload + serde::Serialize,
+    {
+        let (key, did) = did_key(70);
+        let mut doc = signed(unsigned(Some(&did), payload), &key).await;
+        doc.issuer = Some(issuer.to_string());
+        only_proof_mut(&mut doc).verification_method = format!("{issuer}#key-1");
+        doc
+    }
+
+    /// Only an admin's proof reaches the verifier, on every task that carries
+    /// a proof, a host capability's own write included. The verifier keeps a
+    /// did:scid version floor across a restart for admins only
+    /// ([`ScidFloors`](crate::trust_tasks::ScidFloors)), so that covers every
+    /// did:scid signer it resolves only while a signer that is not an admin
+    /// is refused before its DID is resolved.
+    #[tokio::test]
+    async fn only_an_admins_proof_reaches_the_verifier() {
+        const ADMIN: &str = "did:scid:vh:1:QmVerifiedAdmin";
+        const NOT_ADMIN: &str = "did:scid:vh:1:QmNotAnAdmin";
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = fixture_with(
+            vec![ADMIN.to_string()],
+            vec![badge_capability(runs.clone())],
+        )
+        .await;
+        let verifier = Arc::new(RecordingVerifier::default());
+        let handler = TaskHandler::new(
+            f.capabilities.dispatcher(),
+            ME,
+            vec![ADMIN.to_string()],
+            verifier.clone(),
+        )
+        .with_dedup(Arc::new(MemoryMessageIdStore::default()))
+        .with_capabilities(f.capabilities.clone());
+
+        let tasks = [
+            signed_as(NOT_ADMIN, put_payload(NOT_ADMIN)).await,
+            signed_as(NOT_ADMIN, delete_payload(NOT_ADMIN)).await,
+            signed_as(NOT_ADMIN, query_under(Some(NOT_ADMIN))).await,
+            signed_as(NOT_ADMIN, enable_payload("git-trust", Some(NOT_ADMIN))).await,
+            signed_as(NOT_ADMIN, disable_payload("git-trust", None)).await,
+            signed_as(NOT_ADMIN, grant_payload()).await,
+            signed_as(NOT_ADMIN, rotate_payload()).await,
+            signed_as(
+                NOT_ADMIN,
+                BadgeIssue {
+                    subject: "did:example:member".to_string(),
+                },
+            )
+            .await,
+        ];
+        for doc in tasks {
+            let slug = doc.type_uri.slug().to_string();
+            let err = handler
+                .handle(doc, Some(NOT_ADMIN))
+                .await
+                .expect_err("refused");
+            assert_eq!(code(&err), "permissionDenied", "{slug}");
+            assert!(
+                verifier.asked.lock().unwrap().is_empty(),
+                "{slug} from a signer that is not an admin reached the verifier"
+            );
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // An admin's proof does reach it.
+        let doc = signed_as(ADMIN, put_payload(ADMIN)).await;
+        let err = handler
+            .handle(doc, Some(ADMIN))
+            .await
+            .expect_err("not verified");
+        assert_eq!(code(&err), "proofInvalid");
+        assert_eq!(
+            *verifier.asked.lock().unwrap(),
+            vec![format!("{ADMIN}#key-1")]
+        );
+    }
+
     /// A transport with no caller identity must never satisfy the admin ACL,
     /// whatever dispatcher it happens to be pointed at.
     #[tokio::test]
