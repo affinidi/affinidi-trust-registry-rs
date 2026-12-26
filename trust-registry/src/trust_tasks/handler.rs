@@ -2893,14 +2893,18 @@ mod tests {
         }
     }
 
-    /// `payload` from `issuer`, signed under a method of the issuer's own. The
-    /// signature does not verify; [`RecordingVerifier`] does not check it.
+    /// `payload` from `issuer`, with a proof under a method of the issuer's
+    /// own. Signed as a `did:key` first, because the signer refuses a method
+    /// that is not the issuer's, then given `issuer` and its method, as
+    /// `a_did_scid_admin_is_matched_by_its_did` does. The signature does not
+    /// verify; [`RecordingVerifier`] does not check it.
     async fn signed_as<P>(issuer: &str, payload: P) -> TrustTask<Value>
     where
         P: trust_tasks_rs::Payload + serde::Serialize,
     {
-        let (key, _) = did_key(70);
-        let mut doc = signed(unsigned(Some(issuer), payload), &key).await;
+        let (key, did) = did_key(70);
+        let mut doc = signed(unsigned(Some(&did), payload), &key).await;
+        doc.issuer = Some(issuer.to_string());
         only_proof_mut(&mut doc).verification_method = format!("{issuer}#key-1");
         doc
     }
