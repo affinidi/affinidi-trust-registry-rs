@@ -400,6 +400,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `storage` | `ok`, `unavailable` | A lookup against the record store, made at most every five seconds when `/health` is asked. `unavailable` is degraded. |
 | `verifier` | `ok`, `didKeyOnly` | `didKeyOnly` (degraded) while the DID resolver cannot be built: only `did:key` write proofs can be checked, other writes are answered `unavailable` (retryable), and the resolver is rebuilt in the background. |
 | `transports` | `ok`, `mismatch`, `unknown` | Whether the DID document peers resolve advertises a transport this registry does not serve (`mismatch`, degraded). Checked at startup and every 15 minutes. `unknown` when it could not be resolved; absent when the registry has no DID. |
+| `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are loaded only at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
 | `tspRelationships` | `ok`, `full` | See `TR_TSP_MAX_RELATIONSHIPS`. |
 | `givenUpMessages` | number | Messages the DIDComm listener deleted from the mediator after they failed to be handled five times over at least ten minutes, since start. Present while the pickup listener runs. |
 
@@ -1732,9 +1733,14 @@ still need one.)
 > registry logs its DID (`refused: this registry's DID document is hybrid or
 > post-quantum`). Callers must also accept a proof set on the reply
 > (trust-tasks-rs 0.48 and trust-tasks-proof 0.50 or later).
+>
+> The same holds afterwards: do not raise a caller's DID to `hybrid` before the
+> caller holds the new keys and signs with both. Its document then publishes an
+> ML-DSA key it does not sign with, and the registry refuses its writes.
 
 A registry that does not hold a key its posture needs sends its replies
-unsigned and logs why, rather than sign with one algorithm. A VTA-managed
+unsigned and logs why, rather than sign with one algorithm; `/health` reports
+`"replySigning": "unavailable"`. A VTA-managed
 registry with an ML-DSA-65 key answers tasks that need a proof `unavailable`
 until it has read its published document. A proof set adds about 5 KiB to a
 document, well inside the default 64 KiB limits (`TR_HTTP_MAX_BODY_BYTES`, and

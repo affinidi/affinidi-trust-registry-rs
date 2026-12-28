@@ -174,8 +174,11 @@ struct SigningKey {
 }
 
 impl SigningKey {
-    fn new(secret: Secret) -> Option<Self> {
+    fn new(mut secret: Secret) -> Option<Self> {
         let suite = suite_for(secret.get_key_type())?;
+        if let Some(id) = did_key_vm_id(&secret) {
+            secret.id = id;
+        }
         Some(Self {
             secret: Arc::new(secret),
             suite,
@@ -229,6 +232,24 @@ async fn sign_with_all<P: Serialize + DeserializeOwned>(
     .await
     .map_err(|e| format!("with a proof set: {e}"))?;
     serde_json::from_value(signed).map_err(|e| e.to_string())
+}
+
+/// The id an ML-DSA did:key's verification method has, `did:key:u…#vm`
+/// (w3c-ccg/did-key-spec#78), for a key a profile still names by the earlier
+/// `did:key:u…#u…`. A did:key has one key, so both name the same one, but no
+/// resolved document lists the earlier id. `None` for any other key.
+fn did_key_vm_id(secret: &Secret) -> Option<String> {
+    let (did, fragment) = secret.id.split_once('#')?;
+    let ml_dsa = matches!(
+        secret.get_key_type(),
+        KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+    );
+    (ml_dsa
+        && did.strip_prefix("did:key:") == Some(fragment)
+        && secret
+            .get_public_multikey()
+            .is_ok_and(|key| key == fragment))
+    .then(|| format!("{did}#vm"))
 }
 
 impl std::fmt::Debug for ReplySigner {
@@ -437,6 +458,12 @@ impl ReplySigner {
         self.state().posture
     }
 
+    /// Whether replies can be signed as the registry's document asks. `false`
+    /// while they go out unsigned.
+    pub fn can_sign(&self) -> bool {
+        !matches!(self.state().choice, Choice::Nothing(_))
+    }
+
     /// The verification method that answers requests not signed with ML-DSA;
     /// of a proof set, its first member's. `None` when no key signs.
     pub fn verification_method(&self) -> Option<String> {
@@ -614,6 +641,37 @@ mod tests {
 
         let signer = ReplySigner::from_profile(did, &[agreement, signing]).expect("a signer");
         assert_eq!(signer.verification_method(), Some(format!("{did}#key-1")));
+    }
+
+    /// A profile that names an ML-DSA did:key's method by the fragment did:key
+    /// used before `#vm` still signs once the resolved document is adopted.
+    #[tokio::test]
+    async fn an_ml_dsa_did_keys_earlier_fragment_is_read_as_vm() {
+        use affinidi_tdk::did_resolver::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+        let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("a resolver");
+        for mut key in [
+            Secret::generate_ml_dsa_44(None, Some(&[4; 32])),
+            Secret::generate_ml_dsa_65(None, Some(&[5; 32])),
+            Secret::generate_ml_dsa_87(None, Some(&[6; 32])),
+        ] {
+            let public = key.get_public_multikey().expect("multikey");
+            let did = format!("did:key:{public}");
+            key.id = format!("{did}#{public}");
+            let signer = ReplySigner::from_profile(&did, &[key.clone()]).expect("a signer");
+            let resolved = client.resolve(&did).await.expect("resolves offline");
+            signer.adopt(&resolved.doc).expect("its own document");
+            assert!(signer.can_sign());
+            assert_eq!(signer.verification_method(), Some(format!("{did}#vm")));
+
+            // Another fragment, or another DID's key, is not guessed at.
+            key.id = format!("{did}#key-1");
+            assert_eq!(did_key_vm_id(&key), None);
+            key.id = format!("did:key:uAnother#{public}");
+            assert_eq!(did_key_vm_id(&key), None);
+        }
     }
 
     /// Each ML-DSA parameter set signs with its own suite, in that suite's

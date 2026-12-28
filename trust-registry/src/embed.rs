@@ -655,6 +655,9 @@ impl TrustRegistryBuilder {
             },
         ));
         health.attach_storage(repository.clone() as Arc<dyn TrustRecordRepository>);
+        if !self.config.didcomm_config.profile_config.did.is_empty() {
+            health.attach_reply_signer(signer.clone());
+        }
 
         let verifier = match self.verifier {
             Some(v) => match &signer {
@@ -1215,6 +1218,8 @@ mod tests {
                 .build()
                 .await
                 .expect("builds");
+
+            assert_eq!(registry.health().to_json()["replySigning"], "ok");
 
             // Answered as the wrong recipient by the binding, and as an unknown
             // type by the handler.

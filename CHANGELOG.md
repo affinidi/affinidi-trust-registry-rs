@@ -31,6 +31,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   registry goes hybrid.** A registry whose document
   declares no posture, or `classical`, signs and verifies as before. See
   [Cryptographic posture and signing keys](README.md#cryptographic-posture-and-signing-keys).
+- **`/health` says when replies go out unsigned.** `replySigning` is
+  `unavailable`, and `status` `degraded`, while the registry does not hold the
+  signing keys its DID document asks for; `ok` otherwise.
 
 ### Changed
 
@@ -44,6 +47,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `ReplySigner::verification_method` returns `Option<String>`, and
   `trust_tasks::build_verifier_for` builds the verifier that follows the
   registry's posture.
+- **A profile that names an ML-DSA did:key's method by the earlier fragment
+  (`did:key:u…#u…`) signs as `did:key:u…#vm`**, the only id a resolved
+  document lists.
 
 ### Fixed
 

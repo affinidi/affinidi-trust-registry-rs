@@ -1877,6 +1877,62 @@ pub(crate) mod posture_tests {
         }
     }
 
+    /// A set with one good member and one bad one is refused as a bad proof,
+    /// whichever member is bad, whichever comes first and whatever the
+    /// registry's posture; with two good members it passes in either order.
+    #[tokio::test]
+    async fn one_bad_member_refuses_the_set_in_either_order() {
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let caller = resolving_caller(&[&classical, &ml_dsa]).await;
+        let members = |doc: &TrustTask<Value>| -> [Value; 2] {
+            let proof = serde_json::to_value(doc).unwrap()["proof"].clone();
+            serde_json::from_value(proof).unwrap()
+        };
+        let doc = signed_by(&[&classical, &ml_dsa]).await;
+        let good = members(&doc);
+        // Well-formed proofs by the same keys, over another document.
+        let mut unsigned = doc.clone();
+        unsigned.proof = None;
+        unsigned.payload = serde_json::json!({ "another": true });
+        let other = sign_trust_task_set(
+            &serde_json::to_value(&unsigned).unwrap(),
+            &[&classical as &dyn AffinidiSigner, &ml_dsa],
+            SignOptions::new().with_proof_purpose(WRITE_PROOF_PURPOSE),
+        )
+        .await
+        .unwrap();
+        let bad = members(&serde_json::from_value(other).unwrap());
+
+        for posture in ["classical", "hybrid", "pq"] {
+            let verifier: Arc<dyn DynProofVerifier> = Arc::new(PostureVerifier::over(
+                caller.clone(),
+                Some(registry_with(Some(posture))),
+            ));
+            for (case, set, passes) in [
+                ("both good", [&good[0], &good[1]], true),
+                ("bad Ed25519", [&bad[0], &good[1]], false),
+                ("bad ML-DSA", [&good[0], &bad[1]], false),
+            ] {
+                for set in [set, [set[1], set[0]]] {
+                    let mut value = serde_json::to_value(&doc).unwrap();
+                    value["proof"] = serde_json::json!(set);
+                    let received = serde_json::from_value(value).unwrap();
+                    let refused = refusal_reason(verify_proof(&verifier, &received).await);
+                    let first = &set[0]["cryptosuite"];
+                    assert_eq!(
+                        refused.is_none(),
+                        passes,
+                        "{posture}, {case}, {first} first"
+                    );
+                    assert!(
+                        !refused.is_some_and(|reason| is_posture_refusal(&reason)),
+                        "{posture}, {case}, {first} first: refused as a bad proof"
+                    );
+                }
+            }
+        }
+    }
+
     /// An ML-DSA key listed only under `assertionMethod` signs credentials, not
     /// requests: a hybrid registry does not ask for it, and refuses a proof by
     /// it as any other by a key the caller does not list for this.
