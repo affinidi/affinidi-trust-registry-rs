@@ -77,7 +77,7 @@ use crate::trust_tasks::descriptor::{
     AuthorityRule, CAPABILITY_WRITE, Execution, Field, Replay, TaskDescriptor, descriptor,
     is_reserved,
 };
-use crate::trust_tasks::proof::{WRITE_PROOF_PURPOSE, verify_proof};
+use crate::trust_tasks::proof::{WRITE_PROOF_PURPOSE, refuse_proof, verify_proof};
 use crate::trust_tasks::reply::{ReplySigner, requested_suite};
 use crate::trust_tasks::router::new_id;
 use crate::trust_tasks::{RegistryDispatcher, handle_document};
@@ -936,9 +936,11 @@ impl TaskHandler {
     /// Returns the response document to send back, or the error document to
     /// send back. Both are conformant Trust Task documents; neither is a
     /// transport-level failure. Both are issued by this registry and, with a
-    /// [`ReplySigner`], signed by it, in the family of the suite `doc`'s proof
-    /// names. That suite is read before the proof is checked: it only chooses
-    /// how the requester's own reply is signed (see [`ReplySigner`]).
+    /// [`ReplySigner`], signed by it: with a proof set when the registry's DID
+    /// document is hybrid or post-quantum, else in the family of the suite
+    /// `doc`'s proof names. That suite is read before the proof is checked: it
+    /// only chooses how the requester's own reply is signed (see
+    /// [`ReplySigner`]).
     pub async fn handle(
         &self,
         doc: TrustTask<Value>,
@@ -972,10 +974,11 @@ impl TaskHandler {
     }
 
     /// [`seal_reply`](Self::seal_reply) for a reply to a request whose proof
-    /// names `request_cryptosuite`: signed in that suite's family, with the
-    /// registry's ML-DSA key when it is an ML-DSA suite and the profile holds
-    /// one. The suite is the request's claim, whether or not its proof
-    /// verifies (see [`ReplySigner`]).
+    /// names `request_cryptosuite`. A classical registry signs in that suite's
+    /// family, with its ML-DSA key when it is an ML-DSA suite and it has one;
+    /// the suite is the request's claim, whether or not its proof verifies. A
+    /// hybrid or post-quantum registry signs with both algorithms whatever the
+    /// request names (see [`ReplySigner`]).
     pub async fn seal_reply_answering<P>(
         &self,
         mut reply: TrustTask<P>,
@@ -1079,7 +1082,7 @@ impl TaskHandler {
             return Err(doc.reject_with(new_id(), reason));
         }
         if let Err(reason) = verify_proof(&self.verifier, &doc).await {
-            return Err(doc.reject_with(new_id(), reason));
+            return Err(refuse_proof(&doc, new_id(), reason));
         }
         progress.proven_issuer = doc.issuer.clone();
         // Of a proof set, the first member: all are the issuer's and verified,
@@ -3391,6 +3394,83 @@ mod tests {
             .expect_err("the in-band issuer is not the sender");
 
         assert_signed_by(&err, &registry).await;
+    }
+
+    /// A hybrid registry signs everything it sends with both algorithms: an
+    /// accepted write, a refusal, a read. A caller that publishes an ML-DSA key
+    /// and signs with Ed25519 alone is told what is missing.
+    #[tokio::test]
+    async fn a_hybrid_registry_signs_with_both_and_asks_the_same_of_its_callers() {
+        use crate::trust_tasks::own_document::fixtures::{document, ed25519, ml_dsa_65};
+        use crate::trust_tasks::proof::posture_tests::resolving_caller;
+        use crate::trust_tasks::proof::{POST_QUANTUM_PROOF_REQUIRED, PostureVerifier};
+        use trust_tasks_proof::affinidi::{AffinidiSigner, sign_trust_task_set};
+
+        let registry = "did:web:registry.example";
+        let caller = "did:web:caller.example";
+        let own = [ed25519(registry, "a", 1), ml_dsa_65(registry, "b", 2)];
+        let keys = [ed25519(caller, "a", 3), ml_dsa_65(caller, "b", 4)];
+        let signer = ReplySigner::from_profile(registry, &own).expect("signing keys");
+        signer
+            .adopt(&document(registry, &[&own[0], &own[1]], Some("hybrid")))
+            .expect("its own document");
+
+        let f = fixture(vec![caller.to_string()]).await;
+        let handler = TaskHandler::new(
+            f.capabilities.dispatcher(),
+            registry,
+            vec![caller.to_string()],
+            Arc::new(PostureVerifier::over(
+                resolving_caller(&[&keys[0], &keys[1]]).await,
+                Some(signer.clone()),
+            )),
+        )
+        .with_dedup(Arc::new(MemoryMessageIdStore::default()))
+        .with_capabilities(f.capabilities.clone())
+        .with_reply_signer(signer);
+        let suites = |proof: &Option<trust_tasks_rs::ProofOrSet>| -> Vec<String> {
+            proof
+                .iter()
+                .flatten()
+                .map(|p| p.cryptosuite.clone())
+                .collect()
+        };
+        let both = ["eddsa-jcs-2022", "mldsa65-jcs-2024"];
+        let write = || {
+            let mut doc = unsigned(Some(caller), put_payload(caller));
+            doc.recipient = Some(registry.to_string());
+            doc
+        };
+
+        let refused = handler
+            .handle(signed(write(), &keys[0]).await, Some(caller))
+            .await
+            .expect_err("Ed25519 alone");
+        assert_eq!(code(&refused), "proofInvalid");
+        assert_eq!(
+            refused.payload.message.as_deref(),
+            Some(POST_QUANTUM_PROOF_REQUIRED)
+        );
+        assert!(!refused.payload.retryable);
+        assert_eq!(suites(&refused.proof), both);
+
+        let set = sign_trust_task_set(
+            &serde_json::to_value(write()).expect("serialises"),
+            &[&keys[0] as &dyn AffinidiSigner, &keys[1]],
+            SignOptions::new().with_proof_purpose(WRITE_PROOF_PURPOSE),
+        )
+        .await
+        .expect("signed");
+        let accepted = handler
+            .handle(serde_json::from_value(set).expect("parses"), Some(caller))
+            .await
+            .expect("both algorithms");
+        assert_eq!(suites(&accepted.proof), both);
+
+        let mut read = read_doc();
+        read.recipient = Some(registry.to_string());
+        let answer = handler.handle(read, None).await.expect("a read");
+        assert_eq!(suites(&answer.proof), both);
     }
 
     /// A reply follows the family of the request's proof: an ML-DSA-signed

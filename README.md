@@ -1680,7 +1680,9 @@ exactly as before.
   `post_quantum=true` on its `new message` line for such a message.
 - **Signatures stay classical by default.** The hybrid envelope protects
   confidentiality; who sent a message is still proven by the classical
-  agreement. Trust Task replies follow the suite the request's proof names:
+  agreement. Unless the registry's DID document declares a
+  [cryptographic posture](#cryptographic-posture-and-signing-keys), Trust Task
+  replies follow the suite the request's proof names:
   an ML-DSA suite is answered with the profile's ML-DSA key of the same
   parameter set, else its first ML-DSA key, and any other suite, or no proof,
   with its Ed25519 key. The suite is read before the proof is checked; it
@@ -1698,6 +1700,42 @@ exactly as before.
   startup: the hybrid envelope needs both. A `did:peer` cannot hold one (it
   would be longer than DID resolvers accept), so the registry's DID must be a
   did:web, did:webvh or did:scid.
+
+#### Cryptographic posture and signing keys
+
+The registry's own DID document decides which of its keys sign Trust Task
+replies, and with how many algorithms. The registry reads the published
+document at startup and every five minutes, so a changed posture, or a key
+taken out of the document, is followed without a restart. (New private keys
+still need one.)
+
+- **By role.** A key signs only when the document lists it under
+  `authentication`, and under `keyRoles.operational` when the document has
+  key roles. A key the document does not list, or marks `revoked` or expired,
+  never signs. Of two listed keys of one algorithm the registry holds, the
+  first listed signs.
+- **By posture.** The document's `cryptoPosture`, capped at what the document
+  publishes:
+
+  | Effective posture | Replies carry | A caller's proof |
+  | --- | --- | --- |
+  | none, or `classical` | one proof, in the family of the request's | is verified as it is |
+  | `hybrid` | a proof set: the classical key and the ML-DSA-65 key | must include one by an ML-DSA key if the caller's DID document lists one under `authentication` |
+  | `pq` | the same proof set | must include one by an ML-DSA key, and the caller must publish one |
+
+> **Before the registry goes hybrid, every caller that publishes an ML-DSA key
+> must sign with both keys.** A caller that still signs with Ed25519 alone is
+> refused with `proofInvalid` and a message saying what is missing, and the
+> registry logs its DID (`refused: this registry's DID document is hybrid or
+> post-quantum`). Callers must also accept a proof set on the reply
+> (trust-tasks-rs 0.48 and trust-tasks-proof 0.50 or later).
+
+A registry that does not hold a key its posture needs sends its replies
+unsigned and logs why, rather than sign with one algorithm. A VTA-managed
+registry with an ML-DSA-65 key answers tasks that need a proof `unavailable`
+until it has read its published document. A proof set adds about 5 KiB to a
+document, well inside the default 64 KiB limits (`TR_HTTP_MAX_BODY_BYTES`, and
+the TRQL client's on a response).
 
 ### Profile Config Options
 

@@ -19,6 +19,8 @@ affinidi-tdk.workspace = true
 # the DID document advertises with an ML-KEM-768 key (the messaging SDK turns
 # it on too; named here because the registry relies on it).
 affinidi-did-common = { workspace = true, features = ["post-quantum"] }
+# Tells which of its own keys the registry's DID document lists.
+affinidi-encoding.workspace = true
 trust-tasks-rs.workspace = true
 # See the workspace Cargo.toml: only for the types the messaging SDK takes.
 # `ml-dsa` compiles the ML-DSA key types (FIPS 204) into affinidi-crypto and

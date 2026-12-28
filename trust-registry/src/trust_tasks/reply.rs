@@ -13,25 +13,43 @@
 //! `permissionDenied` would make a requester give up on a write that would have
 //! succeeded, and a requester that accepted unsigned errors would have no way
 //! to tell it from the real one.
+//!
+//! # Which keys sign
+//!
+//! The registry's own DID document decides, by role: a held key signs only when
+//! the document lists it as an operational key
+//! ([`own_document`](crate::trust_tasks::own_document)). The document's
+//! cryptographic posture decides how many: a registry whose effective posture
+//! is `hybrid` or `pq` signs every reply with a proof set, one proof by its
+//! classical key and one by its ML-DSA-65 key.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
+use affinidi_did_common::posture::{CryptoPosture, crypto_posture};
+use affinidi_did_common::scid::strip_scid_src;
+use affinidi_tdk::did_common::Document;
 use affinidi_tdk::secrets_resolver::secrets::{KeyType, Secret};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tracing::{debug, info};
-use trust_tasks_proof::affinidi::{CryptoSuite, SignOptions, sign_trust_task};
+use tracing::{debug, error, info, warn};
+use trust_tasks_proof::affinidi::{
+    AffinidiSigner, CryptoSuite, SignOptions, sign_trust_task, sign_trust_task_set,
+};
 use trust_tasks_rs::TrustTask;
 
+use crate::trust_tasks::own_document::operational_methods;
 use crate::trust_tasks::proof::WRITE_PROOF_PURPOSE;
 
 /// The registry's operational signing keys, which sign every reply.
 ///
-/// A reply is signed in the family of the suite the request's proof names
+/// # A classical registry
+///
+/// Its document declares no cryptographic posture, or `classical`. A reply
+/// carries one proof, in the family of the suite the request's proof names
 /// ([`sign_answering`](Self::sign_answering)), read before that proof is
 /// checked (a read's proof is not checked at all):
 ///
-/// - an ML-DSA suite is answered with the profile's ML-DSA key of the same
+/// - an ML-DSA suite is answered with the registry's ML-DSA key of the same
 ///   parameter set, else its first ML-DSA key (ML-DSA-87 for a
 ///   `setup-trust-registry --post-quantum` profile, so an ML-DSA-44 or
 ///   ML-DSA-65 request gets an `mldsa87-jcs-2024` reply);
@@ -41,17 +59,97 @@ use crate::trust_tasks::proof::WRITE_PROOF_PURPOSE;
 /// The suite only chooses how the requester's own reply is signed: it travels
 /// inside the authcrypt envelope (or TLS), so no one else can change it. A
 /// requester whose trust-tasks-proof cannot verify ML-DSA cannot sign with it
-/// either, so it gets an ML-DSA reply only from a profile with no Ed25519 or
-/// P-256 key, whose default key is ML-DSA. A classical profile answers every
-/// request with its classical key.
+/// either, so it gets an ML-DSA reply only from a registry with no Ed25519 or
+/// P-256 key, whose default key is ML-DSA. A registry with classical keys only
+/// answers every request with its classical key.
+///
+/// # A hybrid or post-quantum registry
+///
+/// Its document's effective posture is `hybrid` or `pq`. Every reply carries a
+/// proof set, whatever the request was signed with: one proof by the classical
+/// key and one by the ML-DSA-65 key the document lists. Such a registry never
+/// answers with less than its document promises: when it does not hold a key
+/// the set needs, it signs nothing and says so in its log.
+///
+/// Clones share their state: a document [adopted](Self::adopt) through one is
+/// used by all.
 #[derive(Clone)]
 pub struct ReplySigner {
-    /// Answers every request that is not ML-DSA-signed: the profile's first
-    /// Ed25519 or P-256 key, or its first signing key when it holds neither.
-    default: SigningKey,
-    /// The profile's ML-DSA keys, in profile order, which answer ML-DSA-signed
-    /// requests. Empty for a classical profile.
-    post_quantum: Vec<SigningKey>,
+    /// The registry's DID, which every key belongs to.
+    did: Arc<str>,
+    /// Replaced whole, never changed in place, so each reply is signed from
+    /// one consistent reading of the document.
+    state: Arc<RwLock<Arc<State>>>,
+}
+
+/// What the registry's own DID document says about its posture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnPosture {
+    /// The document's effective posture.
+    Known(CryptoPosture),
+    /// The published document has not been read yet, and the registry holds
+    /// the ML-DSA-65 key a hybrid identity has, so it may turn out to be one.
+    Unread,
+}
+
+/// The keys held, and which of them sign.
+struct State {
+    held: Arc<[SigningKey]>,
+    posture: OwnPosture,
+    choice: Choice,
+}
+
+/// Which keys sign a reply.
+#[derive(Clone)]
+enum Choice {
+    /// One proof, by the key that answers the request.
+    One {
+        /// Answers every request that is not ML-DSA-signed: the first Ed25519
+        /// or P-256 key, or the first signing key when there is neither.
+        default: SigningKey,
+        /// The ML-DSA keys, which answer ML-DSA-signed requests. Empty for a
+        /// registry with classical keys only.
+        post_quantum: Vec<SigningKey>,
+    },
+    /// One proof by each of these keys, on every reply.
+    All(Vec<SigningKey>),
+    /// No reply can be signed as the document asks; the reason.
+    Nothing(String),
+}
+
+impl Choice {
+    /// One proof per reply, by one of `keys`; `None` when there are none.
+    fn one_of(keys: Vec<SigningKey>) -> Option<Self> {
+        let default = keys
+            .iter()
+            .find(|k| !k.is_ml_dsa())
+            .or_else(|| keys.first())?
+            .clone();
+        Some(Self::One {
+            default,
+            post_quantum: keys.into_iter().filter(SigningKey::is_ml_dsa).collect(),
+        })
+    }
+
+    /// The verification methods and suites, for comparing and logging.
+    fn describe(&self) -> Vec<String> {
+        let name = |k: &SigningKey| format!("{} ({})", k.secret.id, k.suite);
+        match self {
+            Self::One {
+                default,
+                post_quantum,
+            } => std::iter::once(default)
+                .chain(
+                    post_quantum
+                        .iter()
+                        .filter(|k| k.secret.id != default.secret.id),
+                )
+                .map(name)
+                .collect(),
+            Self::All(keys) => keys.iter().map(name).collect(),
+            Self::Nothing(_) => Vec::new(),
+        }
+    }
 }
 
 /// The suite of `doc`'s proof, which picks the key that signs the reply.
@@ -109,18 +207,37 @@ impl SigningKey {
     }
 }
 
+/// `doc` with a proof set: one proof by each of `keys`, over the same document.
+async fn sign_with_all<P: Serialize + DeserializeOwned>(
+    keys: &[SigningKey],
+    doc: &TrustTask<P>,
+) -> Result<TrustTask<P>, String> {
+    // A set of one is a single proof, which every verifier reads.
+    if let [only] = keys {
+        return only.sign(doc).await;
+    }
+    let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+    let signers: Vec<&dyn AffinidiSigner> = keys
+        .iter()
+        .map(|k| k.secret.as_ref() as &dyn AffinidiSigner)
+        .collect();
+    let signed = sign_trust_task_set(
+        &value,
+        &signers,
+        SignOptions::new().with_proof_purpose(WRITE_PROOF_PURPOSE),
+    )
+    .await
+    .map_err(|e| format!("with a proof set: {e}"))?;
+    serde_json::from_value(signed).map_err(|e| e.to_string())
+}
+
 impl std::fmt::Debug for ReplySigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
         f.debug_struct("ReplySigner")
-            .field("verification_method", &self.default.secret.id)
-            .field(
-                "post_quantum",
-                &self
-                    .post_quantum
-                    .iter()
-                    .map(|k| k.secret.id.as_str())
-                    .collect::<Vec<_>>(),
-            )
+            .field("did", &self.did)
+            .field("posture", &state.posture)
+            .field("keys", &state.choice.describe())
             .finish_non_exhaustive()
     }
 }
@@ -162,121 +279,330 @@ impl ReplySigner {
     /// of the registry's DID, listed there under `authentication`; `None` if
     /// it is not a key type that can sign.
     pub fn new(secret: Secret) -> Option<Self> {
-        Some(Self {
-            default: SigningKey::new(secret)?,
-            post_quantum: Vec::new(),
-        })
+        let did: Arc<str> = secret.id.split('#').next().unwrap_or_default().into();
+        Self::holding(did, vec![SigningKey::new(secret)?])
     }
 
     /// The operational keys among a DIDComm profile's `secrets`: the signing
     /// keys that are verification methods of `did`. The profile's other keys
     /// are key-agreement keys, which cannot sign. `None` when it holds no
     /// signing key.
+    ///
+    /// Until a DID document is [adopted](Self::adopt), the registry is taken
+    /// for classical and every signing key of the profile for operational.
     pub fn from_profile(did: &str, secrets: &[Secret]) -> Option<Self> {
         let keys: Vec<SigningKey> = secrets
             .iter()
             .filter(|s| s.id.split('#').next() == Some(did) && s.id.contains('#'))
             .filter_map(|s| SigningKey::new(s.clone()))
             .collect();
-        let default = keys
-            .iter()
-            .find(|k| !k.is_ml_dsa())
-            .or_else(|| keys.first())?
-            .clone();
-        let post_quantum = keys.into_iter().filter(SigningKey::is_ml_dsa).collect();
+        Self::holding(did.into(), keys)
+    }
+
+    fn holding(did: Arc<str>, keys: Vec<SigningKey>) -> Option<Self> {
+        let choice = Choice::one_of(keys.clone())?;
         Some(Self {
-            default,
-            post_quantum,
+            did,
+            state: Arc::new(RwLock::new(Arc::new(State {
+                held: keys.into(),
+                posture: OwnPosture::Known(CryptoPosture::Classical),
+                choice,
+            }))),
         })
     }
 
     /// The operational keys of the registry `config` describes: its DIDComm
-    /// profile's signing keys.
+    /// profile's signing keys, chosen by the DID document the configuration
+    /// carries, if any.
+    ///
+    /// A VTA-managed identity's authoritative document is the one the VTA
+    /// published, which the configuration does not hold. When the profile has
+    /// an ML-DSA-65 key, that document may declare a posture, so until it is
+    /// [adopted](Self::adopt) the posture is [`OwnPosture::Unread`] and
+    /// replies are signed with a proof set.
     pub fn for_config(config: &crate::configs::TrustRegistryConfig) -> Option<Self> {
-        let profile = &config.didcomm_config.profile_config;
-        Self::from_profile(&profile.did, &profile.secrets)
+        let didcomm = &config.didcomm_config;
+        let profile = &didcomm.profile_config;
+        let signer = Self::from_profile(&profile.did, &profile.secrets)?;
+        if let Some(document) = &didcomm.did_document {
+            match serde_json::from_value::<Document>(document.clone()) {
+                Ok(document) => {
+                    if let Err(e) = signer.adopt(&document) {
+                        warn!("the configured DID document does not choose the signing keys: {e}");
+                    }
+                }
+                Err(e) => warn!(
+                    "the configured DID document cannot be read, so it does not choose the \
+                     signing keys: {e}"
+                ),
+            }
+        }
+        #[cfg(feature = "vta")]
+        if didcomm.vta.is_some() {
+            signer.expect_published_document();
+        }
+        Some(signer)
     }
 
-    /// The verification method that answers requests not signed with ML-DSA.
-    pub fn verification_method(&self) -> &str {
-        &self.default.secret.id
+    /// Wait for the published document before deciding the posture, when the
+    /// keys held are those a hybrid identity has: replies are signed with both
+    /// algorithms meanwhile.
+    #[cfg(any(feature = "vta", test))]
+    pub(crate) fn expect_published_document(&self) {
+        let held = self.state().held.clone();
+        let Some(ml_dsa) = held.iter().find(|k| is_ml_dsa_65(k)) else {
+            return;
+        };
+        let keys = held
+            .iter()
+            .find(|k| !k.is_ml_dsa())
+            .into_iter()
+            .chain([ml_dsa])
+            .cloned()
+            .collect();
+        self.replace(State {
+            held: held.clone(),
+            posture: OwnPosture::Unread,
+            choice: Choice::All(keys),
+        });
     }
 
-    /// `doc` with a proof by the key that answers requests not signed with
-    /// ML-DSA. `doc.issuer` must already be the DID this key belongs to.
+    /// Take the registry's own DID `document` as the one that says which held
+    /// keys sign, and with how many algorithms. Returns whether that changed
+    /// anything.
+    ///
+    /// A key signs only when the document lists it for operational messages
+    /// (under `authentication`, and `keyRoles.operational` when it has key
+    /// roles) with the public half held here: a key that is
+    /// staged and not yet published, or revoked, or removed from the document,
+    /// never does. Of two keys of one algorithm (a rotated pair during its
+    /// overlap) the first the document lists signs, of those held.
+    ///
+    /// # Errors
+    /// The document is another DID's. Nothing changes.
+    pub fn adopt(&self, document: &Document) -> Result<bool, String> {
+        if strip_scid_src(document.id.as_str()) != strip_scid_src(&self.did) {
+            return Err(format!(
+                "it is the document of {}, not of {}",
+                document.id, self.did
+            ));
+        }
+        let before = self.state();
+        let report = crypto_posture(document);
+        let posture = OwnPosture::Known(report.effective);
+        let choice = choose(document, &before.held, report.effective);
+        let changed = before.posture != posture || before.choice.describe() != choice.describe();
+        if !changed {
+            return Ok(false);
+        }
+        if let Some(declared) = report.declared
+            && declared != report.effective
+        {
+            warn!(
+                declared = %declared,
+                effective = %report.effective,
+                gaps = ?report.gaps,
+                "the registry's DID document declares a cryptographic posture it does not \
+                 meet, so the registry acts on the lower one"
+            );
+        }
+        self.replace(State {
+            held: before.held.clone(),
+            posture,
+            choice,
+        });
+        Ok(true)
+    }
+
+    fn state(&self) -> Arc<State> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn replace(&self, state: State) {
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(state);
+    }
+
+    /// The registry's DID.
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// The posture the registry's own document gives it, which also decides
+    /// what it asks of the proofs it verifies
+    /// ([`build_verifier_for`](crate::trust_tasks::build_verifier_for)).
+    pub fn posture(&self) -> OwnPosture {
+        self.state().posture
+    }
+
+    /// The verification method that answers requests not signed with ML-DSA;
+    /// of a proof set, its first member's. `None` when no key signs.
+    pub fn verification_method(&self) -> Option<String> {
+        match &self.state().choice {
+            Choice::One { default, .. } => Some(default.secret.id.clone()),
+            Choice::All(keys) => keys.first().map(|k| k.secret.id.clone()),
+            Choice::Nothing(_) => None,
+        }
+    }
+
+    /// `doc` signed as a reply to a request that carried no proof.
+    /// `doc.issuer` must already be the DID the keys belong to.
     pub async fn sign<P: Serialize + DeserializeOwned>(
         &self,
         doc: &TrustTask<P>,
     ) -> Result<TrustTask<P>, String> {
-        self.default.sign(doc).await
+        self.sign_answering(doc, None).await
     }
 
     /// `doc`, a reply to a request whose proof is under `request_cryptosuite`
-    /// (`None`: the request carried none), with a proof by the key that
-    /// answers it (see [`ReplySigner`]). `doc.issuer` must already be the DID
-    /// the keys belong to.
+    /// (`None`: the request carried none), signed as the registry's document
+    /// asks (see [`ReplySigner`]). `doc.issuer` must already be the DID the
+    /// keys belong to.
     pub async fn sign_answering<P: Serialize + DeserializeOwned>(
         &self,
         doc: &TrustTask<P>,
         request_cryptosuite: Option<&str>,
     ) -> Result<TrustTask<P>, String> {
-        let key = self.key_answering(request_cryptosuite);
-        let signed = key.sign(doc).await?;
+        let keys = self.keys_answering(request_cryptosuite)?;
+        let signed = sign_with_all(&keys, doc).await?;
         debug!(
             reply = %doc.id,
-            key = %key.secret.id,
-            cryptosuite = %key.suite,
+            keys = ?keys.iter().map(|k| k.secret.id.as_str()).collect::<Vec<_>>(),
             request_cryptosuite = request_cryptosuite.unwrap_or("none"),
             "Trust Task reply signed"
         );
         Ok(signed)
     }
 
-    /// The key that answers a request whose proof is under
-    /// `request_cryptosuite`: an ML-DSA key of the same parameter set when the
-    /// profile holds one, else its first ML-DSA key, for an ML-DSA suite; the
-    /// default key for anything else, or when the profile has no ML-DSA key.
+    /// The keys that sign the reply to a request whose proof is under
+    /// `request_cryptosuite`. Under a posture above classical, always the same
+    /// ones. Otherwise one: an ML-DSA key of the same parameter set when there
+    /// is one, else the first ML-DSA key, for an ML-DSA suite; the default key
+    /// for anything else, or when there is no ML-DSA key.
     ///
     /// The suite is the requester's claim, read whether or not its proof
     /// verifies (a refusal is signed too). Following it is safe: it only
     /// chooses which of the registry's own keys signs, and a requester that
     /// claims an ML-DSA suite it cannot verify refuses only its own reply.
-    fn key_answering(&self, request_cryptosuite: Option<&str>) -> &SigningKey {
-        match request_cryptosuite {
-            Some(suite) if suite.starts_with(ML_DSA_SUITE_PREFIX) => self
-                .post_quantum
-                .iter()
-                .find(|k| k.suite.to_string() == suite)
-                .or_else(|| self.post_quantum.first())
-                .unwrap_or(&self.default),
-            _ => &self.default,
+    fn keys_answering(&self, request_cryptosuite: Option<&str>) -> Result<Vec<SigningKey>, String> {
+        match &self.state().choice {
+            Choice::All(keys) => Ok(keys.clone()),
+            Choice::Nothing(reason) => Err(reason.clone()),
+            Choice::One {
+                default,
+                post_quantum,
+            } => Ok(vec![
+                match request_cryptosuite {
+                    Some(suite) if suite.starts_with(ML_DSA_SUITE_PREFIX) => post_quantum
+                        .iter()
+                        .find(|k| k.suite.to_string() == suite)
+                        .or_else(|| post_quantum.first())
+                        .unwrap_or(default),
+                    _ => default,
+                }
+                .clone(),
+            ]),
         }
     }
 
-    /// Log, once at startup, which keys sign replies.
+    /// Log which keys sign replies: at startup, and when a document read later
+    /// changes them.
     pub(crate) fn log_keys(&self) {
-        match self.post_quantum.first() {
-            Some(post_quantum) if !self.default.is_ml_dsa() => info!(
-                key = %self.default.secret.id,
-                suite = %self.default.suite,
-                post_quantum_key = %post_quantum.secret.id,
-                post_quantum_suite = %post_quantum.suite,
-                "Trust Task replies follow the request's proof: a request whose proof names an \
-                 ML-DSA suite is answered with the post-quantum key, any other with the \
-                 classical key"
+        let state = self.state();
+        match &state.choice {
+            Choice::One {
+                default,
+                post_quantum,
+            } => match post_quantum.first() {
+                Some(post_quantum) if !default.is_ml_dsa() => info!(
+                    key = %default.secret.id,
+                    suite = %default.suite,
+                    post_quantum_key = %post_quantum.secret.id,
+                    post_quantum_suite = %post_quantum.suite,
+                    "Trust Task replies follow the request's proof: a request whose proof names \
+                     an ML-DSA suite is answered with the post-quantum key, any other with the \
+                     classical key"
+                ),
+                _ => info!(
+                    key = %default.secret.id,
+                    suite = %default.suite,
+                    "Trust Task replies are signed with this key"
+                ),
+            },
+            Choice::All(_) => info!(
+                keys = ?state.choice.describe(),
+                posture = ?state.posture,
+                "Trust Task replies are signed with every one of these keys, and a caller whose \
+                 DID document publishes an ML-DSA key must sign with it"
             ),
-            _ => info!(
-                key = %self.default.secret.id,
-                suite = %self.default.suite,
-                "Trust Task replies are signed with this key"
+            Choice::Nothing(reason) => error!(
+                "Trust Task replies go out unsigned, and a requester that checks proofs will \
+                 not accept them: {reason}"
             ),
         }
     }
 }
 
+/// Which of the `held` keys sign, for a registry with this DID `document` and
+/// effective `posture`.
+fn choose(document: &Document, held: &[SigningKey], posture: CryptoPosture) -> Choice {
+    let methods = operational_methods(document);
+    // In the document's order, so of a rotated pair the key listed first (the
+    // one its peers have known longest) signs while both are held.
+    let usable: Vec<SigningKey> = methods
+        .iter()
+        .filter_map(|m| held.iter().find(|k| m.is(&k.secret)))
+        .cloned()
+        .collect();
+    let nothing = |what: &str| {
+        Choice::Nothing(format!(
+            "the registry holds no {what} that its DID document {} lists for operational \
+             messages; it lists {:?}, and the registry holds {:?}",
+            document.id,
+            methods.iter().map(|m| m.id()).collect::<Vec<_>>(),
+            held.iter()
+                .map(|k| k.secret.id.as_str())
+                .collect::<Vec<_>>(),
+        ))
+    };
+    if posture == CryptoPosture::Classical {
+        return Choice::one_of(usable).unwrap_or_else(|| nothing("signing key"));
+    }
+    // Never fewer algorithms than the document promises: a reply signed with
+    // the classical key alone is what the posture rules out.
+    let mut keys = Vec::with_capacity(2);
+    match usable.iter().find(|k| !k.is_ml_dsa()) {
+        Some(classical) => keys.push(classical.clone()),
+        None if methods.iter().any(|m| m.is_classical()) => {
+            return nothing("classical signing key");
+        }
+        None => {}
+    }
+    match usable.iter().find(|k| is_ml_dsa_65(k)) {
+        Some(ml_dsa) => keys.push(ml_dsa.clone()),
+        None => return nothing("ML-DSA-65 key"),
+    }
+    Choice::All(keys)
+}
+
+/// Whether `key` is of the parameter set the 2026 suite signs operational
+/// messages with (`vta/dids/_shared/0.7` §21.2).
+fn is_ml_dsa_65(key: &SigningKey) -> bool {
+    key.suite == CryptoSuite::MlDsa65Jcs2024
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one key of a classical registry that answers `request`.
+    fn the_key_answering(signer: &ReplySigner, request: Option<&str>) -> SigningKey {
+        let mut keys = signer.keys_answering(request).expect("a key signs");
+        assert_eq!(keys.len(), 1, "a classical registry signs with one key");
+        keys.remove(0)
+    }
 
     #[test]
     fn the_operational_key_is_picked_over_the_key_agreement_key() {
@@ -287,7 +613,7 @@ mod tests {
         signing.id = format!("{did}#key-1");
 
         let signer = ReplySigner::from_profile(did, &[agreement, signing]).expect("a signer");
-        assert_eq!(signer.verification_method(), format!("{did}#key-1"));
+        assert_eq!(signer.verification_method(), Some(format!("{did}#key-1")));
     }
 
     /// Each ML-DSA parameter set signs with its own suite, in that suite's
@@ -392,9 +718,9 @@ mod tests {
             assert_eq!(read.get_key_type(), generated.get_key_type());
 
             let signer = ReplySigner::from_profile(did, &[read]).expect("a signer");
-            assert_eq!(signer.verification_method(), format!("{did}#key-1"));
+            assert_eq!(signer.verification_method(), Some(format!("{did}#key-1")));
             assert_eq!(
-                Some(signer.default.suite),
+                Some(the_key_answering(&signer, None).suite),
                 suite_for(generated.get_key_type())
             );
         }
@@ -420,7 +746,7 @@ mod tests {
         reversed.reverse();
         for secrets in [post_quantum_profile(did), reversed] {
             let signer = ReplySigner::from_profile(did, &secrets).expect("a signer");
-            assert_eq!(signer.verification_method(), format!("{did}#key-1"));
+            assert_eq!(signer.verification_method(), Some(format!("{did}#key-1")));
             for (request, key, suite) in [
                 (
                     Some("mldsa87-jcs-2024"),
@@ -446,7 +772,7 @@ mod tests {
                 ),
                 (None, "key-1", CryptoSuite::EddsaJcs2022),
             ] {
-                let chosen = signer.key_answering(request);
+                let chosen = the_key_answering(&signer, request);
                 assert_eq!(chosen.secret.id, format!("{did}#{key}"), "{request:?}");
                 assert_eq!(chosen.suite, suite, "{request:?}");
             }
@@ -469,7 +795,7 @@ mod tests {
             ("mldsa87-jcs-2024", "key-3"),
             ("mldsa65-jcs-2024", "key-3"),
         ] {
-            let chosen = signer.key_answering(Some(request));
+            let chosen = the_key_answering(&signer, Some(request));
             assert_eq!(chosen.secret.id, format!("{did}#{key}"), "{request}");
         }
     }
@@ -481,7 +807,7 @@ mod tests {
         let did = "did:web:registry.example";
         let classical: Vec<Secret> = post_quantum_profile(did).into_iter().take(2).collect();
         let signer = ReplySigner::from_profile(did, &classical).expect("a signer");
-        let chosen = signer.key_answering(Some("mldsa87-jcs-2024"));
+        let chosen = the_key_answering(&signer, Some("mldsa87-jcs-2024"));
         assert_eq!(chosen.suite, CryptoSuite::EddsaJcs2022);
 
         let ml_dsa_only = vec![Secret::generate_ml_dsa_87(
@@ -490,7 +816,7 @@ mod tests {
         )];
         let signer = ReplySigner::from_profile(did, &ml_dsa_only).expect("a signer");
         for request in [None, Some("eddsa-jcs-2022"), Some("mldsa87-jcs-2024")] {
-            let chosen = signer.key_answering(request);
+            let chosen = the_key_answering(&signer, request);
             assert_eq!(chosen.suite, CryptoSuite::MlDsa87Jcs2024, "{request:?}");
         }
     }
@@ -532,5 +858,246 @@ mod tests {
         let mut other = Secret::generate_ed25519(None, Some(&[1; 32]));
         other.id = "did:example:someone-else#key-1".to_string();
         assert!(ReplySigner::from_profile("did:example:registry", &[other]).is_none());
+    }
+
+    use crate::trust_tasks::own_document::fixtures::{
+        document, document_json, ed25519, ml_dsa_65, parse,
+    };
+
+    const DID: &str = "did:web:registry.example";
+
+    fn signer_for(held: &[&Secret], document: &Document) -> ReplySigner {
+        let held: Vec<Secret> = held.iter().map(|s| (*s).clone()).collect();
+        let signer = ReplySigner::from_profile(DID, &held).expect("a signer");
+        signer.adopt(document).expect("its own document");
+        signer
+    }
+
+    /// The fragments of the keys that answer `request`, in order.
+    fn signs_with(signer: &ReplySigner, request: Option<&str>) -> Vec<String> {
+        signer
+            .keys_answering(request)
+            .expect("keys sign")
+            .iter()
+            .map(|k| k.secret.id.rsplit('#').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[allow(deprecated)] // the 0.1 record type names the document
+    fn reply() -> TrustTask<serde_json::Value> {
+        use trust_tasks_rs::Payload as _;
+        let mut doc = TrustTask::new(
+            "reply-1",
+            crate::trust_tasks::payloads::RecordPutRequest::type_uri(),
+            serde_json::json!({}),
+        );
+        doc.issuer = Some(DID.to_string());
+        doc
+    }
+
+    /// Whatever the request was signed with, both algorithms answer it, and
+    /// each member verifies over the reply.
+    #[tokio::test]
+    async fn a_hybrid_registry_answers_every_request_with_both_algorithms() {
+        use affinidi_tdk::did_resolver::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        use trust_tasks_proof::affinidi::{CachedDidResolver, Verifier};
+        use trust_tasks_rs::ProofVerifier as _;
+
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        for posture in ["hybrid", "pq"] {
+            let document = document(DID, &[&classical, &ml_dsa], Some(posture));
+            // Profile order does not matter.
+            let signer = signer_for(&[&ml_dsa, &classical], &document);
+            let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .expect("a resolver cache");
+            client.add_did_document(DID, document).await;
+            // As a requester that requires the ML-DSA proof verifies it.
+            let requester =
+                Verifier::with_resolver(Arc::new(CachedDidResolver::new(Arc::new(client))))
+                    .with_published_algorithm_rule(true);
+
+            for request in [
+                None,
+                Some("eddsa-jcs-2022"),
+                Some("mldsa44-jcs-2024"),
+                Some("some-future-suite"),
+            ] {
+                let signed = signer
+                    .sign_answering(&reply(), request)
+                    .await
+                    .expect("signed");
+                let members: Vec<_> = signed.proof.iter().flatten().collect();
+                assert_eq!(
+                    members
+                        .iter()
+                        .map(|p| (p.cryptosuite.as_str(), p.verification_method.as_str()))
+                        .collect::<Vec<_>>(),
+                    [
+                        ("eddsa-jcs-2022", classical.id.as_str()),
+                        ("mldsa65-jcs-2024", ml_dsa.id.as_str()),
+                    ],
+                    "{posture} {request:?}"
+                );
+                assert!(
+                    members
+                        .iter()
+                        .all(|p| p.proof_purpose == WRITE_PROOF_PURPOSE)
+                );
+                requester.verify(&signed).await.expect("the set verifies");
+            }
+        }
+    }
+
+    /// The set costs a reply less than 6 KiB, so it fits wherever the reply
+    /// did with room to spare (`TR_HTTP_MAX_BODY_BYTES` and the TRQL client's
+    /// response limit are 64 KiB by default, a mediator's message limit 1 MiB).
+    #[tokio::test]
+    async fn a_proof_set_adds_less_than_6_kib() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let signer = signer_for(
+            &[&classical, &ml_dsa],
+            &document(DID, &[&classical, &ml_dsa], Some("hybrid")),
+        );
+        let size = |doc: &TrustTask<serde_json::Value>| serde_json::to_vec(doc).unwrap().len();
+        let signed = signer.sign(&reply()).await.expect("signed");
+        let added = size(&signed) - size(&reply());
+        assert!((4_000..6 * 1024).contains(&added), "{added} bytes");
+    }
+
+    /// Old and new keys side by side, as in a rotation's overlap: of the keys
+    /// held, the ones the document lists sign, one per algorithm.
+    #[test]
+    fn of_a_rotated_pair_the_held_and_listed_key_signs() {
+        let old = (ed25519(DID, "old", 1), ml_dsa_65(DID, "old-pq", 2));
+        let new = (ed25519(DID, "new", 3), ml_dsa_65(DID, "new-pq", 4));
+        let both = document(DID, &[&old.0, &old.1, &new.0, &new.1], Some("hybrid"));
+
+        // Staged: both are published, the old ones are listed first.
+        let signer = signer_for(&[&new.1, &new.0, &old.1, &old.0], &both);
+        assert_eq!(signs_with(&signer, None), ["old", "old-pq"]);
+        // Switched: the VTA hands out the new ones only.
+        let signer = signer_for(&[&new.0, &new.1], &both);
+        assert_eq!(signs_with(&signer, None), ["new", "new-pq"]);
+
+        // Not published yet: held, but never used.
+        let before = document(DID, &[&old.0, &old.1], Some("hybrid"));
+        let signer = signer_for(&[&new.0, &new.1, &old.0, &old.1], &before);
+        assert_eq!(signs_with(&signer, None), ["old", "old-pq"]);
+        // Retired: the document changes while the registry runs.
+        let after = document(DID, &[&new.0, &new.1], Some("hybrid"));
+        assert_eq!(signer.adopt(&after), Ok(true));
+        assert_eq!(signs_with(&signer, None), ["new", "new-pq"]);
+        assert_eq!(signer.adopt(&after), Ok(false), "nothing changed");
+    }
+
+    /// The same for a classical registry, whose one key follows the document.
+    #[test]
+    fn a_classical_registry_signs_with_a_listed_key_only() {
+        let (old, new) = (ed25519(DID, "old", 1), ed25519(DID, "new", 2));
+        let signer = signer_for(&[&new, &old], &document(DID, &[&old], None));
+        assert_eq!(signs_with(&signer, None), ["old"]);
+
+        let mut revoked = document_json(DID, &[&old, &new], None);
+        revoked["verificationMethod"][0]["revoked"] = serde_json::json!("2026-01-01T00:00:00Z");
+        signer.adopt(&parse(revoked)).unwrap();
+        assert_eq!(signs_with(&signer, None), ["new"]);
+    }
+
+    /// An ML-DSA key published without a posture changes nothing: a request is
+    /// answered in its own family with one proof.
+    #[test]
+    fn without_a_posture_one_key_answers() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        for posture in [None, Some("classical"), Some("unheard-of")] {
+            let signer = signer_for(
+                &[&classical, &ml_dsa],
+                &document(DID, &[&classical, &ml_dsa], posture),
+            );
+            assert_eq!(
+                signer.posture(),
+                OwnPosture::Known(CryptoPosture::Classical)
+            );
+            assert_eq!(signs_with(&signer, None), ["a"], "{posture:?}");
+            assert_eq!(signs_with(&signer, Some("mldsa65-jcs-2024")), ["b"]);
+        }
+    }
+
+    /// A hybrid registry that lacks one of the two keys signs nothing: a reply
+    /// with the other alone would be weaker than its document says.
+    #[tokio::test]
+    async fn a_hybrid_registry_never_signs_with_one_algorithm_alone() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let document = document(DID, &[&classical, &ml_dsa], Some("hybrid"));
+        for (held, missing) in [(&classical, "ML-DSA-65"), (&ml_dsa, "classical")] {
+            let signer = signer_for(&[held], &document);
+            let err = signer.sign(&reply()).await.expect_err("refused");
+            assert!(err.contains(missing), "{err}");
+            assert_eq!(signer.verification_method(), None);
+        }
+    }
+
+    /// Until a VTA-managed identity's published document is read, replies
+    /// carry both algorithms; with no ML-DSA-65 key it cannot be hybrid and
+    /// nothing waits.
+    #[test]
+    fn an_unread_document_never_lowers_the_replies() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let signer = ReplySigner::from_profile(DID, &[ml_dsa.clone(), classical.clone()]).unwrap();
+        signer.expect_published_document();
+        assert_eq!(signer.posture(), OwnPosture::Unread);
+        assert_eq!(signs_with(&signer, None), ["a", "b"]);
+        // It turns out classical.
+        signer
+            .adopt(&document(DID, &[&classical, &ml_dsa], None))
+            .unwrap();
+        assert_eq!(signs_with(&signer, None), ["a"]);
+
+        let signer = ReplySigner::from_profile(DID, &post_quantum_profile(DID)).unwrap();
+        signer.expect_published_document();
+        assert_eq!(
+            signer.posture(),
+            OwnPosture::Known(CryptoPosture::Classical)
+        );
+    }
+
+    /// Clones share what a document chose, and another DID's document chooses
+    /// nothing.
+    #[test]
+    fn a_document_is_adopted_by_every_clone_and_only_for_its_own_did() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let signer = ReplySigner::from_profile(DID, &[classical.clone(), ml_dsa.clone()]).unwrap();
+        let clone = signer.clone();
+        signer
+            .adopt(&document(
+                "did:web:other.example",
+                &[&classical],
+                Some("hybrid"),
+            ))
+            .expect_err("another DID's");
+        assert_eq!(clone.posture(), OwnPosture::Known(CryptoPosture::Classical));
+        signer
+            .adopt(&document(DID, &[&classical, &ml_dsa], Some("hybrid")))
+            .unwrap();
+        assert_eq!(clone.posture(), OwnPosture::Known(CryptoPosture::Hybrid));
+    }
+
+    /// The document a configuration carries chooses the keys.
+    #[test]
+    fn the_configured_document_chooses_the_keys() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let mut config = crate::configs::TrustRegistryConfig::embedded("/nonexistent");
+        config.didcomm_config.profile_config.did = DID.to_string();
+        config.didcomm_config.profile_config.secrets = vec![classical.clone(), ml_dsa.clone()];
+        let posture = |config: &crate::configs::TrustRegistryConfig| {
+            ReplySigner::for_config(config).expect("a signer").posture()
+        };
+        assert_eq!(
+            posture(&config),
+            OwnPosture::Known(CryptoPosture::Classical)
+        );
+        config.didcomm_config.did_document =
+            Some(document_json(DID, &[&classical, &ml_dsa], Some("hybrid")));
+        assert_eq!(posture(&config), OwnPosture::Known(CryptoPosture::Hybrid));
     }
 }
