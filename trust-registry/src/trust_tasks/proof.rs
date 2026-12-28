@@ -1877,6 +1877,44 @@ pub(crate) mod posture_tests {
         }
     }
 
+    /// An ML-DSA key listed only under `assertionMethod` signs credentials, not
+    /// requests: a hybrid registry does not ask for it, and refuses a proof by
+    /// it as any other by a key the caller does not list for this.
+    #[tokio::test]
+    async fn an_ml_dsa_key_for_credentials_only_is_not_asked_for() {
+        use crate::trust_tasks::own_document::fixtures::{document_json, parse};
+        use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let mut published = document_json(CALLER, &[&classical, &ml_dsa], None);
+        published["assertionMethod"] = published["authentication"].clone();
+        published["authentication"] = serde_json::json!([classical.id]);
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        client.add_did_document(CALLER, parse(published)).await;
+        let keys: Arc<dyn ProofPurposeResolver> =
+            Arc::new(AuthenticationKeyResolver::new(Arc::new(client)));
+
+        for (posture, alone) in [
+            ("hybrid", None),
+            ("pq", Some(POST_QUANTUM_KEY_REQUIRED.to_string())),
+        ] {
+            let verifier: Arc<dyn DynProofVerifier> = Arc::new(PostureVerifier::over(
+                keys.clone(),
+                Some(registry_with(Some(posture))),
+            ));
+            let doc = signed_by(&[&classical]).await;
+            let refused = refusal_reason(verify_proof(&verifier, &doc).await);
+            assert_eq!(refused, alone, "{posture}: Ed25519 alone");
+            let doc = signed_by(&[&classical, &ml_dsa]).await;
+            let refused = refusal_reason(verify_proof(&verifier, &doc).await);
+            assert!(
+                refused.is_some(),
+                "{posture}: a set with the credential key"
+            );
+        }
+    }
+
     /// A posture change reaches a verifier already in use, and a document not
     /// read yet refuses for now rather than guess.
     #[tokio::test]

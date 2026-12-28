@@ -24,10 +24,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   has the effective posture `hybrid` or `pq`, every reply, errors included,
   carries a proof set: one proof by its classical key and one by its ML-DSA-65
   key. Such a registry refuses a caller whose document publishes an ML-DSA key
-  and who does not sign with it (`proofInvalid`, with a message saying what is
-  missing) and logs the caller's DID; a `pq` one also refuses a caller that
-  publishes none. **Every caller that publishes an ML-DSA key must sign with
-  both keys before the registry goes hybrid.** A registry whose document
+  under `authentication` and who does not sign with it (`proofInvalid`, with a
+  message saying what is missing) and logs the caller's DID; a `pq` one also
+  refuses a caller that publishes none there. **Every caller that publishes an
+  ML-DSA key under `authentication` must sign with both keys before the
+  registry goes hybrid.** A registry whose document
   declares no posture, or `classical`, signs and verifies as before. See
   [Cryptographic posture and signing keys](README.md#cryptographic-posture-and-signing-keys).
 

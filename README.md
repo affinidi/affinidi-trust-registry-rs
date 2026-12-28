@@ -1724,7 +1724,10 @@ still need one.)
   | `pq` | the same proof set | must include one by an ML-DSA key, and the caller must publish one |
 
 > **Before the registry goes hybrid, every caller that publishes an ML-DSA key
-> must sign with both keys.** A caller that still signs with Ed25519 alone is
+> under `authentication` must sign with both keys.** An ML-DSA key listed only
+> under `assertionMethod` signs credentials, not requests: a caller with one
+> goes on signing with its classical key, and `pq` counts it as publishing
+> none. A caller that still signs with Ed25519 alone is
 > refused with `proofInvalid` and a message saying what is missing, and the
 > registry logs its DID (`refused: this registry's DID document is hybrid or
 > post-quantum`). Callers must also accept a proof set on the reply
