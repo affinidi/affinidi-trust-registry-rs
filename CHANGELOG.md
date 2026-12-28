@@ -53,6 +53,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A registry with a DID and no signing key holds callers to its document's
+  posture**, with a host's own verifier too. It verified each proof as it is,
+  whatever its document said. Until its document has been read, tasks that need
+  a proof are answered `unavailable`: such a registry needs a DID that
+  resolves, or `didcomm_config.did_document`. `ReplySigner::for_config` returns a signer
+  for such a registry, whose `can_sign` is `false`; it returned `None`.
+- **A lowered posture is logged as a warning** with the old and the new value.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`

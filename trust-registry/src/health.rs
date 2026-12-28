@@ -125,9 +125,9 @@ pub struct RegistryHealth {
     verifier_did_key_only: RwLock<Option<bool>>,
     /// The advertised-vs-served transport check: `None` until it has run.
     transports: RwLock<Option<TransportState>>,
-    /// What signs the registry's replies, `None` when it holds no signing key.
-    /// Unset for a registry without a DID, which has no replies to sign.
-    reply_signer: OnceLock<Option<ReplySigner>>,
+    /// What signs the registry's replies. Unset for a registry without a DID,
+    /// which has no replies to sign.
+    reply_signer: OnceLock<ReplySigner>,
     storage: StorageProbe,
 }
 
@@ -228,15 +228,13 @@ impl RegistryHealth {
     /// Report whether `signer` can sign replies as the registry's DID document
     /// asks. It is asked on every report, so the field follows the document in
     /// both directions. Only the first signer attached is used.
-    pub(crate) fn attach_reply_signer(&self, signer: Option<ReplySigner>) {
+    pub(crate) fn attach_reply_signer(&self, signer: ReplySigner) {
         let _ = self.reply_signer.set(signer);
     }
 
     /// Whether replies are signed; `None` when nothing is attached.
     fn replies_signed(&self) -> Option<bool> {
-        self.reply_signer
-            .get()
-            .map(|signer| signer.as_ref().is_some_and(ReplySigner::can_sign))
+        self.reply_signer.get().map(ReplySigner::can_sign)
     }
 
     /// Probe `repository` when `/health` is asked (see [`report`](Self::report)).
@@ -714,7 +712,7 @@ mod tests {
         assert!(health.to_json().get("replySigning").is_none());
         let signer = ReplySigner::from_profile(did, std::slice::from_ref(&classical));
         let signer = signer.expect("a signer");
-        health.attach_reply_signer(Some(signer.clone()));
+        health.attach_reply_signer(signer.clone());
         let healthy = json!({ "status": "OK", "writes": "disabled", "replySigning": "ok" });
         assert_eq!(health.to_json(), healthy);
 
@@ -736,7 +734,7 @@ mod tests {
     #[test]
     fn a_registry_without_a_signing_key_is_degraded() {
         let health = RegistryHealth::new(false);
-        health.attach_reply_signer(None);
+        health.attach_reply_signer(ReplySigner::without_keys("did:web:registry.example"));
         let body = health.to_json();
         assert_eq!(body["status"], "degraded");
         assert_eq!(body["replySigning"], "unavailable");

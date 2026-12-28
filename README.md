@@ -1742,7 +1742,18 @@ A registry that does not hold a key its posture needs sends its replies
 unsigned and logs why, rather than sign with one algorithm; `/health` reports
 `"replySigning": "unavailable"`. A VTA-managed
 registry with an ML-DSA-65 key answers tasks that need a proof `unavailable`
-until it has read its published document. A proof set adds about 5 KiB to a
+until it has read its published document.
+
+A registry that has a DID and holds no signing key asks the same of its callers,
+though it signs nothing itself. Until it has read its document, from the
+configuration or as published, it answers tasks that need a proof `unavailable`,
+so its DID must resolve, or an embedding host must set
+`didcomm_config.did_document`. A registry without a DID verifies each proof as it is.
+
+When the document lowers the posture, the registry follows it and logs a warning
+with the old and the new value.
+
+A proof set adds about 5 KiB to a
 document, well inside the default 64 KiB limits (`TR_HTTP_MAX_BODY_BYTES`, and
 the TRQL client's on a response).
 

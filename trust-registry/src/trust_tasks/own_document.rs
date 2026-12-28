@@ -220,7 +220,7 @@ where
         let adopted = document.and_then(|document| signer.adopt(&document));
         let delay = match adopted {
             Ok(changed) => {
-                if changed {
+                if changed && signer.holds_keys() {
                     signer.log_keys();
                 }
                 retry = RETRY_INITIAL;

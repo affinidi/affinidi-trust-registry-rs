@@ -87,8 +87,9 @@ pub struct ReplySigner {
 pub enum OwnPosture {
     /// The document's effective posture.
     Known(CryptoPosture),
-    /// The published document has not been read yet, and the registry holds
-    /// the ML-DSA-65 key a hybrid identity has, so it may turn out to be one.
+    /// The published document has not been read yet and may turn out to be
+    /// hybrid: the registry holds the ML-DSA-65 key such an identity has, or no
+    /// signing key at all, which says nothing either way.
     Unread,
 }
 
@@ -332,9 +333,25 @@ impl ReplySigner {
         })
     }
 
+    /// The registry `did` holding no signing key. It signs nothing, but its DID
+    /// document still says what it asks of callers, so until one is
+    /// [adopted](Self::adopt) its posture is [`OwnPosture::Unread`].
+    pub(crate) fn without_keys(did: &str) -> Self {
+        Self {
+            did: did.into(),
+            state: Arc::new(RwLock::new(Arc::new(State {
+                held: Vec::new().into(),
+                posture: OwnPosture::Unread,
+                choice: Choice::Nothing("the registry holds no signing key".to_string()),
+            }))),
+        }
+    }
+
     /// The operational keys of the registry `config` describes: its DIDComm
     /// profile's signing keys, chosen by the DID document the configuration
-    /// carries, if any.
+    /// carries, if any. `None` for a registry without a DID. One with a DID and
+    /// no signing key signs nothing ([`can_sign`](Self::can_sign) is `false`)
+    /// and is still held to its document's posture.
     ///
     /// A VTA-managed identity's authoritative document is the one the VTA
     /// published, which the configuration does not hold. When the profile has
@@ -344,7 +361,11 @@ impl ReplySigner {
     pub fn for_config(config: &crate::configs::TrustRegistryConfig) -> Option<Self> {
         let didcomm = &config.didcomm_config;
         let profile = &didcomm.profile_config;
-        let signer = Self::from_profile(&profile.did, &profile.secrets)?;
+        if profile.did.is_empty() {
+            return None;
+        }
+        let signer = Self::from_profile(&profile.did, &profile.secrets)
+            .unwrap_or_else(|| Self::without_keys(&profile.did));
         if let Some(document) = &didcomm.did_document {
             match serde_json::from_value::<Document>(document.clone()) {
                 Ok(document) => {
@@ -371,6 +392,15 @@ impl ReplySigner {
     #[cfg(any(feature = "vta", test))]
     pub(crate) fn expect_published_document(&self) {
         let held = self.state().held.clone();
+        if held.is_empty() {
+            let choice = self.state().choice.clone();
+            self.replace(State {
+                held,
+                posture: OwnPosture::Unread,
+                choice,
+            });
+            return;
+        }
         let Some(ml_dsa) = held.iter().find(|k| is_ml_dsa_65(k)) else {
             return;
         };
@@ -427,6 +457,16 @@ impl ReplySigner {
                  meet, so the registry acts on the lower one"
             );
         }
+        if let Some((old, new)) = lowered(before.posture, posture) {
+            warn!(
+                did = %self.did,
+                old = %old,
+                new = %new,
+                "the registry's DID document lowers its cryptographic posture from {old} to \
+                 {new}: callers are asked for less than before. If nobody meant to change it, \
+                 find out who published the document"
+            );
+        }
         self.replace(State {
             held: before.held.clone(),
             posture,
@@ -456,6 +496,11 @@ impl ReplySigner {
     /// ([`build_verifier_for`](crate::trust_tasks::build_verifier_for)).
     pub fn posture(&self) -> OwnPosture {
         self.state().posture
+    }
+
+    /// Whether the registry holds any signing key.
+    pub(crate) fn holds_keys(&self) -> bool {
+        !self.state().held.is_empty()
     }
 
     /// Whether replies can be signed as the registry's document asks. `false`
@@ -572,6 +617,15 @@ impl ReplySigner {
     }
 }
 
+/// The two postures, when `after` asks for less than `before`. A document not
+/// read before lowers nothing.
+fn lowered(before: OwnPosture, after: OwnPosture) -> Option<(CryptoPosture, CryptoPosture)> {
+    match (before, after) {
+        (OwnPosture::Known(old), OwnPosture::Known(new)) if new < old => Some((old, new)),
+        _ => None,
+    }
+}
+
 /// Which of the `held` keys sign, for a registry with this DID `document` and
 /// effective `posture`.
 fn choose(document: &Document, held: &[SigningKey], posture: CryptoPosture) -> Choice {
@@ -641,6 +695,58 @@ mod tests {
 
         let signer = ReplySigner::from_profile(did, &[agreement, signing]).expect("a signer");
         assert_eq!(signer.verification_method(), Some(format!("{did}#key-1")));
+    }
+
+    #[test]
+    fn only_a_lower_posture_than_one_read_before_is_lowered() {
+        use CryptoPosture::{Classical, Hybrid, Pq};
+        use OwnPosture::{Known, Unread};
+        assert_eq!(lowered(Known(Pq), Known(Hybrid)), Some((Pq, Hybrid)));
+        assert_eq!(
+            lowered(Known(Hybrid), Known(Classical)),
+            Some((Hybrid, Classical))
+        );
+        for (before, after) in [
+            (Known(Hybrid), Known(Hybrid)),
+            (Known(Classical), Known(Pq)),
+            (Unread, Known(Classical)),
+            (Known(Pq), Unread),
+        ] {
+            assert_eq!(lowered(before, after), None, "{before:?} to {after:?}");
+        }
+    }
+
+    /// A registry with a DID and no signing key follows its document's posture
+    /// and signs nothing; one without a DID has no signer.
+    #[tokio::test]
+    async fn a_registry_without_a_signing_key_follows_its_document() {
+        use crate::trust_tasks::own_document::fixtures::{
+            document, document_json, ed25519, ml_dsa_65,
+        };
+        let did = "did:web:registry.example";
+        let (a, b) = (ed25519(did, "a", 1), ml_dsa_65(did, "b", 2));
+        let mut config = crate::configs::TrustRegistryConfig::embedded("/tmp/tr-reply-test");
+        assert!(ReplySigner::for_config(&config).is_none(), "no DID");
+
+        config.didcomm_config.profile_config.did = did.to_string();
+        let signer = ReplySigner::for_config(&config).expect("a DID");
+        assert_eq!(signer.posture(), OwnPosture::Unread);
+        assert!(!signer.can_sign() && !signer.holds_keys());
+
+        config.didcomm_config.did_document = Some(document_json(did, &[&a, &b], Some("hybrid")));
+        let signer = ReplySigner::for_config(&config).expect("a DID");
+        assert_eq!(signer.posture(), OwnPosture::Known(CryptoPosture::Hybrid));
+        assert!(!signer.can_sign());
+        signer
+            .adopt(&document(did, &[&a], None))
+            .expect("its own document");
+        assert_eq!(
+            signer.posture(),
+            OwnPosture::Known(CryptoPosture::Classical)
+        );
+        assert!(!signer.can_sign());
+        signer.expect_published_document();
+        assert_eq!(signer.posture(), OwnPosture::Unread);
     }
 
     /// A profile that names an ML-DSA did:key's method by the fragment did:key

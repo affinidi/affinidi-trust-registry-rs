@@ -373,7 +373,7 @@ fn query_task_handler(
 /// `handler`, signing its replies with the registry's operational keys when it
 /// has any.
 fn with_reply_signer(handler: TaskHandler, signer: Option<&ReplySigner>) -> TaskHandler {
-    match signer {
+    match signer.filter(|signer| signer.holds_keys()) {
         Some(signer) => handler.with_reply_signer(signer.clone()),
         None => handler,
     }
@@ -534,7 +534,7 @@ impl TrustRegistryBuilder {
     /// no listener. Starts background tasks that end with the shutdown token:
     /// the audit flusher, the advertised-vs-served transport check (when the
     /// registry has a DID), the re-read of the registry's own DID document that
-    /// chooses its signing keys (when it has any), the re-read of a shared capability state
+    /// chooses its signing keys and its posture (when it has a DID), the re-read of a shared capability state
     /// ([`CapabilitySet::spawn_refresher`]; [`ServerHandle::join`](crate::server::ServerHandle::join)
     /// awaits it, a host that does not serve calls
     /// [`CapabilitySet::join_refresher`] after cancelling the token), and,
@@ -543,7 +543,7 @@ impl TrustRegistryBuilder {
         // One signer for every surface and for the verifier, so a change to
         // the registry's DID document reaches them all at once.
         let signer = ReplySigner::for_config(&self.config);
-        if let Some(signer) = &signer {
+        if let Some(signer) = signer.as_ref().filter(|signer| signer.holds_keys()) {
             signer.log_keys();
         } else {
             warn!(
@@ -655,7 +655,7 @@ impl TrustRegistryBuilder {
             },
         ));
         health.attach_storage(repository.clone() as Arc<dyn TrustRecordRepository>);
-        if !self.config.didcomm_config.profile_config.did.is_empty() {
+        if let Some(signer) = &signer {
             health.attach_reply_signer(signer.clone());
         }
 
@@ -757,7 +757,8 @@ impl TrustRegistryBuilder {
         );
 
         // Which keys sign, and what callers must sign with, follow the
-        // published document, read in the background from now on.
+        // published document, read in the background from now on. The second
+        // holds for a registry with no signing key too.
         if let Some(signer) = &signer {
             crate::trust_tasks::own_document::spawn_refresh(signer.clone(), shutdown.clone());
         }
@@ -1106,6 +1107,8 @@ mod tests {
         let (key, admin) = did_key(7);
         let mut config = TrustRegistryConfig::embedded("/tmp/tr-embed-test");
         config.didcomm_config.profile_config.did = ME.to_string();
+        // This DID does not resolve, so its document is given.
+        config.didcomm_config.did_document = Some(serde_json::json!({ "id": ME }));
         config.didcomm_config.admin_config.admin_dids = vec![admin.clone()];
 
         let repository: Arc<dyn TrustRecordAdminRepository> = Arc::new(LocalStorage::new());
@@ -1255,6 +1258,73 @@ mod tests {
                     .map(|p| p.cryptosuite.as_str())
                     .collect();
                 assert_eq!(suites, expected, "{posture:?} {recipient}");
+            }
+        }
+    }
+
+    /// A registry with a DID and no signing key holds callers to its document's
+    /// posture, with its own verifier and with a host's; one without a DID
+    /// verifies a proof as it is.
+    #[tokio::test]
+    async fn a_registry_without_a_signing_key_holds_callers_to_its_posture() {
+        use crate::trust_tasks::own_document::fixtures::{document_json, ed25519, ml_dsa_65};
+        use trust_tasks_proof::affinidi::{SignOptions, Verifier, sign_trust_task};
+        use trust_tasks_rs::RejectReason;
+
+        let me = "did:web:registry.example";
+        let (classical, ml_dsa) = (ed25519(me, "a", 1), ml_dsa_65(me, "b", 2));
+        // A did:key caller publishes one classical key, which a `pq` registry
+        // refuses and any other accepts.
+        let mut key = ed25519("did:key:unnamed", "x", 9);
+        let public = key.get_public_keymultibase().expect("multikey");
+        let caller = format!("did:key:{public}");
+        key.id = format!("{caller}#{public}");
+        let document = serde_json::json!({
+            "id": "doc-1",
+            "type": "https://trusttasks.org/spec/registry/record/put/0.3",
+            "issuer": caller,
+            "payload": {},
+        });
+        let signed = sign_trust_task(
+            &document,
+            &key,
+            SignOptions::new().with_proof_purpose("authentication"),
+        )
+        .await
+        .expect("signed");
+        let signed: trust_tasks_rs::TrustTask<serde_json::Value> =
+            serde_json::from_value(signed).expect("a document");
+
+        let own = |posture| Some(document_json(me, &[&classical, &ml_dsa], Some(posture)));
+        for (did, document, expected) in [
+            ("", own("pq"), "accepted"),
+            (me, own("classical"), "accepted"),
+            (me, own("hybrid"), "accepted"),
+            (me, own("pq"), "refused"),
+            (me, None, "unavailable"),
+        ] {
+            for hosts in [false, true] {
+                let mut config = TrustRegistryConfig::embedded("/tmp/tr-embed-test");
+                config.didcomm_config.profile_config.did = did.to_string();
+                config.didcomm_config.did_document = document.clone();
+                let mut builder = TrustRegistry::builder(config)
+                    .repository(Arc::new(LocalStorage::new()))
+                    .capability_store(Box::new(MemoryCapabilityStore::default()));
+                if hosts {
+                    builder =
+                        builder.verifier(trust_tasks_rs::erase_verifier(Verifier::for_did_key()));
+                }
+                let registry = builder.build().await.expect("builds");
+                let answer =
+                    crate::trust_tasks::proof::verify_proof(registry.tasks.verifier(), &signed)
+                        .await;
+                let outcome = match answer {
+                    Ok(()) => "accepted",
+                    Err(RejectReason::ProofInvalid { .. }) => "refused",
+                    Err(RejectReason::Unavailable { .. }) => "unavailable",
+                    Err(other) => panic!("{other:?}"),
+                };
+                assert_eq!(outcome, expected, "{did:?}, {document:?}, host's: {hosts}");
             }
         }
     }
