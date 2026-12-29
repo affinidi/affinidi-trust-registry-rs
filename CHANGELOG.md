@@ -29,7 +29,17 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   refuses a caller that publishes none there. **Every caller that publishes an
   ML-DSA key under `authentication` must sign with both keys before the
   registry goes hybrid.** A registry whose document
-  declares no posture, or `classical`, signs and verifies as before. See
+  declares no posture, or `classical`, signs and verifies as before. A registry
+  with a DID and no signing key holds its callers to its document's posture too,
+  also with a host's own verifier; with no document in its configuration it
+  answers tasks that need a proof `unavailable` until it has read the published
+  one, so its DID must resolve, or the host sets `didcomm_config.did_document`.
+  After a longer network fault at startup that can last up to about five minutes
+  once the network is back. A document the server builds from its own profile
+  (`DID_DOCUMENT` unset) counts as read and is `classical`: the published posture
+  applies from the first successful read, and `TR_MIN_CRYPTO_POSTURE`, set to that
+  posture, closes the gap. A document that lowers the posture is logged as a warning with the old and
+  the new value. See
   [Cryptographic posture and signing keys](README.md#cryptographic-posture-and-signing-keys).
 - **A lowest cryptographic posture.** `TR_MIN_CRYPTO_POSTURE` (`classical`,
   `hybrid` or `pq`; for a host, `ServerConfig::min_crypto_posture`) is the least
@@ -38,7 +48,8 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   document alone decides, as before. An unknown value stops the start, and so
   does a minimum above `classical` on a registry without a DID. It covers the
   registry's replies too: while its document lists no ML-DSA-65 key it holds,
-  they go out unsigned and `/health` is `degraded`.
+  they go out unsigned and `/health` is `degraded`. It holds from the start,
+  before the published document has been read.
 - `EntityId`, `AuthorityId`, `Action` and `Resource` implement `FromStr`, with
   the same checks as `parse`.
 - **`/health` says when replies go out unsigned.** `replySigning` is
@@ -63,13 +74,6 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
-- **A registry with a DID and no signing key holds callers to its document's
-  posture**, with a host's own verifier too. It verified each proof as it is,
-  whatever its document said. Until its document has been read, tasks that need
-  a proof are answered `unavailable`: such a registry needs a DID that
-  resolves, or `didcomm_config.did_document`. `ReplySigner::for_config` returns
-  a signer for such a registry, whose `can_sign` is `false`; it returned `None`.
-- **A lowered posture is logged as a warning** with the old and the new value.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`
@@ -108,6 +112,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `configs::vta::startup_profile_json` is replaced by
   `startup_profile`, which returns a `ProfileConfig`. A hybrid TSP key has no
   serialised private form, so a profile passed on as JSON lost it.
+- `trust-registry`: `configs::ServerConfig` has a new public field,
+  `min_crypto_posture` (`Option<CryptoPosture>`, default `None`: the DID
+  document alone decides). A host that lists every field adds it; one that uses
+  `..Default::default()` or `TrustRegistryConfig::embedded` changes nothing.
+- `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
+  with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
+  `None` now means the registry has no DID.
 - **Dependencies in the public API moved**: affinidi-tdk 0.61,
   affinidi-messaging-sdk 0.59, trust-tasks-rs 0.48 and its bindings, vta-sdk
   0.117, vti-secrets 0.66. A Trust Task's `proof` may now be a proof set: a

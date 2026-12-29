@@ -1746,17 +1746,32 @@ registry with an ML-DSA-65 key answers tasks that need a proof `unavailable`
 until it has read its published document.
 
 A registry that has a DID and holds no signing key asks the same of its callers,
-though it signs nothing itself. Until it has read its document, from the
-configuration or as published, it answers tasks that need a proof `unavailable`,
-so its DID must resolve, or an embedding host must set
-`didcomm_config.did_document`. A registry without a DID verifies each proof as it is.
+though it signs nothing itself. With no document in its configuration, it answers
+tasks that need a proof `unavailable` until it has read the published one, so its
+DID must resolve, or an embedding host must set `didcomm_config.did_document`. A
+registry without a DID verifies each proof as it is.
+
+A document in the configuration counts as read. So does the one the server builds
+from its own profile when `DID_DOCUMENT` is unset, and that one is always
+`classical`; a registry with signing keys and no document at all is taken for
+`classical` too. The published posture then applies from the first successful
+read, normally right after the start; until then callers are held to `classical`
+only, or to `TR_MIN_CRYPTO_POSTURE` when that is stricter. Set the minimum to the
+posture you publish to close this gap. (A VTA-managed registry that holds an
+ML-DSA-65 key, or no signing key, waits for its published document instead.)
+
+A read that fails keeps the posture in force and is tried again after a second,
+then after twice as long each time, up to five minutes. After a longer network
+fault at startup, a registry waiting for its document can therefore go on
+answering `unavailable` for up to about five minutes once the network is back.
 
 When the document lowers the posture, the registry follows it and logs a warning
 with the old and the new value. **`TR_MIN_CRYPTO_POSTURE`** (`classical`,
 `hybrid` or `pq`) sets the least the registry acts on, so that whoever can change
-the document cannot lower it: the posture in force is the stricter of the two,
-at startup and after every change of the document, and the warning is still
-logged. Raising the document's posture above the minimum works as before.
+the document cannot lower it: the posture in force is the stricter of the minimum
+and the document last read, from the start and after every change of the document,
+and the warning is still logged. Raising the document's posture above the minimum
+works as before.
 
 The minimum covers the replies too. While the document lists no ML-DSA-65 key
 the registry holds, a registry with the minimum `hybrid` or `pq` sends its
