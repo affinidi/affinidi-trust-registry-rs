@@ -118,8 +118,8 @@ fn as_is(value: String) -> String {
 ///
 /// Each has two ways in, chosen by where the value comes from:
 ///
-/// - `parse` (and `TryFrom<String>` / `TryFrom<&str>`) for anything a client
-///   sent. It enforces the TRQP identifier rules (non-empty, at most
+/// - `parse` (and `FromStr`, `TryFrom<String>`, `TryFrom<&str>`) for anything a
+///   client sent. It enforces the TRQP identifier rules (non-empty, at most
 ///   [`MAX_IDENTIFIER_BYTES`], RFC 3986). Every `registry/record/put` and
 ///   every TRQP query, on every binding, goes through it.
 /// - `new` and `Deserialize` skip those rules. They are for values the
@@ -170,6 +170,13 @@ macro_rules! identifier {
         impl TryFrom<String> for $name {
             type Error = IdentifierError;
             fn try_from(id: String) -> Result<Self, IdentifierError> {
+                Self::parse(id)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = IdentifierError;
+            fn from_str(id: &str) -> Result<Self, IdentifierError> {
                 Self::parse(id)
             }
         }
@@ -1342,6 +1349,7 @@ mod tests {
         ] {
             assert!(EntityId::parse(id).is_ok(), "{id}");
             assert!(Resource::try_from(id).is_ok(), "{id}");
+            assert_eq!(id.parse::<AuthorityId>(), AuthorityId::parse(id));
         }
         let longest = "a".repeat(MAX_IDENTIFIER_BYTES);
         assert!(Action::parse(longest).is_ok());

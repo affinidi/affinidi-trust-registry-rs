@@ -173,6 +173,9 @@ impl TestTrustRegistryBuilder {
         // against; nothing else uses it while DIDComm is off.
         if let Some(did) = &self.did {
             didcomm_config.profile_config.did = did.clone();
+            // It need not resolve: without a document, a registry that holds
+            // no signing key answers tasks that need a proof `unavailable`.
+            didcomm_config.did_document = Some(serde_json::json!({ "id": did }));
         }
         let config = Arc::new(TrustRegistryConfig {
             server_config: ServerConfig {

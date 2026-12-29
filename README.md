@@ -1529,6 +1529,7 @@ none of these variables reach it.
 | `TR_CAPABILITY_STATE` | File capability enablement state is persisted in, with the CSV, in-memory and fjall backends (one process; never share it between two). With Redis or DynamoDB the state is kept in the record backend instead, and this file, if present, is merged into the shared state (adding only enablements it has never held) and then renamed to `<file>.imported`. Relative paths are relative to the working directory. | default: `./.trust-registry/capabilities.json` |
 | `TR_SCID_FLOOR_STATE` | File the version floors of admins that are did:scid identities are kept in, so a restart cannot bring back an admin's log from before a key rotation. Read at start (a file that cannot be read stops the start) and written as the resolver verifies a newer version or a new source. Keep it on storage that survives a restart, and never share it between two processes. | default: `./.trust-registry/scid-floors.json` |
 | `TR_CAPABILITY_REFRESH_SECS` | With Redis or DynamoDB, how often each replica re-reads the shared capability state in the background, so its dispatcher handles converge on other replicas' changes. Capability tasks re-read it before they are authorised whatever this is. A positive whole number. | default: `5` |
+| `TR_MIN_CRYPTO_POSTURE` | The lowest cryptographic posture the registry acts on: `classical`, `hybrid` or `pq`. The posture in force is the stricter of this and the one in the registry's DID document, also after the document changes. Any other value stops the start, and so does `hybrid` or `pq` on a registry without a DID (the server has none with `ENABLE_DIDCOMM=false`). See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). | default: unset (the DID document's posture) |
 | `TR_HTTP_REQUEST_TIMEOUT_SECS` | The longest an HTTP request body may take to arrive (else `408`), and then the longest its answer may take (else `503` with `Retry-After`). | default: `10` |
 | `TR_HTTP_HEADER_TIMEOUT_SECS` | A request's headers must be complete within this long of the connection opening, or of the next request's first byte on a kept-alive connection; the deadline does not move as bytes arrive. | default: `15` |
 | `TR_HTTP_MAX_CONNECTION_AGE_SECS` | Past this age an HTTP connection is closed while it waits for a request; a request already being answered may finish, up to twice the request timeout later. Must be longer than the request timeout. | default: `300` |
@@ -1742,9 +1743,46 @@ A registry that does not hold a key its posture needs sends its replies
 unsigned and logs why, rather than sign with one algorithm; `/health` reports
 `"replySigning": "unavailable"`. A VTA-managed
 registry with an ML-DSA-65 key answers tasks that need a proof `unavailable`
-until it has read its published document. A proof set adds about 5 KiB to a
-document, well inside the default 64 KiB limits (`TR_HTTP_MAX_BODY_BYTES`, and
-the TRQL client's on a response).
+until it has read its published document.
+
+A registry that has a DID and holds no signing key asks the same of its callers,
+though it signs nothing itself. With no document in its configuration, it answers
+tasks that need a proof `unavailable` until it has read the published one, so its
+DID must resolve, or an embedding host must set `didcomm_config.did_document`. A
+registry without a DID verifies each proof as it is.
+
+A document in the configuration counts as read. So does the one the server builds
+from its own profile when `DID_DOCUMENT` is unset, and that one is always
+`classical`; a registry with signing keys and no document at all is taken for
+`classical` too. The published posture then applies from the first successful
+read, normally right after the start; until then callers are held to `classical`
+only, or to `TR_MIN_CRYPTO_POSTURE` when that is stricter. Set the minimum to the
+posture you publish to close this gap. (A VTA-managed registry that holds an
+ML-DSA-65 key, or no signing key, waits for its published document instead.)
+
+A read that fails keeps the posture in force and is tried again after a second,
+then after twice as long each time, up to five minutes. After a longer network
+fault at startup, a registry waiting for its document can therefore go on
+answering `unavailable` for up to about five minutes once the network is back.
+
+When the document lowers the posture, the registry follows it and logs a warning
+with the old and the new value. **`TR_MIN_CRYPTO_POSTURE`** (`classical`,
+`hybrid` or `pq`) sets the least the registry acts on, so that whoever can change
+the document cannot lower it: the posture in force is the stricter of the minimum
+and the document last read, from the start and after every change of the document,
+and the warning is still logged. Raising the document's posture above the minimum
+works as before.
+
+The minimum covers the replies too. While the document lists no ML-DSA-65 key
+the registry holds, a registry with the minimum `hybrid` or `pq` sends its
+replies unsigned and `/health` reports `"replySigning": "unavailable"`, so
+publish that key before setting the minimum. A registry without a DID has no
+posture, and refuses to start with a minimum above `classical`. A minimum does
+not replace reading the document: until it has been read, the registries named
+above still answer tasks that need a proof `unavailable`.
+
+A proof set adds about 5 KiB to a document, well inside the default 64 KiB
+limits (`TR_HTTP_MAX_BODY_BYTES`, and the TRQL client's on a response).
 
 ### Profile Config Options
 

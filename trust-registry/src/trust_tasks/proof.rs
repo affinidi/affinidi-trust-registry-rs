@@ -391,8 +391,9 @@ pub const OWN_POSTURE_UNREAD: &str = "the registry's own DID document has not be
 /// | `pq` | the same, and the issuer must list one |
 ///
 /// The posture is the [`ReplySigner`]'s, read for every document, so a change
-/// to the registry's document takes effect without a restart. Without one (a
-/// registry with no signing key), proofs are verified as they are.
+/// to the registry's document takes effect without a restart. A registry that
+/// holds no signing key has one too. Without one (a registry without a DID),
+/// proofs are verified as they are.
 pub struct PostureVerifier {
     /// Verifies the proof itself.
     base: Arc<dyn DynProofVerifier>,

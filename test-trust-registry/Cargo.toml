@@ -32,6 +32,7 @@ tsp = [
 [dependencies]
 trust-registry = { path = "../trust-registry", version = "0.33.0" }
 
+serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
@@ -50,7 +51,6 @@ trql-client = { path = "../trql-client", version = "0.33.0", default-features = 
 # and TSP with the features above).
 trql-client = { path = "../trql-client", version = "0.33.0" }
 reqwest.workspace = true
-serde_json.workspace = true
 # Client side of the routed Trust Task round-trip (mediator/tsp tests).
 affinidi-tdk.workspace = true
 affinidi-messaging-sdk.workspace = true

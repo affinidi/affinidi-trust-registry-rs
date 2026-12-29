@@ -954,6 +954,12 @@ impl TaskHandler {
         }
     }
 
+    /// What verifies the proofs of the tasks this handler takes.
+    #[cfg(test)]
+    pub(crate) fn verifier(&self) -> &Arc<dyn DynProofVerifier> {
+        &self.verifier
+    }
+
     /// Make `reply` this registry's: issued by our own DID and signed with the
     /// operational key.
     ///

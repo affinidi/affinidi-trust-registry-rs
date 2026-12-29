@@ -220,7 +220,7 @@ where
         let adopted = document.and_then(|document| signer.adopt(&document));
         let delay = match adopted {
             Ok(changed) => {
-                if changed {
+                if changed && signer.holds_keys() {
                     signer.log_keys();
                 }
                 retry = RETRY_INITIAL;
@@ -463,5 +463,47 @@ mod tests {
 
         shutdown.cancel();
         task.await.expect("ends with the shutdown token");
+    }
+
+    /// The published document is followed while the registry runs, up and down,
+    /// and never below the configured minimum; with none, it is followed all
+    /// the way.
+    #[tokio::test(start_paused = true)]
+    async fn a_document_read_again_does_not_go_below_the_minimum() {
+        use CryptoPosture::{Classical, Hybrid, Pq};
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        for (minimum, expected) in [
+            (None, [Hybrid, Pq, Classical]),
+            (Some(Hybrid), [Hybrid, Pq, Hybrid]),
+        ] {
+            for keys in [vec![], vec![classical.clone(), ml_dsa.clone()]] {
+                let mut config = crate::configs::TrustRegistryConfig::embedded("/nonexistent");
+                config.didcomm_config.profile_config.did = DID.to_string();
+                config.didcomm_config.profile_config.secrets = keys;
+                config.server_config.min_crypto_posture = minimum;
+                let signer = ReplySigner::for_config(&config).expect("a DID");
+                let shutdown = CancellationToken::new();
+                let task = tokio::spawn({
+                    let (signer, shutdown) = (signer.clone(), shutdown.clone());
+                    let mut published = [Some("hybrid"), Some("pq"), None]
+                        .map(|posture| document(DID, &[&classical, &ml_dsa], posture))
+                        .into_iter();
+                    async move {
+                        refresh(&signer, &shutdown, || {
+                            let answer = published.next().ok_or_else(|| "gone".to_string());
+                            async move { answer }
+                        })
+                        .await;
+                    }
+                });
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                for posture in expected {
+                    assert_eq!(signer.posture(), OwnPosture::Known(posture), "{minimum:?}");
+                    tokio::time::sleep(REFRESH_INTERVAL).await;
+                }
+                shutdown.cancel();
+                task.await.expect("ends with the shutdown token");
+            }
+        }
     }
 }
