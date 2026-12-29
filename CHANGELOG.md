@@ -31,6 +31,8 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   registry goes hybrid.** A registry whose document
   declares no posture, or `classical`, signs and verifies as before. See
   [Cryptographic posture and signing keys](README.md#cryptographic-posture-and-signing-keys).
+- `EntityId`, `AuthorityId`, `Action` and `Resource` implement `FromStr`, with
+  the same checks as `parse`.
 - **`/health` says when replies go out unsigned.** `replySigning` is
   `unavailable`, and `status` `degraded`, while the registry does not hold the
   signing keys its DID document asks for; `ok` otherwise.
