@@ -27,6 +27,8 @@
 //!   or only `did:key` while the DID resolver is being rebuilt.
 //! - **transports** — whether the DID document peers resolve advertises a
 //!   transport this process does not serve.
+//! - **reply signing** — whether the registry holds the keys its DID document
+//!   signs replies with, read from the signer itself on every report.
 //!
 //! `/health` keeps returning **200** while degraded: the process is alive and
 //! serving reads, so an orchestrator should not evict or restart it — the
@@ -40,6 +42,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::storage::repository::{TrustRecordQuery, TrustRecordRepository};
+use crate::trust_tasks::ReplySigner;
 
 /// How long a successful mediator round trip vouches for the write path. Well
 /// beyond one offline-sync cycle (a 30 second wait plus the time to dispatch a
@@ -122,6 +125,9 @@ pub struct RegistryHealth {
     verifier_did_key_only: RwLock<Option<bool>>,
     /// The advertised-vs-served transport check: `None` until it has run.
     transports: RwLock<Option<TransportState>>,
+    /// What signs the registry's replies, `None` when it holds no signing key.
+    /// Unset for a registry without a DID, which has no replies to sign.
+    reply_signer: OnceLock<Option<ReplySigner>>,
     storage: StorageProbe,
 }
 
@@ -214,8 +220,23 @@ impl RegistryHealth {
             pickup_attached: AtomicBool::new(false),
             verifier_did_key_only: RwLock::new(None),
             transports: RwLock::new(None),
+            reply_signer: OnceLock::new(),
             storage: StorageProbe::default(),
         }
+    }
+
+    /// Report whether `signer` can sign replies as the registry's DID document
+    /// asks. It is asked on every report, so the field follows the document in
+    /// both directions. Only the first signer attached is used.
+    pub(crate) fn attach_reply_signer(&self, signer: Option<ReplySigner>) {
+        let _ = self.reply_signer.set(signer);
+    }
+
+    /// Whether replies are signed; `None` when nothing is attached.
+    fn replies_signed(&self) -> Option<bool> {
+        self.reply_signer
+            .get()
+            .map(|signer| signer.as_ref().is_some_and(ReplySigner::can_sign))
     }
 
     /// Probe `repository` when `/health` is asked (see [`report`](Self::report)).
@@ -408,6 +429,7 @@ impl RegistryHealth {
         let storage = *read(&self.storage.available);
         let did_key_only = *read(&self.verifier_did_key_only);
         let transports = *read(&self.transports);
+        let replies_signed = self.replies_signed();
 
         let mut details = Vec::new();
         details.extend(write_detail);
@@ -429,11 +451,20 @@ impl RegistryHealth {
             );
         }
 
+        if replies_signed == Some(false) {
+            details.push(
+                "the registry does not hold the signing keys its DID document asks for, so \
+                 its replies go out unsigned; see the registry's log"
+                    .to_string(),
+            );
+        }
+
         let degraded = writes.is_degraded()
             || tsp_full == Some(true)
             || storage == Some(false)
             || did_key_only == Some(true)
-            || transports == Some(TransportState::Mismatch);
+            || transports == Some(TransportState::Mismatch)
+            || replies_signed == Some(false);
         let mut body = serde_json::json!({
             "status": if degraded { "degraded" } else { "OK" },
             "writes": writes.as_str(),
@@ -446,6 +477,9 @@ impl RegistryHealth {
         }
         if let Some(transports) = transports {
             body["transports"] = transports.as_str().into();
+        }
+        if let Some(signed) = replies_signed {
+            body["replySigning"] = (if signed { "ok" } else { "unavailable" }).into();
         }
         if let Some(full) = tsp_full {
             body["tspRelationships"] = (if full { "full" } else { "ok" }).into();
@@ -668,6 +702,44 @@ mod tests {
         let body = health.to_json();
         assert_eq!(body["status"], "degraded");
         assert_eq!(body["transports"], "mismatch");
+    }
+
+    /// The field follows the registry's document both ways, and names no key.
+    #[test]
+    fn replies_that_cannot_be_signed_degrade_until_they_can() {
+        use crate::trust_tasks::own_document::fixtures::{document, ed25519, ml_dsa_65};
+        let did = "did:web:registry.example";
+        let (classical, ml_dsa) = (ed25519(did, "a", 1), ml_dsa_65(did, "b", 2));
+        let health = RegistryHealth::new(false);
+        assert!(health.to_json().get("replySigning").is_none());
+        let signer = ReplySigner::from_profile(did, std::slice::from_ref(&classical));
+        let signer = signer.expect("a signer");
+        health.attach_reply_signer(Some(signer.clone()));
+        let healthy = json!({ "status": "OK", "writes": "disabled", "replySigning": "ok" });
+        assert_eq!(health.to_json(), healthy);
+
+        // The published document turns hybrid; the registry lacks the new key.
+        let hybrid = document(did, &[&classical, &ml_dsa], Some("hybrid"));
+        signer.adopt(&hybrid).expect("its own document");
+        let body = health.to_json();
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["replySigning"], "unavailable");
+        let detail = body["detail"].as_str().expect("a detail");
+        assert!(!detail.contains(did) && !detail.contains('#'), "{detail}");
+
+        signer
+            .adopt(&document(did, &[&classical], None))
+            .expect("its own document");
+        assert_eq!(health.to_json(), healthy);
+    }
+
+    #[test]
+    fn a_registry_without_a_signing_key_is_degraded() {
+        let health = RegistryHealth::new(false);
+        health.attach_reply_signer(None);
+        let body = health.to_json();
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["replySigning"], "unavailable");
     }
 
     /// A store that fails every lookup.

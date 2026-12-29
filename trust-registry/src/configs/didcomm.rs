@@ -10,7 +10,6 @@ use tracing::{info, warn};
 use crate::didcomm::did_document::{
     PQ_HYBRID_ACCEPT, TransportFlags, build_did_document_value, pq_hybrid_key, validate_public_url,
 };
-use crate::trust_tasks::reply::ReplySigner;
 
 use super::{
     Configs,
@@ -548,11 +547,6 @@ impl Configs for DidcommConfig {
                 "the DID document opts in to hybrid post-quantum DIDComm \
                  (ML-KEM + X25519, accept {PQ_HYBRID_ACCEPT}); key is its strongest ML-KEM key"
             );
-        }
-        if let Some(signer) =
-            ReplySigner::from_profile(&profile_config.did, &profile_config.secrets)
-        {
-            signer.log_keys();
         }
 
         let retry_config = DidDocumentRetryConfig::from_env()?;

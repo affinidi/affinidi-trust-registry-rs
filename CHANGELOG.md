@@ -18,8 +18,45 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ## Unreleased
 
+### Added
+
+- **Hybrid and post-quantum registries.** When the registry's own DID document
+  has the effective posture `hybrid` or `pq`, every reply, errors included,
+  carries a proof set: one proof by its classical key and one by its ML-DSA-65
+  key. Such a registry refuses a caller whose document publishes an ML-DSA key
+  under `authentication` and who does not sign with it (`proofInvalid`, with a
+  message saying what is missing) and logs the caller's DID; a `pq` one also
+  refuses a caller that publishes none there. **Every caller that publishes an
+  ML-DSA key under `authentication` must sign with both keys before the
+  registry goes hybrid.** A registry whose document
+  declares no posture, or `classical`, signs and verifies as before. See
+  [Cryptographic posture and signing keys](README.md#cryptographic-posture-and-signing-keys).
+- **`/health` says when replies go out unsigned.** `replySigning` is
+  `unavailable`, and `status` `degraded`, while the registry does not hold the
+  signing keys its DID document asks for; `ok` otherwise.
+
+### Changed
+
+- **The registry's DID document chooses its signing keys, by role.** A key
+  signs replies only when the document lists it under `authentication` (and
+  `keyRoles.operational`, when there are key roles) and it is neither revoked
+  nor expired; it used to be the profile's first signing key. The published
+  document is read at startup and every five minutes. A registry holding no
+  listed key sends its replies unsigned and logs an error, where it used to
+  sign with a key no requester accepts.
+- `ReplySigner::verification_method` returns `Option<String>`, and
+  `trust_tasks::build_verifier_for` builds the verifier that follows the
+  registry's posture.
+- **A profile that names an ML-DSA did:key's method by the earlier fragment
+  (`did:key:u…#u…`) signs as `did:key:u…#vm`**, the only id a resolved
+  document lists.
+
 ### Fixed
 
+- **A caller whose DID cannot be resolved for the moment is told to retry
+  again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
+  answered `proofInvalid`, which a caller takes as final; it is `unavailable`
+  again. A DID that does not exist or is deactivated stays `proofInvalid`.
 - **A signed DIDComm message is accepted only when it is signed with one of the
   sender's authentication keys** (security, `affinidi-messaging-sdk` 0.59.4). Any other
   key in the sender's DID document, such as one meant only for `assertionMethod`, was

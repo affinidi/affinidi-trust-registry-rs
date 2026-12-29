@@ -332,6 +332,7 @@ fn write_task_handler(
     verifier: &Arc<dyn trust_tasks_rs::DynProofVerifier>,
     dedup: &Arc<dyn MessageIdStore>,
     audit: &Arc<BoundedAuditLogger>,
+    signer: Option<&ReplySigner>,
 ) -> TaskHandler {
     let admin_config = &config.didcomm_config.admin_config;
     let handler = TaskHandler::new(
@@ -346,7 +347,7 @@ fn write_task_handler(
     .with_audit(audit.clone() as Arc<dyn AuditLogger>);
     #[cfg(feature = "vta")]
     let handler = handler.with_vta(config.didcomm_config.vta.clone());
-    with_reply_signer(handler, config)
+    with_reply_signer(handler, signer)
 }
 
 /// The read-only Trust Task handler: the query dispatcher, no admins and no
@@ -356,6 +357,7 @@ fn query_task_handler(
     capabilities: &Arc<CapabilitySet>,
     verifier: &Arc<dyn trust_tasks_rs::DynProofVerifier>,
     audit: &Arc<BoundedAuditLogger>,
+    signer: Option<&ReplySigner>,
 ) -> TaskHandler {
     let handler = TaskHandler::new(
         capabilities.query_dispatcher(),
@@ -365,14 +367,14 @@ fn query_task_handler(
     )
     .with_capability_refresh(capabilities.clone())
     .with_audit(audit.clone() as Arc<dyn AuditLogger>);
-    with_reply_signer(handler, config)
+    with_reply_signer(handler, signer)
 }
 
-/// `handler`, signing its replies with the registry's operational key when the
-/// config carries one.
-fn with_reply_signer(handler: TaskHandler, config: &TrustRegistryConfig) -> TaskHandler {
-    match ReplySigner::for_config(config) {
-        Some(signer) => handler.with_reply_signer(signer),
+/// `handler`, signing its replies with the registry's operational keys when it
+/// has any.
+fn with_reply_signer(handler: TaskHandler, signer: Option<&ReplySigner>) -> TaskHandler {
+    match signer {
+        Some(signer) => handler.with_reply_signer(signer.clone()),
         None => handler,
     }
 }
@@ -458,14 +460,17 @@ impl TrustRegistryBuilder {
 
     /// The Data-Integrity proof verifier for write proofs.
     ///
-    /// Defaults to [`crate::trust_tasks::build_verifier_with_floors`], which is
+    /// Defaults to [`crate::trust_tasks::build_verifier_for`], which is
     /// backed by the Affinidi DID-resolver cache, keeps the did:scid version
     /// floors of the registry's admins across a restart, and, if that cache
     /// cannot be built, verifies `did:key` issuers only while it retries in the
     /// background (reported on [`TrustRegistry::health`]). Pass a host's own
     /// to share a resolver cache it already maintains. The registry then loads
     /// no floor file: a host with did:scid admins keeps their floors on its
-    /// own resolver cache, with [`crate::trust_tasks::ScidFloors`].
+    /// own resolver cache, with [`crate::trust_tasks::ScidFloors`]. When the
+    /// registry's own DID document is hybrid or post-quantum, a proof the host's
+    /// verifier accepts must also meet that posture
+    /// ([`crate::trust_tasks::proof::PostureVerifier`]).
     pub fn verifier(mut self, verifier: Arc<dyn trust_tasks_rs::DynProofVerifier>) -> Self {
         self.verifier = Some(verifier);
         self
@@ -528,13 +533,19 @@ impl TrustRegistryBuilder {
     /// the Trust Task handlers every binding shares. Binds no socket and starts
     /// no listener. Starts background tasks that end with the shutdown token:
     /// the audit flusher, the advertised-vs-served transport check (when the
-    /// registry has a DID), the re-read of a shared capability state
+    /// registry has a DID), the re-read of the registry's own DID document that
+    /// chooses its signing keys (when it has any), the re-read of a shared capability state
     /// ([`CapabilitySet::spawn_refresher`]; [`ServerHandle::join`](crate::server::ServerHandle::join)
     /// awaits it, a host that does not serve calls
     /// [`CapabilitySet::join_refresher`] after cancelling the token), and,
     /// if the DID resolver could not be built, its retry.
     pub async fn build(self) -> Result<TrustRegistry, BoxError> {
-        if ReplySigner::for_config(&self.config).is_none() {
+        // One signer for every surface and for the verifier, so a change to
+        // the registry's DID document reaches them all at once.
+        let signer = ReplySigner::for_config(&self.config);
+        if let Some(signer) = &signer {
+            signer.log_keys();
+        } else {
             warn!(
                 "the registry profile carries no key that signs a Data Integrity proof \
                  (Ed25519, P-256 or ML-DSA) for {}: replies will go out unsigned, and a \
@@ -644,9 +655,17 @@ impl TrustRegistryBuilder {
             },
         ));
         health.attach_storage(repository.clone() as Arc<dyn TrustRecordRepository>);
+        if !self.config.didcomm_config.profile_config.did.is_empty() {
+            health.attach_reply_signer(signer.clone());
+        }
 
         let verifier = match self.verifier {
-            Some(v) => v,
+            Some(v) => match &signer {
+                Some(signer) => {
+                    crate::trust_tasks::proof::hold_to_posture(v, signer.clone(), &shutdown).await
+                }
+                None => v,
+            },
             None => {
                 // An admin's did:scid version floor must outlive a restart, or
                 // its former host could serve the log from before a key
@@ -656,7 +675,13 @@ impl TrustRegistryBuilder {
                     &self.config.didcomm_config.admin_config.admin_dids,
                 )
                 .map_err(BoxError::from)?;
-                crate::trust_tasks::build_verifier_with_floors(&health, &shutdown, floors).await
+                crate::trust_tasks::build_verifier_for(
+                    &health,
+                    &shutdown,
+                    Some(floors),
+                    signer.clone(),
+                )
+                .await
             }
         };
 
@@ -731,8 +756,27 @@ impl TrustRegistryBuilder {
             shutdown.clone(),
         );
 
-        let tasks = write_task_handler(&self.config, &capabilities, &verifier, &dedup, &audit);
-        let query_tasks = query_task_handler(&self.config, &capabilities, &verifier, &audit);
+        // Which keys sign, and what callers must sign with, follow the
+        // published document, read in the background from now on.
+        if let Some(signer) = &signer {
+            crate::trust_tasks::own_document::spawn_refresh(signer.clone(), shutdown.clone());
+        }
+
+        let tasks = write_task_handler(
+            &self.config,
+            &capabilities,
+            &verifier,
+            &dedup,
+            &audit,
+            signer.as_ref(),
+        );
+        let query_tasks = query_task_handler(
+            &self.config,
+            &capabilities,
+            &verifier,
+            &audit,
+            signer.as_ref(),
+        );
 
         Ok(TrustRegistry {
             audit,
@@ -1142,6 +1186,77 @@ mod tests {
             Some(1),
             "the redelivered query must be replayed from the shared record"
         );
+    }
+
+    /// A registry built with a hybrid DID document signs what its HTTP binding
+    /// sends with both algorithms, errors included; one with the same keys and
+    /// no posture signs with its Ed25519 key alone.
+    #[tokio::test]
+    async fn a_hybrid_document_reaches_every_surface() {
+        use crate::trust_tasks::own_document::fixtures::{document_json, ed25519, ml_dsa_65};
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+        use trust_tasks_proof::affinidi::Verifier;
+
+        // `.example` never resolves, so the configured document stays in use.
+        let me = "did:web:registry.example";
+        let (classical, ml_dsa) = (ed25519(me, "a", 1), ml_dsa_65(me, "b", 2));
+        for (posture, expected) in [
+            (Some("hybrid"), &["eddsa-jcs-2022", "mldsa65-jcs-2024"][..]),
+            (None, &["eddsa-jcs-2022"][..]),
+        ] {
+            let mut config = TrustRegistryConfig::embedded("/tmp/tr-embed-test");
+            let didcomm = &mut config.didcomm_config;
+            didcomm.profile_config.did = me.to_string();
+            didcomm.profile_config.secrets = vec![classical.clone(), ml_dsa.clone()];
+            didcomm.did_document = Some(document_json(me, &[&classical, &ml_dsa], posture));
+            let registry = TrustRegistry::builder(config)
+                .repository(Arc::new(LocalStorage::new()))
+                .capability_store(Box::new(MemoryCapabilityStore::default()))
+                .verifier(trust_tasks_rs::erase_verifier(Verifier::for_did_key()))
+                .build()
+                .await
+                .expect("builds");
+
+            assert_eq!(registry.health().to_json()["replySigning"], "ok");
+
+            // Answered as the wrong recipient by the binding, and as an unknown
+            // type by the handler.
+            for recipient in ["did:web:other.example", me] {
+                let response = registry
+                    .router()
+                    .oneshot(
+                        Request::post("/trust-tasks")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "id": "req-1",
+                                    "type": "https://trusttasks.org/spec/registry/nope/0.1",
+                                    "recipient": recipient,
+                                    "payload": {},
+                                })
+                                .to_string(),
+                            ))
+                            .expect("a request"),
+                    )
+                    .await
+                    .expect("answered");
+                assert!(response.status().is_client_error(), "{}", response.status());
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("a body within the default limit");
+                let reply: trust_tasks_rs::TrustTask<serde_json::Value> =
+                    serde_json::from_slice(&body).expect("a Trust Task document");
+                let suites: Vec<&str> = reply
+                    .proof
+                    .iter()
+                    .flatten()
+                    .map(|p| p.cryptosuite.as_str())
+                    .collect();
+                assert_eq!(suites, expected, "{posture:?} {recipient}");
+            }
+        }
     }
 
     /// A store that fails every lookup.

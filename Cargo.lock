@@ -7208,6 +7208,7 @@ dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-encoding",
  "affinidi-messaging-core",
  "affinidi-messaging-sdk 0.59.4",
  "affinidi-secrets-resolver",

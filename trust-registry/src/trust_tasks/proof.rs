@@ -19,9 +19,14 @@
 //! `authentication`, and the key must be listed under `authentication` in the
 //! writer's DID document. [`AuthenticationKeyResolver`] enforces the last part,
 //! so a key the writer lists only under `assertionMethod` cannot sign a write.
+//!
+//! A registry whose own DID document has the effective posture `hybrid` or
+//! `pq` asks more of a proof ([`PostureVerifier`]): an issuer that publishes an
+//! ML-DSA key must sign with it.
 
 use std::sync::Arc;
 
+use affinidi_did_common::posture::CryptoPosture;
 use affinidi_tdk::data_integrity::{DataIntegrityError, ResolvedKey};
 use affinidi_tdk::did_common::Document;
 use affinidi_tdk::did_common::verification_method::VerificationRelationship;
@@ -29,11 +34,15 @@ use affinidi_tdk::did_resolver::DIDCacheClient;
 use async_trait::async_trait;
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{
-    CachedDidResolver, ProofPurpose, ProofPurposeResolver, Verifier,
+    AffinidiDidKeyResolver, CachedDidResolver, ProofPurpose, ProofPurposeResolver, Verifier,
+    is_verification_method_unavailable, verification_method_unavailable,
 };
-use trust_tasks_rs::{DynProofVerifier, RejectReason, TrustTask, erase_verifier};
+use trust_tasks_rs::{
+    DynProofVerifier, RejectReason, TrustTask, VerificationError, erase_verifier,
+};
 
 use crate::trust_tasks::descriptor::descriptor;
+use crate::trust_tasks::reply::{OwnPosture, ReplySigner};
 use crate::trust_tasks::scid_floors::ScidFloors;
 
 /// The only `proofPurpose` a registry write may carry (VTI-KEY-106).
@@ -60,7 +69,9 @@ pub fn is_authentication_method(doc: &Document, vm: &str) -> bool {
 ///
 /// A resolution that failed transiently ([`classify_resolver_error`]) is
 /// reported as [`RESOLUTION_UNAVAILABLE`], which [`verify_proof`] answers
-/// `unavailable` (retryable) rather than `proofInvalid`.
+/// `unavailable` (retryable) rather than `proofInvalid`. A definitive one (no
+/// such DID, a deactivated one) is not "unavailable", although
+/// [`CachedDidResolver`] reports it as such: asking again changes nothing.
 pub struct AuthenticationKeyResolver {
     keys: Arc<dyn ProofPurposeResolver>,
 }
@@ -102,32 +113,60 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
         self.keys
             .resolve_vm_for_purpose(vm, ProofPurpose::Authentication)
             .await
-            .map_err(|error| match &error {
-                DataIntegrityError::Resolver(message)
-                    if classify_resolver_error(message) == ResolutionFailure::Transient =>
-                {
-                    // Debug formatting: `vm` is the sender's, and the resolver's
-                    // message may quote it, so control characters are escaped
-                    // rather than written into the log (CWE-117).
-                    tracing::warn!(
-                        verification_method = ?vm,
-                        reason = ?message,
-                        "resolving a Trust Task proof's verification method failed \
-                         transiently; answering unavailable so the sender retries"
-                    );
-                    DataIntegrityError::Resolver(RESOLUTION_UNAVAILABLE.to_string())
-                }
-                _ => error,
-            })
+            .map_err(|error| resolution_failure(vm, error))
+    }
+
+    /// The post-quantum keys `issuer` lists under `authentication`, the
+    /// relationship its proofs are checked against here.
+    async fn quantum_resistant_methods(
+        &self,
+        issuer: &str,
+        _purpose: ProofPurpose,
+    ) -> Result<Vec<String>, DataIntegrityError> {
+        self.keys
+            .quantum_resistant_methods(issuer, ProofPurpose::Authentication)
+            .await
+            .map_err(|error| resolution_failure(issuer, error))
+    }
+}
+
+/// `error` from resolving `subject` (a DID or DID URL), told apart by whether
+/// asking again may help: only a transient failure stays "unavailable".
+fn resolution_failure(subject: &str, error: DataIntegrityError) -> DataIntegrityError {
+    if !is_verification_method_unavailable(&error) {
+        return error;
+    }
+    let DataIntegrityError::Resolver(message) = &error else {
+        return error;
+    };
+    // The prefix by which trust-tasks-proof recognises its own marker, taken
+    // from the crate rather than copied.
+    let prefix = match verification_method_unavailable("") {
+        DataIntegrityError::Resolver(prefix) => prefix,
+        _ => String::new(),
+    };
+    let detail = message.strip_prefix(&prefix).unwrap_or(message);
+    match classify_resolver_error(detail) {
+        ResolutionFailure::Transient => {
+            // Debug formatting: `subject` is the sender's, and the resolver's
+            // message may quote it, so control characters are escaped rather
+            // than written into the log (CWE-117).
+            tracing::warn!(
+                verification_method = ?subject,
+                reason = ?detail,
+                "resolving a Trust Task proof's verification method failed \
+                 transiently; answering unavailable so the sender retries"
+            );
+            verification_method_unavailable(RESOLUTION_UNAVAILABLE)
+        }
+        ResolutionFailure::Definitive => DataIntegrityError::Resolver(detail.to_string()),
     }
 }
 
 /// What [`AuthenticationKeyResolver`] reports in place of a resolution that
-/// failed transiently. [`verify_proof`] answers it `unavailable` (retryable):
-/// nothing is known to be wrong with the proof.
-///
-/// A fixed string, compared exactly, so a resolver message carrying text the
-/// sender chose (a DID, a URL) cannot pass for it.
+/// failed transiently, marked as trust-tasks-proof marks a key that could not
+/// be obtained. [`verify_proof`] answers it `unavailable` (retryable): nothing
+/// is known to be wrong with the proof.
 pub const RESOLUTION_UNAVAILABLE: &str =
     "resolving the issuer's DID failed transiently; the proof could not be verified now";
 
@@ -143,20 +182,20 @@ pub enum ResolutionFailure {
     Definitive,
 }
 
-/// What [`CachedDidResolver`] (trust-tasks-proof 0.39) reports when a
-/// resolution misses its deadline.
+/// What [`CachedDidResolver`] (trust-tasks-proof 0.50) reports, after its
+/// marker, when a resolution misses its deadline.
 const CACHED_RESOLVER_TIMEOUT: &str =
     "resolving the verificationMethod's DID did not finish in time";
 /// The prefix [`CachedDidResolver`] puts before the resolver cache's own
 /// error (`DIDCacheError`'s `Display`).
 const CACHED_RESOLVER_RESOLVE: &str = "resolve the verificationMethod's DID: ";
 
-/// Classify the message of a [`DataIntegrityError::Resolver`] from
-/// [`CachedDidResolver`].
+/// Classify the message [`CachedDidResolver`] puts after its marker for a key
+/// that could not be obtained.
 ///
 /// trust-tasks-proof stringifies the resolver cache's typed `DIDCacheError`
 /// (and its own deadline) into that one variant, so this reads the `Display`
-/// forms of trust-tasks-proof 0.39 and affinidi-did-resolver-cache-sdk 0.8 /
+/// forms of trust-tasks-proof 0.50 and affinidi-did-resolver-cache-sdk 0.8 /
 /// affinidi-did-resolver-traits 0.1. It matches conservatively: only the
 /// forms known to be transient are; anything else, including a form a later
 /// release introduces, is definitive (`proofInvalid`, as before).
@@ -267,15 +306,18 @@ pub struct RegistryVerifier {
 }
 
 impl RegistryVerifier {
-    fn degraded() -> Self {
+    fn degraded(own: Option<&ReplySigner>) -> Self {
         Self {
             resolving: std::sync::RwLock::new(None),
-            did_key: erase_verifier(Verifier::for_did_key()),
+            did_key: Arc::new(PostureVerifier::over(
+                Arc::new(AffinidiDidKeyResolver),
+                own.cloned(),
+            )),
         }
     }
 
-    fn resolving(verifier: Arc<dyn DynProofVerifier>) -> Self {
-        let this = Self::degraded();
+    fn resolving(verifier: Arc<dyn DynProofVerifier>, own: Option<&ReplySigner>) -> Self {
+        let this = Self::degraded(own);
         this.install(verifier);
         this
     }
@@ -319,6 +361,139 @@ impl DynProofVerifier for RegistryVerifier {
     }
 }
 
+/// What a hybrid or post-quantum registry answers an issuer that publishes an
+/// ML-DSA key and did not sign with it. Sent to the issuer: every proof it did
+/// make has verified, so it is the one asking, and it says nothing but what the
+/// issuer's own DID document and this registry's publish.
+pub const POST_QUANTUM_PROOF_REQUIRED: &str = "this registry requires a post-quantum proof: your \
+     DID document publishes an ML-DSA key under authentication, and the document carries no \
+     proof made with one. Sign it with a proof set holding one proof by your classical key and \
+     one by your ML-DSA key";
+
+/// What a post-quantum (`pq`) registry answers an issuer that publishes no
+/// ML-DSA key.
+pub const POST_QUANTUM_KEY_REQUIRED: &str = "this registry accepts only issuers that sign with a \
+     post-quantum key: your DID document publishes no ML-DSA key under authentication";
+
+/// Why no proof is checked while the registry's own published document has not
+/// been read ([`OwnPosture::Unread`]). [`verify_proof`] answers it
+/// `unavailable` (retryable).
+pub const OWN_POSTURE_UNREAD: &str = "the registry's own DID document has not been read yet, so what it requires of a proof is \
+     unknown";
+
+/// Verifies a proof, and asks of it what the registry's own cryptographic
+/// posture requires (`vta/dids/_shared/0.7` §21.5):
+///
+/// | The registry's effective posture | An issuer's proof |
+/// |---|---|
+/// | `classical` | verified as it is |
+/// | `hybrid` | must include one by an ML-DSA key where the issuer lists one under `authentication` (the published-algorithm rule, Trust Tasks §4.7.4) |
+/// | `pq` | the same, and the issuer must list one |
+///
+/// The posture is the [`ReplySigner`]'s, read for every document, so a change
+/// to the registry's document takes effect without a restart. Without one (a
+/// registry with no signing key), proofs are verified as they are.
+pub struct PostureVerifier {
+    /// Verifies the proof itself.
+    base: Arc<dyn DynProofVerifier>,
+    /// The same with the published-algorithm rule.
+    ruled: Arc<dyn DynProofVerifier>,
+    keys: Arc<dyn ProofPurposeResolver>,
+    own: Option<ReplySigner>,
+}
+
+impl PostureVerifier {
+    /// Verify with the keys `keys` resolves.
+    pub fn over(keys: Arc<dyn ProofPurposeResolver>, own: Option<ReplySigner>) -> Self {
+        Self::with_base(
+            erase_verifier(Verifier::with_resolver(keys.clone())),
+            keys,
+            own,
+        )
+    }
+
+    /// Verify with `base`, and check the rule with the keys `keys` resolves.
+    pub fn with_base(
+        base: Arc<dyn DynProofVerifier>,
+        keys: Arc<dyn ProofPurposeResolver>,
+        own: Option<ReplySigner>,
+    ) -> Self {
+        let ruled = Verifier::with_resolver(keys.clone()).with_published_algorithm_rule(true);
+        Self {
+            base,
+            ruled: erase_verifier(ruled),
+            keys,
+            own,
+        }
+    }
+}
+
+#[async_trait]
+impl DynProofVerifier for PostureVerifier {
+    async fn verify_json(&self, doc: &TrustTask<Value>) -> Result<(), VerificationError> {
+        let posture = match self.own.as_ref().map(ReplySigner::posture) {
+            None | Some(OwnPosture::Known(CryptoPosture::Classical)) => {
+                return self.base.verify_json(doc).await;
+            }
+            Some(OwnPosture::Unread) => {
+                return Err(VerificationError::Other(OWN_POSTURE_UNREAD.to_string()));
+            }
+            Some(OwnPosture::Known(posture)) => posture,
+        };
+        self.base.verify_json(doc).await?;
+        // Every proof verified, so what the ruled verifier refuses as malformed
+        // is the missing post-quantum proof.
+        self.ruled.verify_json(doc).await.map_err(|e| match e {
+            VerificationError::MalformedProof(_) => {
+                VerificationError::MalformedProof(POST_QUANTUM_PROOF_REQUIRED.to_string())
+            }
+            e => e,
+        })?;
+        if posture == CryptoPosture::Pq {
+            let issuer = doc.issuer.as_deref().unwrap_or_default();
+            let methods = self
+                .keys
+                .quantum_resistant_methods(issuer, ProofPurpose::Authentication)
+                .await
+                .map_err(|e| {
+                    if is_verification_method_unavailable(&e) {
+                        VerificationError::VerificationMethodUnavailable(e.to_string())
+                    } else {
+                        VerificationError::Other(e.to_string())
+                    }
+                })?;
+            if methods.is_empty() {
+                return Err(VerificationError::MalformedProof(
+                    POST_QUANTUM_KEY_REQUIRED.to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A host's own `verifier`, held to the registry's posture `own` as the
+/// registry's is. The issuers' keys are listed through a resolver cache of the
+/// registry's own, or, when it cannot be built, for `did:key` issuers only: any
+/// other is then refused once the posture is above classical.
+pub(crate) async fn hold_to_posture(
+    verifier: Arc<dyn DynProofVerifier>,
+    own: ReplySigner,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Arc<dyn DynProofVerifier> {
+    let keys: Arc<dyn ProofPurposeResolver> = match resolver_client(None, shutdown).await {
+        Ok(client) => Arc::new(AuthenticationKeyResolver::new(Arc::new(client))),
+        Err(e) => {
+            tracing::error!(
+                "DID resolver cache unavailable ({e}); should this registry's posture be hybrid \
+                 or post-quantum, only did:key issuers can be checked for it"
+            );
+            Arc::new(AffinidiDidKeyResolver)
+        }
+    };
+    Arc::new(PostureVerifier::with_base(verifier, keys, Some(own)))
+}
+
 /// Build the resolver cache the verifier resolves through. With `floors`, the
 /// admins' stored did:scid version floors are seeded into it before it
 /// resolves anything, and kept up to date until `shutdown`.
@@ -347,11 +522,12 @@ async fn resolver_client(
 /// under `authentication`.
 async fn resolver_verifier_with(
     floors: Option<ScidFloors>,
+    own: Option<ReplySigner>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<Arc<dyn DynProofVerifier>, String> {
     let client = resolver_client(floors.as_ref(), &shutdown).await?;
     let resolver = Arc::new(AuthenticationKeyResolver::new(Arc::new(client)));
-    Ok(erase_verifier(Verifier::with_resolver(resolver)))
+    Ok(Arc::new(PostureVerifier::over(resolver, own)))
 }
 
 /// Build the Data Integrity proof verifier, backed by the Affinidi
@@ -371,13 +547,7 @@ pub async fn build_verifier(
     health: &Arc<crate::health::RegistryHealth>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Arc<dyn DynProofVerifier> {
-    let writer_shutdown = shutdown.clone();
-    build_verifier_with(
-        move || resolver_verifier_with(None, writer_shutdown.clone()),
-        health,
-        shutdown,
-    )
-    .await
+    build_verifier_for(health, shutdown, None, None).await
 }
 
 /// [`build_verifier`], with the admins' did:scid version floors kept across a
@@ -391,9 +561,24 @@ pub async fn build_verifier_with_floors(
     shutdown: &tokio_util::sync::CancellationToken,
     floors: ScidFloors,
 ) -> Arc<dyn DynProofVerifier> {
+    build_verifier_for(health, shutdown, Some(floors), None).await
+}
+
+/// [`build_verifier_with_floors`] (or [`build_verifier`], without `floors`) for
+/// the registry whose replies `own` signs: it asks of a proof what that
+/// registry's own DID document requires ([`PostureVerifier`]). The other two
+/// verify each proof as it is, as a classical registry does.
+pub async fn build_verifier_for(
+    health: &Arc<crate::health::RegistryHealth>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    floors: Option<ScidFloors>,
+    own: Option<ReplySigner>,
+) -> Arc<dyn DynProofVerifier> {
     let writer_shutdown = shutdown.clone();
+    let built_for = own.clone();
     build_verifier_with(
-        move || resolver_verifier_with(Some(floors.clone()), writer_shutdown.clone()),
+        move || resolver_verifier_with(floors.clone(), built_for.clone(), writer_shutdown.clone()),
+        own.as_ref(),
         health,
         shutdown,
     )
@@ -402,6 +587,7 @@ pub async fn build_verifier_with_floors(
 
 async fn build_verifier_with<F, Fut>(
     mut build: F,
+    own: Option<&ReplySigner>,
     health: &Arc<crate::health::RegistryHealth>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Arc<dyn DynProofVerifier>
@@ -412,7 +598,7 @@ where
     match build().await {
         Ok(verifier) => {
             health.set_verifier_did_key_only(false);
-            Arc::new(RegistryVerifier::resolving(verifier))
+            Arc::new(RegistryVerifier::resolving(verifier, own))
         }
         Err(e) => {
             tracing::error!(
@@ -420,7 +606,7 @@ where
                  limited to did:key issuers until it can be built (retrying in the background)"
             );
             health.set_verifier_did_key_only(true);
-            let verifier = Arc::new(RegistryVerifier::degraded());
+            let verifier = Arc::new(RegistryVerifier::degraded(own));
             let target = verifier.clone();
             let health = health.clone();
             let shutdown = shutdown.clone();
@@ -497,8 +683,26 @@ pub async fn verify_proof(
         });
     }
     verifier.verify_json(doc).await.map_err(|e| match e {
-        trust_tasks_rs::VerificationError::Other(reason) if is_unavailable(&reason) => {
+        VerificationError::Other(reason)
+            if reason == RESOLVER_UNAVAILABLE || reason == OWN_POSTURE_UNREAD =>
+        {
             RejectReason::Unavailable { retry_after: None }
+        }
+        // Nothing is known to be wrong with the proof. The framework's code for
+        // this is `indeterminate` (§4.7.4); the registry answers `unavailable`,
+        // as it always has, which its writers retry.
+        VerificationError::VerificationMethodUnavailable(_) => {
+            RejectReason::Unavailable { retry_after: None }
+        }
+        VerificationError::MalformedProof(reason) if is_posture_refusal(&reason) => {
+            tracing::warn!(
+                caller = ?doc.issuer.as_deref().unwrap_or_default(),
+                task = doc.type_uri.slug(),
+                "refused: this registry's DID document is hybrid or post-quantum, and the \
+                 caller did not sign with an ML-DSA key; it must sign with a proof set before \
+                 this registry accepts it"
+            );
+            RejectReason::ProofInvalid { reason }
         }
         e => RejectReason::ProofInvalid {
             reason: e.to_string(),
@@ -517,13 +721,32 @@ pub async fn verify_proof(
     Ok(())
 }
 
-/// Whether a verifier's `Other` reason says the proof could not be checked
-/// now, rather than that it is wrong: the degraded verifier's
-/// [`RESOLVER_UNAVAILABLE`], or [`RESOLUTION_UNAVAILABLE`] as the Affinidi
-/// verifier reports it (a `DataIntegrityError::Resolver`, displayed).
-fn is_unavailable(reason: &str) -> bool {
-    reason == RESOLVER_UNAVAILABLE
-        || reason == DataIntegrityError::Resolver(RESOLUTION_UNAVAILABLE.to_string()).to_string()
+/// Whether `reason` is one of the two refusals a registry's posture adds:
+/// [`POST_QUANTUM_PROOF_REQUIRED`] or [`POST_QUANTUM_KEY_REQUIRED`].
+fn is_posture_refusal(reason: &str) -> bool {
+    [POST_QUANTUM_PROOF_REQUIRED, POST_QUANTUM_KEY_REQUIRED].contains(&reason)
+}
+
+/// `doc` refused for `reason`, as [`verify_proof`] gave it.
+///
+/// The framework's message for `proofInvalid` is a constant that says nothing
+/// more, since a sender whose proof failed is not authenticated. A refusal for
+/// the registry's posture comes after every proof on the document verified, and
+/// says what the caller must do.
+pub(crate) fn refuse_proof(
+    doc: &TrustTask<Value>,
+    id: String,
+    reason: RejectReason,
+) -> trust_tasks_rs::ErrorResponse {
+    let explained = match &reason {
+        RejectReason::ProofInvalid { reason } if is_posture_refusal(reason) => Some(reason.clone()),
+        _ => None,
+    };
+    let mut refusal = doc.reject_with(id, reason);
+    if explained.is_some() {
+        refusal.payload.message = explained;
+    }
+    refusal
 }
 
 #[cfg(test)]
@@ -674,7 +897,7 @@ pub(crate) mod tests {
 
     /// The verifier the registry builds, over its own resolver cache.
     async fn resolving_verifier() -> Arc<dyn DynProofVerifier> {
-        resolver_verifier_with(None, tokio_util::sync::CancellationToken::new())
+        resolver_verifier_with(None, None, tokio_util::sync::CancellationToken::new())
             .await
             .expect("the resolver-backed verifier")
     }
@@ -1255,6 +1478,7 @@ pub(crate) mod tests {
                     }
                 }
             },
+            None,
             &health,
             &tokio_util::sync::CancellationToken::new(),
         )
@@ -1292,7 +1516,7 @@ pub(crate) mod tests {
             _vm: &str,
             _purpose: ProofPurpose,
         ) -> Result<ResolvedKey, DataIntegrityError> {
-            Err(DataIntegrityError::Resolver(self.0.clone()))
+            Err(verification_method_unavailable(&self.0))
         }
     }
 
@@ -1320,7 +1544,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// trust-tasks-proof 0.39's deadline message. Copied: it is a private
+    /// trust-tasks-proof 0.50's deadline message. Copied: it is a private
     /// string inside `CachedDidResolver::resolve_for`, with no type behind it
     /// to build it from.
     pub(crate) const TIMEOUT: &str = CACHED_RESOLVER_TIMEOUT;
@@ -1520,6 +1744,7 @@ pub(crate) mod tests {
         let health = Arc::new(crate::health::RegistryHealth::new(false));
         let verifier = build_verifier_with(
             || async { Ok(erase_verifier(Verifier::for_did_key())) },
+            None,
             &health,
             &tokio_util::sync::CancellationToken::new(),
         )
@@ -1534,5 +1759,279 @@ pub(crate) mod tests {
             .await,
             Err(RejectReason::ProofInvalid { .. })
         ));
+    }
+}
+
+/// What the registry's own posture asks of a proof ([`PostureVerifier`]).
+#[cfg(test)]
+pub(crate) mod posture_tests {
+    // `deprecated`: the superseded 0.1 types name the documents.
+    #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
+
+    use super::*;
+    use crate::trust_tasks::own_document::fixtures::{document, ed25519, ml_dsa_65};
+    use crate::trust_tasks::payloads::RecordPutRequest;
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+    use trust_tasks_proof::affinidi::{
+        AffinidiSigner, SignOptions, sign_trust_task, sign_trust_task_set,
+    };
+    use trust_tasks_rs::Payload as _;
+
+    const REGISTRY: &str = "did:web:registry.example";
+    const CALLER: &str = "did:web:caller.example";
+
+    /// The registry's signer with the effective posture `posture`.
+    fn registry_with(posture: Option<&str>) -> ReplySigner {
+        let (classical, ml_dsa) = (ed25519(REGISTRY, "a", 1), ml_dsa_65(REGISTRY, "b", 2));
+        let own = document(REGISTRY, &[&classical, &ml_dsa], posture);
+        let signer = ReplySigner::from_profile(REGISTRY, &[classical, ml_dsa]).unwrap();
+        signer.adopt(&own).unwrap();
+        signer
+    }
+
+    /// Resolves [`CALLER`] to a document listing `keys` under
+    /// `authentication`, through the registry's own resolver stack.
+    pub(crate) async fn resolving_caller(keys: &[&Secret]) -> Arc<dyn ProofPurposeResolver> {
+        use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        client
+            .add_did_document(CALLER, document(CALLER, keys, None))
+            .await;
+        Arc::new(AuthenticationKeyResolver::new(Arc::new(client)))
+    }
+
+    async fn signed_by(keys: &[&Secret]) -> TrustTask<Value> {
+        let mut doc = TrustTask::new("doc-1", RecordPutRequest::type_uri(), serde_json::json!({}));
+        doc.issuer = Some(CALLER.to_string());
+        let doc = serde_json::to_value(doc).unwrap();
+        let options = SignOptions::new().with_proof_purpose(WRITE_PROOF_PURPOSE);
+        let signed = match keys {
+            [only] => {
+                let options = options.with_cryptosuite(AffinidiSigner::cryptosuite(*only));
+                sign_trust_task(&doc, *only, options).await
+            }
+            keys => {
+                let signers: Vec<&dyn AffinidiSigner> =
+                    keys.iter().map(|k| *k as &dyn AffinidiSigner).collect();
+                sign_trust_task_set(&doc, &signers, options).await
+            }
+        };
+        serde_json::from_value(signed.unwrap()).unwrap()
+    }
+
+    fn refusal_reason(result: Result<(), RejectReason>) -> Option<String> {
+        match result {
+            Ok(()) => None,
+            Err(RejectReason::ProofInvalid { reason }) => Some(reason),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    /// The posture table: what each registry asks of a caller that publishes
+    /// both keys, and of one that publishes a classical key only.
+    #[tokio::test]
+    async fn a_caller_is_held_to_the_registrys_posture() {
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let both = resolving_caller(&[&classical, &ml_dsa]).await;
+        let classical_only = resolving_caller(&[&classical]).await;
+        let required = Some(POST_QUANTUM_PROOF_REQUIRED.to_string());
+        let no_key = Some(POST_QUANTUM_KEY_REQUIRED.to_string());
+
+        for (posture, alone, without_ml_dsa_key) in [
+            (None, None, None),
+            (Some("classical"), None, None),
+            (Some("hybrid"), required.clone(), None),
+            (Some("pq"), required, no_key),
+        ] {
+            let own = registry_with(posture);
+            let verify = |keys: &Arc<dyn ProofPurposeResolver>, doc: TrustTask<Value>| {
+                let verifier: Arc<dyn DynProofVerifier> =
+                    Arc::new(PostureVerifier::over(keys.clone(), Some(own.clone())));
+                async move { refusal_reason(verify_proof(&verifier, &doc).await) }
+            };
+            assert_eq!(
+                verify(&both, signed_by(&[&classical]).await).await,
+                alone,
+                "{posture:?}: Ed25519 alone, ML-DSA published"
+            );
+            for keys in [&[&classical, &ml_dsa][..], &[&ml_dsa][..]] {
+                assert_eq!(
+                    verify(&both, signed_by(keys).await).await,
+                    None,
+                    "{posture:?}: signed with ML-DSA"
+                );
+            }
+            assert_eq!(
+                verify(&classical_only, signed_by(&[&classical]).await).await,
+                without_ml_dsa_key,
+                "{posture:?}: no ML-DSA key published"
+            );
+
+            // One bad member still refuses the whole set, as a bad proof.
+            let mut tampered = signed_by(&[&classical, &ml_dsa]).await;
+            tampered.payload = serde_json::json!({ "changed": true });
+            let reason = verify(&both, tampered).await.expect("refused");
+            assert!(!is_posture_refusal(&reason), "{posture:?}: {reason}");
+        }
+    }
+
+    /// A set with one good member and one bad one is refused as a bad proof,
+    /// whichever member is bad, whichever comes first and whatever the
+    /// registry's posture; with two good members it passes in either order.
+    #[tokio::test]
+    async fn one_bad_member_refuses_the_set_in_either_order() {
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let caller = resolving_caller(&[&classical, &ml_dsa]).await;
+        let members = |doc: &TrustTask<Value>| -> [Value; 2] {
+            let proof = serde_json::to_value(doc).unwrap()["proof"].clone();
+            serde_json::from_value(proof).unwrap()
+        };
+        let doc = signed_by(&[&classical, &ml_dsa]).await;
+        let good = members(&doc);
+        // Well-formed proofs by the same keys, over another document.
+        let mut unsigned = doc.clone();
+        unsigned.proof = None;
+        unsigned.payload = serde_json::json!({ "another": true });
+        let other = sign_trust_task_set(
+            &serde_json::to_value(&unsigned).unwrap(),
+            &[&classical as &dyn AffinidiSigner, &ml_dsa],
+            SignOptions::new().with_proof_purpose(WRITE_PROOF_PURPOSE),
+        )
+        .await
+        .unwrap();
+        let bad = members(&serde_json::from_value(other).unwrap());
+
+        for posture in ["classical", "hybrid", "pq"] {
+            let verifier: Arc<dyn DynProofVerifier> = Arc::new(PostureVerifier::over(
+                caller.clone(),
+                Some(registry_with(Some(posture))),
+            ));
+            for (case, set, passes) in [
+                ("both good", [&good[0], &good[1]], true),
+                ("bad Ed25519", [&bad[0], &good[1]], false),
+                ("bad ML-DSA", [&good[0], &bad[1]], false),
+            ] {
+                for set in [set, [set[1], set[0]]] {
+                    let mut value = serde_json::to_value(&doc).unwrap();
+                    value["proof"] = serde_json::json!(set);
+                    let received = serde_json::from_value(value).unwrap();
+                    let refused = refusal_reason(verify_proof(&verifier, &received).await);
+                    let first = &set[0]["cryptosuite"];
+                    assert_eq!(
+                        refused.is_none(),
+                        passes,
+                        "{posture}, {case}, {first} first"
+                    );
+                    assert!(
+                        !refused.is_some_and(|reason| is_posture_refusal(&reason)),
+                        "{posture}, {case}, {first} first: refused as a bad proof"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An ML-DSA key listed only under `assertionMethod` signs credentials, not
+    /// requests: a hybrid registry does not ask for it, and refuses a proof by
+    /// it as any other by a key the caller does not list for this.
+    #[tokio::test]
+    async fn an_ml_dsa_key_for_credentials_only_is_not_asked_for() {
+        use crate::trust_tasks::own_document::fixtures::{document_json, parse};
+        use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let mut published = document_json(CALLER, &[&classical, &ml_dsa], None);
+        published["assertionMethod"] = published["authentication"].clone();
+        published["authentication"] = serde_json::json!([classical.id]);
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        client.add_did_document(CALLER, parse(published)).await;
+        let keys: Arc<dyn ProofPurposeResolver> =
+            Arc::new(AuthenticationKeyResolver::new(Arc::new(client)));
+
+        for (posture, alone) in [
+            ("hybrid", None),
+            ("pq", Some(POST_QUANTUM_KEY_REQUIRED.to_string())),
+        ] {
+            let verifier: Arc<dyn DynProofVerifier> = Arc::new(PostureVerifier::over(
+                keys.clone(),
+                Some(registry_with(Some(posture))),
+            ));
+            let doc = signed_by(&[&classical]).await;
+            let refused = refusal_reason(verify_proof(&verifier, &doc).await);
+            assert_eq!(refused, alone, "{posture}: Ed25519 alone");
+            let doc = signed_by(&[&classical, &ml_dsa]).await;
+            let refused = refusal_reason(verify_proof(&verifier, &doc).await);
+            assert!(
+                refused.is_some(),
+                "{posture}: a set with the credential key"
+            );
+        }
+    }
+
+    /// A posture change reaches a verifier already in use, and a document not
+    /// read yet refuses for now rather than guess.
+    #[tokio::test]
+    async fn the_verifier_follows_the_registrys_document() {
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let keys = resolving_caller(&[&classical, &ml_dsa]).await;
+        let own = registry_with(None);
+        let verifier: Arc<dyn DynProofVerifier> =
+            Arc::new(PostureVerifier::over(keys, Some(own.clone())));
+        let doc = signed_by(&[&classical]).await;
+        verify_proof(&verifier, &doc).await.expect("classical");
+
+        own.expect_published_document();
+        assert!(matches!(
+            verify_proof(&verifier, &doc).await,
+            Err(RejectReason::Unavailable { .. })
+        ));
+
+        let (a, b) = (ed25519(REGISTRY, "a", 1), ml_dsa_65(REGISTRY, "b", 2));
+        own.adopt(&document(REGISTRY, &[&a, &b], Some("hybrid")))
+            .unwrap();
+        assert_eq!(
+            refusal_reason(verify_proof(&verifier, &doc).await).as_deref(),
+            Some(POST_QUANTUM_PROOF_REQUIRED)
+        );
+    }
+
+    /// A host's own verifier is held to the same rule.
+    #[tokio::test]
+    async fn a_hosts_verifier_is_held_to_the_posture() {
+        struct AcceptsAnything;
+        #[async_trait]
+        impl DynProofVerifier for AcceptsAnything {
+            async fn verify_json(&self, _: &TrustTask<Value>) -> Result<(), VerificationError> {
+                Ok(())
+            }
+        }
+        let (classical, ml_dsa) = (ed25519(CALLER, "a", 11), ml_dsa_65(CALLER, "b", 12));
+        let keys = resolving_caller(&[&classical, &ml_dsa]).await;
+        let verifier: Arc<dyn DynProofVerifier> = Arc::new(PostureVerifier::with_base(
+            Arc::new(AcceptsAnything),
+            keys,
+            Some(registry_with(Some("hybrid"))),
+        ));
+        let alone = signed_by(&[&classical]).await;
+        assert!(verify_proof(&verifier, &alone).await.is_err());
+        let set = signed_by(&[&classical, &ml_dsa]).await;
+        verify_proof(&verifier, &set).await.expect("both");
+    }
+
+    /// The real resolver's own failures carry trust-tasks-proof's marker,
+    /// which is taken off before they are classified.
+    #[tokio::test]
+    async fn the_real_resolvers_failures_are_unmarked_when_definitive() {
+        let keys = resolving_caller(&[]).await;
+        for did in ["did:example:nobody", "did:web:localhost"] {
+            let listed = keys
+                .quantum_resistant_methods(did, ProofPurpose::Authentication)
+                .await
+                .expect_err("does not resolve");
+            assert!(!is_verification_method_unavailable(&listed), "{listed}");
+        }
     }
 }
