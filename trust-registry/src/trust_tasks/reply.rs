@@ -21,7 +21,8 @@
 //! ([`own_document`](crate::trust_tasks::own_document)). The document's
 //! cryptographic posture decides how many: a registry whose effective posture
 //! is `hybrid` or `pq` signs every reply with a proof set, one proof by its
-//! classical key and one by its ML-DSA-65 key.
+//! classical key and one by its ML-DSA-65 key. The operator can set a minimum
+//! posture (`TR_MIN_CRYPTO_POSTURE`) that no document lowers.
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -80,12 +81,17 @@ pub struct ReplySigner {
     /// Replaced whole, never changed in place, so each reply is signed from
     /// one consistent reading of the document.
     state: Arc<RwLock<Arc<State>>>,
+    /// The lowest posture the operator accepts, whatever the document says
+    /// ([`with_minimum_posture`](Self::with_minimum_posture)).
+    /// `classical` when none is set: every document asks for that at least.
+    minimum: CryptoPosture,
 }
 
-/// What the registry's own DID document says about its posture.
+/// The posture the registry acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnPosture {
-    /// The document's effective posture.
+    /// The effective posture of its DID document, or the operator's minimum
+    /// where that is stricter.
     Known(CryptoPosture),
     /// The published document has not been read yet and may turn out to be
     /// hybrid: the registry holds the ML-DSA-65 key such an identity has, or no
@@ -96,6 +102,9 @@ pub enum OwnPosture {
 /// The keys held, and which of them sign.
 struct State {
     held: Arc<[SigningKey]>,
+    /// What the document alone asks for, for noticing that it asks for less.
+    document: OwnPosture,
+    /// That, or the operator's minimum where it is stricter.
     posture: OwnPosture,
     choice: Choice,
 }
@@ -327,9 +336,11 @@ impl ReplySigner {
             did,
             state: Arc::new(RwLock::new(Arc::new(State {
                 held: keys.into(),
+                document: OwnPosture::Known(CryptoPosture::Classical),
                 posture: OwnPosture::Known(CryptoPosture::Classical),
                 choice,
             }))),
+            minimum: CryptoPosture::Classical,
         })
     }
 
@@ -341,10 +352,53 @@ impl ReplySigner {
             did: did.into(),
             state: Arc::new(RwLock::new(Arc::new(State {
                 held: Vec::new().into(),
+                document: OwnPosture::Unread,
                 posture: OwnPosture::Unread,
                 choice: Choice::Nothing("the registry holds no signing key".to_string()),
             }))),
+            minimum: CryptoPosture::Classical,
         }
+    }
+
+    /// Act on `minimum` at least: from now on the posture is the stricter of
+    /// `minimum` and the DID document's, for the registry's own replies as for
+    /// its callers, so whoever changes the document cannot lower it. Set it
+    /// before a document is [adopted](Self::adopt) or the signer is cloned.
+    pub(crate) fn with_minimum_posture(mut self, minimum: CryptoPosture) -> Self {
+        self.minimum = minimum;
+        let before = self.state();
+        let posture = self.at_least_minimum(before.document);
+        if posture != before.posture && !before.held.is_empty() {
+            // No document has been read, so the keys held stand for the listed.
+            let choice = both_algorithms(&before.held).map_or_else(
+                || Choice::Nothing(self.below_minimum("the registry holds no ML-DSA-65 key")),
+                Choice::All,
+            );
+            self.replace(State {
+                held: before.held.clone(),
+                document: before.document,
+                posture,
+                choice,
+            });
+        }
+        self
+    }
+
+    fn at_least_minimum(&self, document: OwnPosture) -> OwnPosture {
+        match document {
+            OwnPosture::Known(posture) => OwnPosture::Known(posture.max(self.minimum)),
+            OwnPosture::Unread => OwnPosture::Unread,
+        }
+    }
+
+    /// `reason`, for a reply only the operator's minimum rules out.
+    fn below_minimum(&self, reason: &str) -> String {
+        format!(
+            "{reason}. The configured minimum posture (`TR_MIN_CRYPTO_POSTURE`) is {}, stricter \
+             than the DID document's: publish an ML-DSA-65 key the registry holds, or lower the \
+             minimum",
+            self.minimum
+        )
     }
 
     /// The operational keys of the registry `config` describes: its DIDComm
@@ -352,6 +406,9 @@ impl ReplySigner {
     /// carries, if any. `None` for a registry without a DID. One with a DID and
     /// no signing key signs nothing ([`can_sign`](Self::can_sign) is `false`)
     /// and is still held to its document's posture.
+    ///
+    /// `server_config.min_crypto_posture` is the least it acts on, for its
+    /// callers' proofs and for its own replies, whatever a document says.
     ///
     /// A VTA-managed identity's authoritative document is the one the VTA
     /// published, which the configuration does not hold. When the profile has
@@ -365,7 +422,13 @@ impl ReplySigner {
             return None;
         }
         let signer = Self::from_profile(&profile.did, &profile.secrets)
-            .unwrap_or_else(|| Self::without_keys(&profile.did));
+            .unwrap_or_else(|| Self::without_keys(&profile.did))
+            .with_minimum_posture(
+                config
+                    .server_config
+                    .min_crypto_posture
+                    .unwrap_or(CryptoPosture::Classical),
+            );
         if let Some(document) = &didcomm.did_document {
             match serde_json::from_value::<Document>(document.clone()) {
                 Ok(document) => {
@@ -396,23 +459,18 @@ impl ReplySigner {
             let choice = self.state().choice.clone();
             self.replace(State {
                 held,
+                document: OwnPosture::Unread,
                 posture: OwnPosture::Unread,
                 choice,
             });
             return;
         }
-        let Some(ml_dsa) = held.iter().find(|k| is_ml_dsa_65(k)) else {
+        let Some(keys) = both_algorithms(&held) else {
             return;
         };
-        let keys = held
-            .iter()
-            .find(|k| !k.is_ml_dsa())
-            .into_iter()
-            .chain([ml_dsa])
-            .cloned()
-            .collect();
         self.replace(State {
             held: held.clone(),
+            document: OwnPosture::Unread,
             posture: OwnPosture::Unread,
             choice: Choice::All(keys),
         });
@@ -440,9 +498,15 @@ impl ReplySigner {
         }
         let before = self.state();
         let report = crypto_posture(document);
-        let posture = OwnPosture::Known(report.effective);
-        let choice = choose(document, &before.held, report.effective);
-        let changed = before.posture != posture || before.choice.describe() != choice.describe();
+        let asks = OwnPosture::Known(report.effective);
+        let acts_on = report.effective.max(self.minimum);
+        let mut choice = choose(document, &before.held, acts_on);
+        if let Choice::Nothing(reason) = &mut choice
+            && acts_on != report.effective
+        {
+            *reason = self.below_minimum(reason);
+        }
+        let changed = before.document != asks || before.choice.describe() != choice.describe();
         if !changed {
             return Ok(false);
         }
@@ -454,22 +518,32 @@ impl ReplySigner {
                 effective = %report.effective,
                 gaps = ?report.gaps,
                 "the registry's DID document declares a cryptographic posture it does not \
-                 meet, so the registry acts on the lower one"
+                 meet, so the registry takes it for the lower one"
             );
         }
-        if let Some((old, new)) = lowered(before.posture, posture) {
+        if let Some((old, new)) = lowered(before.document, asks) {
             warn!(
                 did = %self.did,
                 old = %old,
                 new = %new,
+                effective = %acts_on,
                 "the registry's DID document lowers its cryptographic posture from {old} to \
-                 {new}: callers are asked for less than before. If nobody meant to change it, \
-                 find out who published the document"
+                 {new}; the registry acts on {acts_on}. If nobody meant to change it, find out \
+                 who published the document"
+            );
+        } else if acts_on != report.effective {
+            warn!(
+                did = %self.did,
+                document = %report.effective,
+                effective = %acts_on,
+                "the registry's DID document asks for less than the configured minimum posture; \
+                 the registry acts on the minimum"
             );
         }
         self.replace(State {
             held: before.held.clone(),
-            posture,
+            document: asks,
+            posture: OwnPosture::Known(acts_on),
             choice,
         });
         Ok(true)
@@ -491,9 +565,9 @@ impl ReplySigner {
         &self.did
     }
 
-    /// The posture the registry's own document gives it, which also decides
-    /// what it asks of the proofs it verifies
-    /// ([`build_verifier_for`](crate::trust_tasks::build_verifier_for)).
+    /// The posture the registry acts on: its own document's, or the operator's
+    /// minimum where that is stricter. It also decides what the registry asks
+    /// of the proofs it verifies ([`build_verifier_for`](crate::trust_tasks::build_verifier_for)).
     pub fn posture(&self) -> OwnPosture {
         self.state().posture
     }
@@ -503,7 +577,7 @@ impl ReplySigner {
         !self.state().held.is_empty()
     }
 
-    /// Whether replies can be signed as the registry's document asks. `false`
+    /// Whether replies can be signed as the registry's posture asks. `false`
     /// while they go out unsigned.
     pub fn can_sign(&self) -> bool {
         !matches!(self.state().choice, Choice::Nothing(_))
@@ -666,6 +740,14 @@ fn choose(document: &Document, held: &[SigningKey], posture: CryptoPosture) -> C
         None => return nothing("ML-DSA-65 key"),
     }
     Choice::All(keys)
+}
+
+/// The keys of a proof set, of those `held`: the classical one, if there is one,
+/// and the ML-DSA-65 one. `None` without an ML-DSA-65 key.
+fn both_algorithms(held: &[SigningKey]) -> Option<Vec<SigningKey>> {
+    let ml_dsa = held.iter().find(|k| is_ml_dsa_65(k))?;
+    let classical = held.iter().find(|k| !k.is_ml_dsa());
+    Some(classical.into_iter().chain([ml_dsa]).cloned().collect())
 }
 
 /// Whether `key` is of the parameter set the 2026 suite signs operational
@@ -1244,6 +1326,111 @@ mod tests {
             .adopt(&document(DID, &[&classical, &ml_dsa], Some("hybrid")))
             .unwrap();
         assert_eq!(clone.posture(), OwnPosture::Known(CryptoPosture::Hybrid));
+    }
+
+    /// The posture is the stricter of the configured minimum and the
+    /// document's, for every pair of the two and for a document read later.
+    #[test]
+    fn the_posture_is_the_stricter_of_the_minimum_and_the_document() {
+        use CryptoPosture::{Classical, Hybrid, Pq};
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let mut config = crate::configs::TrustRegistryConfig::embedded("/nonexistent");
+        config.didcomm_config.profile_config.did = DID.to_string();
+        config.didcomm_config.profile_config.secrets = vec![classical.clone(), ml_dsa.clone()];
+        for minimum in [None, Some(Classical), Some(Hybrid), Some(Pq)] {
+            config.server_config.min_crypto_posture = minimum;
+            for written in [Classical, Hybrid, Pq] {
+                let expected = minimum.map_or(written, |minimum| minimum.max(written));
+                let json = document_json(DID, &[&classical, &ml_dsa], Some(written.as_str()));
+                config.didcomm_config.did_document = Some(json);
+                let signer = ReplySigner::for_config(&config).expect("a signer");
+                let case = format!("minimum {minimum:?}, document {written}");
+                assert_eq!(signer.posture(), OwnPosture::Known(expected), "{case}");
+                let signs: &[&str] = if expected == Classical {
+                    &["a"]
+                } else {
+                    &["a", "b"]
+                };
+                assert_eq!(signs_with(&signer, None), signs, "{case}");
+
+                // The document is replaced while the registry runs.
+                let lowered = document(DID, &[&classical, &ml_dsa], None);
+                signer.adopt(&lowered).expect("its own document");
+                let floor = minimum.unwrap_or(Classical);
+                assert_eq!(
+                    signer.posture(),
+                    OwnPosture::Known(floor),
+                    "{case}, lowered"
+                );
+            }
+        }
+    }
+
+    /// A minimum the keys or the document cannot meet leaves replies unsigned
+    /// and says which setting asks for it: never a weaker reply.
+    #[tokio::test]
+    async fn a_minimum_that_cannot_be_met_signs_nothing() {
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        let held = |keys: &[&Secret]| {
+            let keys: Vec<Secret> = keys.iter().map(|k| (*k).clone()).collect();
+            ReplySigner::from_profile(DID, &keys)
+                .expect("a signer")
+                .with_minimum_posture(CryptoPosture::Hybrid)
+        };
+        let refused = async |signer: &ReplySigner| {
+            let err = signer.sign(&reply()).await.expect_err("refused");
+            assert!(err.contains("TR_MIN_CRYPTO_POSTURE"), "{err}");
+            assert_eq!(signer.posture(), OwnPosture::Known(CryptoPosture::Hybrid));
+        };
+        refused(&held(&[&classical])).await;
+
+        let signer = held(&[&classical, &ml_dsa]);
+        assert_eq!(signs_with(&signer, None), ["a", "b"], "no document yet");
+        // The ML-DSA key was taken out of the document.
+        signer.adopt(&document(DID, &[&classical], None)).unwrap();
+        refused(&signer).await;
+    }
+
+    /// A document that lowers the posture is logged as a warning with the old
+    /// and the new value, under a minimum too; raising it is not.
+    #[test]
+    fn a_lowered_document_is_warned_about() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
+        for (minimum, acts_on) in [
+            (CryptoPosture::Classical, "classical"),
+            (CryptoPosture::Hybrid, "hybrid"),
+        ] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let lines = || String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+
+            let signer = ReplySigner::from_profile(DID, &[classical.clone(), ml_dsa.clone()])
+                .expect("a signer")
+                .with_minimum_posture(minimum);
+            let keys = [&classical, &ml_dsa];
+            signer.adopt(&document(DID, &keys, Some("pq"))).unwrap();
+            assert!(!lines().contains("lowers"), "{}", lines());
+            signer.adopt(&document(DID, &keys, None)).unwrap();
+            let expected = format!("from pq to classical; the registry acts on {acts_on}");
+            assert!(lines().contains(&expected), "{}", lines());
+        }
     }
 
     /// The document a configuration carries chooses the keys.

@@ -73,6 +73,7 @@ use crate::http::query_auth::QueryGate;
 use crate::storage::repository::{TrustRecordAdminRepository, TrustRecordRepository};
 use crate::trust_tasks::{ReplySigner, TaskHandler};
 use crate::{BoxError, SharedData, server::ServerHandle};
+use affinidi_did_common::posture::CryptoPosture;
 use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
 
 /// A Trust Registry assembled but not yet serving.
@@ -534,15 +535,27 @@ impl TrustRegistryBuilder {
     /// no listener. Starts background tasks that end with the shutdown token:
     /// the audit flusher, the advertised-vs-served transport check (when the
     /// registry has a DID), the re-read of the registry's own DID document that
-    /// chooses its signing keys and its posture (when it has a DID), the re-read of a shared capability state
-    /// ([`CapabilitySet::spawn_refresher`]; [`ServerHandle::join`](crate::server::ServerHandle::join)
-    /// awaits it, a host that does not serve calls
+    /// chooses its signing keys and its posture (when it has a DID), the re-read
+    /// of a shared capability state ([`CapabilitySet::spawn_refresher`];
+    /// [`ServerHandle::join`](crate::server::ServerHandle::join) awaits it, a host that does not serve calls
     /// [`CapabilitySet::join_refresher`] after cancelling the token), and,
     /// if the DID resolver could not be built, its retry.
     pub async fn build(self) -> Result<TrustRegistry, BoxError> {
         // One signer for every surface and for the verifier, so a change to
         // the registry's DID document reaches them all at once.
         let signer = ReplySigner::for_config(&self.config);
+        if let Some(minimum) = self.config.server_config.min_crypto_posture
+            && minimum > CryptoPosture::Classical
+            && signer.is_none()
+        {
+            // It would hold nobody to anything, unnoticed.
+            return Err(format!(
+                "the minimum cryptographic posture is {minimum} (TR_MIN_CRYPTO_POSTURE), but the \
+                 registry has no DID, and so verifies each proof as it is: give it a DID, or \
+                 leave the minimum unset"
+            )
+            .into());
+        }
         if let Some(signer) = signer.as_ref().filter(|signer| signer.holds_keys()) {
             signer.log_keys();
         } else {
@@ -1326,6 +1339,46 @@ mod tests {
                 };
                 assert_eq!(outcome, expected, "{did:?}, {document:?}, host's: {hosts}");
             }
+        }
+
+        // A configured minimum holds callers to it whatever the document says,
+        // and is refused where there is no posture to hold it.
+        for (did, document, minimum, expected) in [
+            (me, own("classical"), CryptoPosture::Classical, "accepted"),
+            (me, own("classical"), CryptoPosture::Pq, "refused"),
+            (me, None, CryptoPosture::Pq, "unavailable"),
+            ("", None, CryptoPosture::Classical, "accepted"),
+            ("", None, CryptoPosture::Hybrid, "no start"),
+        ] {
+            let mut config = TrustRegistryConfig::embedded("/tmp/tr-embed-test");
+            config.didcomm_config.profile_config.did = did.to_string();
+            config.didcomm_config.did_document = document;
+            config.server_config.min_crypto_posture = Some(minimum);
+            let built = TrustRegistry::builder(config)
+                .repository(Arc::new(LocalStorage::new()))
+                .capability_store(Box::new(MemoryCapabilityStore::default()))
+                .build()
+                .await;
+            let outcome = match built {
+                Err(e) => {
+                    assert!(e.to_string().contains("TR_MIN_CRYPTO_POSTURE"), "{e}");
+                    "no start"
+                }
+                Ok(registry) => {
+                    match crate::trust_tasks::proof::verify_proof(
+                        registry.tasks.verifier(),
+                        &signed,
+                    )
+                    .await
+                    {
+                        Ok(()) => "accepted",
+                        Err(RejectReason::ProofInvalid { .. }) => "refused",
+                        Err(RejectReason::Unavailable { .. }) => "unavailable",
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+            };
+            assert_eq!(outcome, expected, "{did:?}, minimum {minimum}");
         }
     }
 

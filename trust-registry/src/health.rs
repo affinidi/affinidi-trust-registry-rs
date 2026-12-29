@@ -731,6 +731,33 @@ mod tests {
         assert_eq!(health.to_json(), healthy);
     }
 
+    /// Under a minimum posture, a document that no longer lists the ML-DSA-65
+    /// key leaves replies unsigned, which `/health` says.
+    #[test]
+    fn a_minimum_posture_the_document_cannot_meet_is_degraded() {
+        use crate::trust_tasks::own_document::fixtures::{document, ed25519, ml_dsa_65};
+        use affinidi_did_common::posture::CryptoPosture;
+        let did = "did:web:registry.example";
+        let (classical, ml_dsa) = (ed25519(did, "a", 1), ml_dsa_65(did, "b", 2));
+        let signer = ReplySigner::from_profile(did, &[classical.clone(), ml_dsa.clone()])
+            .expect("a signer")
+            .with_minimum_posture(CryptoPosture::Hybrid);
+        let health = RegistryHealth::new(false);
+        health.attach_reply_signer(signer.clone());
+        for (listed, status, signing) in [
+            (vec![&classical, &ml_dsa], "OK", "ok"),
+            (vec![&classical], "degraded", "unavailable"),
+            (vec![&classical, &ml_dsa], "OK", "ok"),
+        ] {
+            signer
+                .adopt(&document(did, &listed, None))
+                .expect("its own document");
+            let body = health.to_json();
+            assert_eq!(body["status"], status);
+            assert_eq!(body["replySigning"], signing);
+        }
+    }
+
     #[test]
     fn a_registry_without_a_signing_key_is_degraded() {
         let health = RegistryHealth::new(false);

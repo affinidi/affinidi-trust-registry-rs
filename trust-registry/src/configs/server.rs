@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use affinidi_did_common::posture::CryptoPosture;
+
 use super::{Configs, loaders::environment::*, query_access::QueryAccess};
 use crate::http::limits::HttpLimits;
 
@@ -42,6 +44,16 @@ pub struct ServerConfig {
     /// handler re-read it before they are authorised, whatever this is.
     /// Default [`DEFAULT_REFRESH_INTERVAL`](crate::capabilities::DEFAULT_REFRESH_INTERVAL).
     pub capability_refresh_interval: std::time::Duration,
+    /// The lowest cryptographic posture the registry acts on. The posture in
+    /// force is the stricter of this and the registry's DID document's, also
+    /// after the document changes, so whoever publishes the document cannot
+    /// lower it. `None`: the document's alone.
+    ///
+    /// Above `classical` it needs a registry with a DID; one without is
+    /// refused at start. It covers the registry's own replies too: while the
+    /// document lists no ML-DSA-65 key the registry holds, they go out
+    /// unsigned.
+    pub min_crypto_posture: Option<CryptoPosture>,
     /// Bounds on HTTP requests and connections. The body limit applies to the
     /// application routes wherever they are mounted; the rest are applied by
     /// the standalone service.
@@ -61,6 +73,7 @@ impl Default for ServerConfig {
             capability_state_path: None,
             scid_floor_state_path: None,
             capability_refresh_interval: crate::capabilities::DEFAULT_REFRESH_INTERVAL,
+            min_crypto_posture: None,
             http_limits: HttpLimits::default(),
             query_access: QueryAccess::default(),
         }
@@ -106,10 +119,35 @@ impl Configs for ServerConfig {
                 "TR_CAPABILITY_REFRESH_SECS",
                 crate::capabilities::DEFAULT_REFRESH_INTERVAL.as_secs(),
             )?),
+            min_crypto_posture: std::env::var_os(MIN_CRYPTO_POSTURE_VARIABLE)
+                .map(|value| value.to_string_lossy().into_owned())
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| parse_min_crypto_posture(&value))
+                .transpose()?,
             http_limits: HttpLimits::from_env()?,
             query_access: query_access_from_env()?,
         })
     }
+}
+
+const MIN_CRYPTO_POSTURE_VARIABLE: &str = "TR_MIN_CRYPTO_POSTURE";
+
+/// A posture an operator wrote. Anything but the three values is an error: a
+/// misspelt minimum that was passed over would leave the registry with none.
+fn parse_min_crypto_posture(value: &str) -> Result<CryptoPosture, String> {
+    [
+        CryptoPosture::Classical,
+        CryptoPosture::Hybrid,
+        CryptoPosture::Pq,
+    ]
+    .into_iter()
+    .find(|posture| posture.as_str() == value.trim())
+    .ok_or_else(|| {
+        format!(
+            "{MIN_CRYPTO_POSTURE_VARIABLE}: '{value}' is not a cryptographic posture; use \
+             classical, hybrid or pq, or leave it unset to follow the DID document alone"
+        )
+    })
 }
 
 /// Read [`QueryAccess`] from `ACL_MODE` and the `JWT_*` variables.
@@ -275,6 +313,44 @@ mod tests {
         .await
         .expect_err("plain http");
         assert!(err.contains("JWT_ISSUER"), "{err}");
+    }
+
+    /// Unset and empty follow the document alone; an unknown value stops the
+    /// start and names the variable and the values.
+    #[tokio::test]
+    #[serial]
+    async fn the_minimum_posture_is_read_or_refused() {
+        use crate::configs::Configs;
+        use affinidi_did_common::posture::CryptoPosture::{Classical, Hybrid, Pq};
+
+        let load = async |value: Option<&str>| {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var("TR_MIN_CRYPTO_POSTURE", value),
+                    None => std::env::remove_var("TR_MIN_CRYPTO_POSTURE"),
+                }
+            }
+            let loaded = super::ServerConfig::load().await;
+            unsafe { std::env::remove_var("TR_MIN_CRYPTO_POSTURE") };
+            loaded
+                .map(|config| config.min_crypto_posture)
+                .map_err(|e| e.to_string())
+        };
+        for (value, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("classical"), Some(Classical)),
+            (Some("hybrid"), Some(Hybrid)),
+            (Some(" pq "), Some(Pq)),
+        ] {
+            assert_eq!(load(value).await, Ok(expected), "{value:?}");
+        }
+        for unknown in ["Hybrid", "post-quantum", "none"] {
+            let err = load(Some(unknown)).await.expect_err(unknown);
+            for part in ["TR_MIN_CRYPTO_POSTURE", unknown, "classical, hybrid or pq"] {
+                assert!(err.contains(part), "{err}");
+            }
+        }
     }
 
     fn list(v: &[&str]) -> Vec<String> {

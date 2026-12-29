@@ -31,6 +31,14 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   registry goes hybrid.** A registry whose document
   declares no posture, or `classical`, signs and verifies as before. See
   [Cryptographic posture and signing keys](README.md#cryptographic-posture-and-signing-keys).
+- **A lowest cryptographic posture.** `TR_MIN_CRYPTO_POSTURE` (`classical`,
+  `hybrid` or `pq`; for a host, `ServerConfig::min_crypto_posture`) is the least
+  the registry acts on, whatever its DID document says now or later: a changed
+  document can raise the posture and cannot lower it below this. Unset, the
+  document alone decides, as before. An unknown value stops the start, and so
+  does a minimum above `classical` on a registry without a DID. It covers the
+  registry's replies too: while its document lists no ML-DSA-65 key it holds,
+  they go out unsigned and `/health` is `degraded`.
 - `EntityId`, `AuthorityId`, `Action` and `Resource` implement `FromStr`, with
   the same checks as `parse`.
 - **`/health` says when replies go out unsigned.** `replySigning` is
@@ -59,8 +67,8 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   posture**, with a host's own verifier too. It verified each proof as it is,
   whatever its document said. Until its document has been read, tasks that need
   a proof are answered `unavailable`: such a registry needs a DID that
-  resolves, or `didcomm_config.did_document`. `ReplySigner::for_config` returns a signer
-  for such a registry, whose `can_sign` is `false`; it returned `None`.
+  resolves, or `didcomm_config.did_document`. `ReplySigner::for_config` returns
+  a signer for such a registry, whose `can_sign` is `false`; it returned `None`.
 - **A lowered posture is logged as a warning** with the old and the new value.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
