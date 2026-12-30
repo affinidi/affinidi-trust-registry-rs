@@ -39,6 +39,10 @@
 //!   the audit log, message-id deduplication, health reporting, runtime
 //!   capability switches and the mediator access list.
 
+// The futures of the DIDComm handlers nest deeper than Rust 1.95, the declared
+// rust-version, follows by default (128).
+#![recursion_limit = "256"]
+
 use crate::storage::repository::TrustRecordRepository;
 use std::{fmt, sync::Arc};
 
