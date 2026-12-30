@@ -587,7 +587,10 @@ mod tests {
 
         let e = unanswered(second);
         assert!(e.transient && !e.outcome_unknown, "{e}");
-        assert!(!rotation.phase.leave_for(Phase::ASKED), "it must not be sent");
+        assert!(
+            !rotation.phase.leave_for(Phase::ASKED),
+            "it must not be sent"
+        );
 
         // Asked for the other one: neither hears it.
         let (first, _) = Rotation::claim("a", did).expect("free again");
@@ -621,7 +624,10 @@ mod tests {
         let given_up = again.0.clone();
         drop(again);
         assert!(given_up.cancel.is_cancelled());
-        assert!(!given_up.phase.leave_for(Phase::ASKED), "it must not be sent");
+        assert!(
+            !given_up.phase.leave_for(Phase::ASKED),
+            "it must not be sent"
+        );
         let (second, new) = Rotation::claim("a", did).expect("free again");
         assert!(new);
 

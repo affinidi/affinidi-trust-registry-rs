@@ -179,13 +179,10 @@ async fn serve(env: Arc<TestEnvironment>, vta: TestUser, behaviour: Arc<Behaviou
             if !behaviour.take(&request, false).await {
                 continue;
             }
-            let reply = Message::new(
-                ENVELOPE_TYPE,
-                answer(&vta, &request, &behaviour).await,
-            )
-            .from(vta.did.clone())
-            .to(vec![from.clone()])
-            .thid(message.thid.unwrap_or(message.id));
+            let reply = Message::new(ENVELOPE_TYPE, answer(&vta, &request, &behaviour).await)
+                .from(vta.did.clone())
+                .to(vec![from.clone()])
+                .thid(message.thid.unwrap_or(message.id));
             let (packed, _) = env
                 .atm
                 .pack_encrypted(&reply, &from, Some(&vta.did), None)
