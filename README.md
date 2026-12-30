@@ -1211,6 +1211,23 @@ rotation**, wherever it was made. A current VTA refuses the task
 (`heldElsewhere`) because the registry holds the keys outside the VTA: rotate at
 the VTA instead, then restart the registry.
 
+The registry reaches the VTA, at startup and for `registry/did/rotate`, over TSP,
+then DIDComm, then REST: TSP and DIDComm when the VTA's DID document names a
+mediator for them, REST when there is a VTA URL. It moves to the next one when the
+VTA does not answer; a refusal is an answer. For a VTA with no public REST API set
+`TR_VTA_TRANSPORTS=tsp,didcomm`: its REST API is then never called, and neither
+`TR_VTA_URL` nor `vtaUrl` in the credential is needed. Do the same to keep someone
+who can silence the VTA's mediators from bringing the registry down to REST. An
+unknown name, or a blank value, stops the registry at startup. The VTA's DID must
+still resolve, which for a `did:webvh` means its log is reachable over HTTPS
+wherever that DID is hosted: on the VTA itself, if it hosts its own DID.
+
+`registry/did/rotate` runs one rotation at a time and answers within 20 seconds.
+Until the VTA has been asked, a failure is retryable (unless the credential is
+refused or no allowed transport is offered). After that no failure is, a lost
+reply included, except the VTA's rate limit: the keys may have been rotated, and
+asking again would rotate them again. Check the DID's log first.
+
 The same build adds `trust-registry setup`, which provisions the registry at a
 VTA headless, in two phases (`--setup-key-out`, then `--from <toml>`), the way
 `vtc setup` does. [`VTA_SETUP.md`](VTA_SETUP.md#headless-setup-automated) covers
@@ -1220,7 +1237,8 @@ it, along with the manual `pnm` and offline `vta` paths.
 | ------------------- | -------------------------------------------------------------------------------------------------------- | --------------------------- |
 | `TR_VTA_CREDENTIAL` | VTA `CredentialBundle` JSON, or a loader URI (`file://`, `aws_secrets://`, …) resolving to it. Its presence enables the VTA path. | Yes (`vta`)   |
 | `TR_VTA_CONTEXT_ID` | The VTA context holding this service's DID + keys.                                                        | Yes (`vta`)                 |
-| `TR_VTA_URL`        | VTA URL override (otherwise taken from the credential).                                                   | No                          |
+| `TR_VTA_URL`        | VTA URL override (otherwise taken from the credential). Only REST uses it.                                | No                          |
+| `TR_VTA_TRANSPORTS` | Transports the VTA may be reached over, a comma-separated list of `tsp`, `didcomm` and `rest`. Default: all three. | No                 |
 | `TR_ALIAS`          | Profile alias. Default `Trust Registry`.                                                                  | No                          |
 
 ### Secret-store backends (`secrets-*`)

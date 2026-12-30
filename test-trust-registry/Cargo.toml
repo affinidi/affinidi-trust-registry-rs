@@ -28,6 +28,8 @@ tsp = [
     "affinidi-messaging-test-mediator/tsp",
     "trql-client/tsp",
 ]
+# Compile the registry's VTA integration, for the tests that reach a VTA.
+vta = ["mediator", "trust-registry/vta"]
 
 [dependencies]
 trust-registry = { path = "../trust-registry", version = "0.33.0" }

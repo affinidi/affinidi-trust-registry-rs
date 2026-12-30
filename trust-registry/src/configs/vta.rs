@@ -31,6 +31,13 @@
 //!   (`file://`, `aws_secrets://`, …) resolving to it. Presence enables the VTA path.
 //! - `TR_VTA_CONTEXT_ID` — the VTA context holding this service's DID + keys.
 //! - `TR_VTA_URL` — optional VTA URL override (else taken from the credential).
+//!   Only REST uses a URL.
+//! - `TR_VTA_TRANSPORTS` — the transports the VTA may be reached over, for the
+//!   startup fetch and for `registry/did/rotate`: a comma-separated list of
+//!   `tsp`, `didcomm` and `rest`. All three when unset. They are always tried
+//!   in that order, TSP and DIDComm when the VTA's DID document names a
+//!   mediator for them. With `rest` left out the VTA's REST API is never
+//!   called.
 //! - `TR_ALIAS` — profile alias (default `Trust Registry`).
 //!
 //! ## Offline cache
@@ -46,15 +53,20 @@
 
 use std::path::{Path, PathBuf};
 
-use affinidi_did_common::scid::strip_scid_src;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use tracing::warn;
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::DidSecretsBundle;
-use vta_sdk::error::VtaError;
-use vta_sdk::integration::{SecretCache, VtaServiceConfig, startup};
+use vta_sdk::integration::{
+    AllowedTransports, SecretCache, TransportPreference, VtaServiceConfig, startup,
+};
+use vta_sdk::protocol::matching::Protocol;
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
+
+mod rotation;
+
+pub use rotation::{RotateError, rotate_did};
 
 use super::ProfileConfig;
 use super::loaders::{environment::non_empty_env, load_setting};
@@ -81,6 +93,8 @@ pub struct VtaConfig {
     pub context_id: String,
     /// Overrides the VTA URL inside the credential.
     pub url_override: Option<String>,
+    /// The transports the VTA may be reached over.
+    pub transports: AllowedTransports,
     /// The profile alias.
     pub alias: String,
 }
@@ -102,10 +116,24 @@ impl VtaConfig {
         let credential: CredentialBundle = serde_json::from_str(&credential_json)
             .map_err(|e| format!("TR_VTA_CREDENTIAL is not a VTA credential bundle: {e}"))?;
 
+        let url_override = non_empty_env("TR_VTA_URL");
+        let transports = transports_from_env()?.unwrap_or(AllowedTransports::ALL);
+        if transports == AllowedTransports::only(Protocol::Rest)
+            && url_override.is_none()
+            && credential.vta_url.is_none()
+        {
+            return Err(
+                "TR_VTA_TRANSPORTS allows only rest, but neither TR_VTA_URL nor the credential \
+                 has a VTA URL"
+                    .to_string(),
+            );
+        }
+
         Ok(Some(Self {
             credential,
             context_id,
-            url_override: non_empty_env("TR_VTA_URL"),
+            url_override,
+            transports,
             alias: non_empty_env("TR_ALIAS").unwrap_or_else(|| DEFAULT_ALIAS.to_string()),
         }))
     }
@@ -113,7 +141,28 @@ impl VtaConfig {
     fn service_config(&self) -> VtaServiceConfig {
         let mut config = VtaServiceConfig::new(self.credential.clone(), self.context_id.clone());
         config.auth.url_override = self.url_override.clone();
+        config.context.transport_preference = TransportPreference::Allow(self.transports);
         config
+    }
+}
+
+/// `TR_VTA_TRANSPORTS`, or `None` when it is unset.
+///
+/// Set but blank is refused, not read as unset: a template that lost its value
+/// would otherwise allow REST where the operator ruled it out.
+pub(crate) fn transports_from_env() -> Result<Option<AllowedTransports>, String> {
+    match std::env::var("TR_VTA_TRANSPORTS") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("TR_VTA_TRANSPORTS: {e}")),
+        Ok(list) if list.trim().is_empty() => Err(
+            "TR_VTA_TRANSPORTS is set but blank: list one or more of tsp, didcomm and rest, or \
+             unset it to allow all three"
+                .to_string(),
+        ),
+        Ok(list) => list
+            .parse()
+            .map(Some)
+            .map_err(|e| format!("TR_VTA_TRANSPORTS: {e}")),
     }
 }
 
@@ -281,170 +330,18 @@ pub async fn startup_profile(
              unreachable: {e}"
         );
     }
-    let result = startup(&vta.service_config(), cache)
-        .await
-        .map_err(|e| format!("VTA startup failed: {e}"))?;
+    let result = startup(&vta.service_config(), cache).await.map_err(|e| {
+        format!(
+            "VTA startup failed (transports allowed by TR_VTA_TRANSPORTS: {}): {e}",
+            vta.transports
+        )
+    })?;
 
     Ok(ProfileConfig {
         secrets: bundle_secrets(&result.bundle)?,
         alias: vta.alias.clone(),
         did: result.did,
     })
-}
-
-/// Why a rotation did not happen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RotateError {
-    pub reason: String,
-    /// Whether the same request may succeed later: a failure reaching the
-    /// VTA or resolving the DID, not one of the registry's own setup.
-    pub transient: bool,
-}
-
-impl RotateError {
-    fn permanent(reason: String) -> Self {
-        Self {
-            reason,
-            transient: false,
-        }
-    }
-
-    fn transient(reason: String) -> Self {
-        Self {
-            reason,
-            transient: true,
-        }
-    }
-}
-
-impl std::fmt::Display for RotateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-/// Why the VTA did not rotate.
-///
-/// A conflict is a decision, not an outage: a current VTA refuses to rotate
-/// keys that a service outside it holds (`heldElsewhere`), as this registry
-/// does, because the holder cannot decrypt until it reloads them. Repeating
-/// the request changes nothing, so it is not reported as retryable.
-fn rotation_failure(e: VtaError) -> RotateError {
-    match e {
-        VtaError::Conflict(reason) => RotateError::permanent(format!(
-            "the VTA refused the did:webvh key rotation: {reason}. Rotate at the VTA, then \
-             restart the registry so it loads the new keys"
-        )),
-        e => RotateError::transient(format!("VTA did:webvh key rotation failed: {e}")),
-    }
-}
-
-/// Rotate the Trust Registry's VTA-managed `did:webvh` keys.
-///
-/// The running registry keeps the keys it loaded at startup, so it must be
-/// restarted after a rotation.
-///
-/// Builds a [`vta_sdk::client::VtaClient`] from the credential loaded with the
-/// configuration (`vta`, `None` when no VTA is configured) and calls the VTA's
-/// canonical `webvh/dids/rotate-keys/1.0` task, which keys on the DID itself —
-/// no context id or SCID needed. Returns `(did, new_scid, new_version_id)` on
-/// success.
-///
-/// `did` must be a `did:webvh`, or a `did:scid:vh:1` (VTI-KEY-160), whose log
-/// is a did:webvh log and is rotated as one; rejecting anything else here
-/// keeps the failure local instead of surfacing as a VTA-side protocol error.
-/// The returned DID is `did` as the registry presents it: for a did:scid, its
-/// bare DID, which a rotation does not change.
-pub async fn rotate_did(
-    vta: Option<&VtaConfig>,
-    did: &str,
-    pre_rotation_count: Option<u32>,
-    label: Option<String>,
-) -> Result<(String, String, String), RotateError> {
-    use vta_sdk::client::VtaClient;
-    use vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody;
-
-    let vta = vta.ok_or_else(|| {
-        RotateError::permanent("VTA is not configured (TR_VTA_CREDENTIAL unset)".to_string())
-    })?;
-    let webvh_did = webvh_log_did(did).await?;
-
-    let client = VtaClient::from_credential(&vta.credential, vta.url_override.as_deref())
-        .await
-        .map_err(|e| RotateError::transient(format!("VTA authentication failed: {e}")))?;
-
-    let body = RotateDidWebvhKeysBody {
-        pre_rotation_count,
-        label,
-        // A VTA that refuses to rotate keys a service outside it holds is
-        // protecting this registry; the operator overrides that at the VTA.
-        acknowledge_holder_break: None,
-    };
-    let result = client
-        .rotate_did_webvh_keys_by_did(&webvh_did, body)
-        .await
-        .map_err(rotation_failure)?;
-    warn!(
-        "the keys of {did} were rotated at the VTA; restart the registry, which still decrypts \
-         and signs with the old ones"
-    );
-
-    let did = if did.starts_with("did:scid:") {
-        strip_scid_src(did).into_owned()
-    } else {
-        result.did
-    };
-    Ok((did, result.new_scid, result.new_version_id))
-}
-
-/// The did:webvh DID of `did`'s log: `did` itself for a did:webvh, and for a
-/// `did:scid:vh:1` the did:webvh its own resolved document lists in
-/// `alsoKnownAs` (VTI-KEY-161), which is the log the VTA rotates.
-///
-/// A bare did:scid resolves only through a source the resolver already holds,
-/// which a fresh one does not; configure the registry's DID as its DID URL
-/// (`did:scid:vh:1:<scid>?src=…`) for this to find the log.
-async fn webvh_log_did(did: &str) -> Result<String, RotateError> {
-    if did
-        .strip_prefix("did:webvh:")
-        .and_then(|rest| rest.split(':').next())
-        .is_some_and(|scid| !scid.is_empty())
-    {
-        return Ok(did.to_string());
-    }
-    let Some(scid) = did
-        .strip_prefix("did:scid:vh:1:")
-        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
-        .filter(|s| !s.is_empty())
-    else {
-        return Err(RotateError::permanent(format!(
-            "DID {did} is not a did:webvh or did:scid:vh:1; cannot rotate its keys"
-        )));
-    };
-
-    use affinidi_tdk::did_resolver::{DIDCacheClient, config::DIDCacheConfigBuilder};
-    let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-        .await
-        .map_err(|e| {
-            RotateError::transient(format!(
-                "cannot build a DID resolver to find {did}'s log: {e}"
-            ))
-        })?;
-    let resolved = resolver.resolve(did).await.map_err(|e| {
-        RotateError::transient(format!(
-            "cannot resolve {did} to find its did:webvh log: {e}"
-        ))
-    })?;
-    let prefix = format!("did:webvh:{scid}:");
-    resolved
-        .doc
-        .also_known_as
-        .iter()
-        .find(|alias| alias.starts_with(&prefix))
-        .cloned()
-        .ok_or_else(|| {
-            RotateError::permanent(format!("{did}'s document names no did:webvh log to rotate"))
-        })
 }
 
 #[cfg(test)]
@@ -461,6 +358,7 @@ mod tests {
             "TR_VTA_CREDENTIAL",
             "TR_VTA_CONTEXT_ID",
             "TR_VTA_URL",
+            "TR_VTA_TRANSPORTS",
             "TR_ALIAS",
         ] {
             unsafe { std::env::remove_var(k) };
@@ -540,7 +438,7 @@ mod tests {
                 r#"string://{"did":"did:web:svc","privateKeyMultibase":"z0","vtaDid":"did:web:vta"}"#,
             );
         }
-        let err = rotate_did(None, "did:webvh:Qm:example.com", None, None)
+        let err = rotate_did(None, "request-1", "did:webvh:Qm:example.com", None, None)
             .await
             .expect_err("no VTA");
         assert!(err.reason.contains("not configured"), "{err}");
@@ -548,18 +446,111 @@ mod tests {
         clear_vta_env();
     }
 
-    /// The VTA refusing the rotation is final; failing to reach it is not.
-    #[test]
-    fn a_refused_rotation_is_not_retryable() {
-        let refused = rotation_failure(VtaError::Conflict(
-            "vta/webvh:heldElsewhere: its keys were exported".to_string(),
-        ));
-        assert!(!refused.transient);
-        assert!(refused.reason.contains("heldElsewhere"), "{refused}");
-        assert!(refused.reason.contains("restart"), "{refused}");
+    fn set_credential(json: &str) {
+        unsafe {
+            std::env::set_var("TR_VTA_CREDENTIAL", format!("string://{json}"));
+            std::env::set_var("TR_VTA_CONTEXT_ID", "ctx-1");
+        }
+    }
 
-        let unreachable = rotation_failure(VtaError::DidcommTransport("timed out".to_string()));
-        assert!(unreachable.transient);
+    /// A credential without a URL loads, and with REST left out nothing asks
+    /// for one.
+    #[tokio::test]
+    #[serial]
+    async fn the_allowed_transports_are_read_and_the_url_is_optional() {
+        clear_vta_env();
+        set_credential(
+            r#"{"did":"did:web:svc","privateKeyMultibase":"z0","vtaDid":"did:web:vta"}"#,
+        );
+        let vta = VtaConfig::from_env().await.expect("ok").expect("some");
+        assert_eq!(vta.transports, AllowedTransports::ALL, "the default");
+
+        unsafe { std::env::set_var("TR_VTA_TRANSPORTS", "didcomm, tsp") };
+        let vta = VtaConfig::from_env().await.expect("ok").expect("some");
+        assert_eq!(vta.transports.to_string(), "tsp,didcomm");
+        assert_eq!(
+            vta.service_config().context.transport_preference,
+            TransportPreference::Allow(vta.transports)
+        );
+        clear_vta_env();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn transports_that_cannot_be_used_refuse_the_configuration() {
+        clear_vta_env();
+        set_credential(
+            r#"{"did":"did:web:svc","privateKeyMultibase":"z0","vtaDid":"did:web:vta"}"#,
+        );
+        // `rest` alone is refused here for want of a URL.
+        for list in ["", " ", "didcom", "auto", "tsp;didcomm", "tsp,", "rest"] {
+            unsafe { std::env::set_var("TR_VTA_TRANSPORTS", list) };
+            let err = VtaConfig::from_env().await.expect_err(list);
+            assert!(err.contains("TR_VTA_TRANSPORTS"), "{err}");
+        }
+        clear_vta_env();
+    }
+
+    /// A did:key and its private key, as a VTA issues a credential for.
+    fn did_key(seed: u8) -> (String, String) {
+        let key = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        let public = key.get_public_keymultibase().expect("public key");
+        (format!("did:key:{public}"), exported(&key))
+    }
+
+    /// With REST left out, neither startup nor a rotation connects to the
+    /// VTA's URL, though both the credential and the override name one. With
+    /// it allowed they do, which shows the listener would have noticed.
+    #[tokio::test]
+    async fn the_vtas_url_is_contacted_only_when_rest_is_allowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        // Count the connections and close each at once.
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let (did, key) = did_key(1);
+        // A did:key names no mediator, so REST is all there is to fall back to.
+        let (vta_did, _) = did_key(2);
+        let mut credential = CredentialBundle::new(did, key, vta_did);
+        credential.vta_url = Some(url.clone());
+        let mut vta = VtaConfig {
+            credential,
+            context_id: "ctx-1".to_string(),
+            url_override: Some(url),
+            transports: "tsp,didcomm".parse().expect("transports"),
+            alias: DEFAULT_ALIAS.to_string(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+        let rotate = |vta: VtaConfig| async move {
+            rotate_did(
+                Some(&vta),
+                "request-1",
+                "did:webvh:Qm:example.com",
+                None,
+                None,
+            )
+            .await
+            .expect_err("no VTA answers")
+        };
+
+        startup_profile(&vta, &cache).await.expect_err("no VTA");
+        let err = rotate(vta.clone()).await;
+        assert!(!err.transient, "it offers only REST: {err}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        vta.transports = AllowedTransports::ALL;
+        let err = rotate(vta.clone()).await;
+        assert!(err.transient, "{err}");
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
 
     fn plaintext_store() -> SecretsConfig {

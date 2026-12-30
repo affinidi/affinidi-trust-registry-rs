@@ -55,6 +55,12 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - **`/health` says when replies go out unsigned.** `replySigning` is
   `unavailable`, and `status` `degraded`, while the registry does not hold the
   signing keys its DID document asks for; `ok` otherwise.
+- **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
+  `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
+  fetch and to `registry/did/rotate`. With `rest` left out the VTA's REST API is
+  never called and no VTA URL is needed. An unknown name or a blank value stops
+  the registry at startup. `trust-registry setup --from` follows it too, and
+  writes it to `env_out`.
 
 ### Changed
 
@@ -71,6 +77,17 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - **A profile that names an ML-DSA did:key's method by the earlier fragment
   (`did:key:u…#u…`) signs as `did:key:u…#vm`**, the only id a resolved
   document lists.
+- **The VTA is reached over TSP, then DIDComm, then REST** (`vta` feature).
+  Startup used DIDComm, then REST, and `registry/did/rotate` only REST, so
+  rotation failed at a VTA without a public REST API. When a VTA's document names
+  a TSP mediator that does not answer, a start takes up to about 10 seconds
+  longer (15 without a VTA URL), then goes on over DIDComm.
+- **`registry/did/rotate` never rotates twice for one request.** Once the VTA has
+  been asked, no failure is retryable except its rate limit: a lost reply used to
+  be, and the retry rotated the keys again. It answers within 20 seconds; a
+  rotation still running then goes on, and the answer says so. A second rotation
+  is refused while one runs, and one whose caller has gone is not started. A
+  refused credential, or a VTA offering no allowed transport, is not retryable.
 
 ### Fixed
 
@@ -78,6 +95,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`
   again. A DID that does not exist or is deactivated stays `proofInvalid`.
+- **The connection to the VTA is closed after a rotation, whatever its outcome**,
+  and after a startup fetch that fails or times out. A leftover mediator session
+  took the socket of the next one.
 - **A signed DIDComm message is accepted only when it is signed with one of the
   sender's authentication keys** (security, `affinidi-messaging-sdk` 0.59.4). Any other
   key in the sender's DID document, such as one meant only for `assertionMethod`, was
@@ -116,6 +136,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   `min_crypto_posture` (`Option<CryptoPosture>`, default `None`: the DID
   document alone decides). A host that lists every field adds it; one that uses
   `..Default::default()` or `TrustRegistryConfig::embedded` changes nothing.
+- `trust-registry`: `configs::vta::VtaConfig` has a new public field,
+  `transports`; `configs::vta::rotate_did` takes a `reference` identifying the
+  request, and `RotateError` has a new public field, `outcome_unknown`.
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.

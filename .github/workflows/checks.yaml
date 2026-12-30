@@ -405,7 +405,7 @@ jobs:
           # Its `mediator` / `tsp` suites need a Redis for the test mediator
           # and run in ignored-tests.yml (nightly); build them here so they
           # cannot rot.
-          cargo test -p test-trust-registry --features mediator,tsp --no-run
+          cargo test -p test-trust-registry --features mediator,tsp,vta --no-run
       - name: Stop server
         if: always()
         run: |
