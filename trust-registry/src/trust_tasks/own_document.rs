@@ -5,40 +5,34 @@
 //! key that is staged for a rotation, one the document no longer lists, or one
 //! that signs attestations only. So the registry reads its keys from the
 //! document its peers verify against, by role (`authentication`, narrowed by
-//! `keyRoles`), and keeps reading it ([`REFRESH_INTERVAL`]): a posture raised or a key removed
-//! after startup is followed without a restart. Keys the registry does not
-//! hold yet are not fetched here.
-
-use std::sync::Arc;
-use std::time::Duration;
+//! `keyRoles`), and keeps reading it ([`own_did`](crate::own_did)): a posture
+//! raised or a key removed after startup is followed without a restart. Keys the
+//! registry does not hold yet are not fetched here.
 
 use affinidi_tdk::did_common::Document;
 use affinidi_tdk::did_common::verification_method::{VerificationMethod, VerificationRelationship};
-use affinidi_tdk::did_resolver::DIDCacheClient;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
 
 use affinidi_did_common::scid::strip_scid_src;
 
-use crate::trust_tasks::reply::{OwnPosture, ReplySigner};
+pub use crate::own_did::REFRESH_INTERVAL;
 
-/// How often the published document is read again.
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// The first delay after a read that failed; it doubles up to
-/// [`REFRESH_INTERVAL`].
-const RETRY_INITIAL: Duration = Duration::from_secs(1);
-/// The deadline of one read.
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// One verification method the document lists for operational messages.
-pub(crate) struct OperationalMethod {
+/// One verification method the document lists.
+pub(crate) struct ListedMethod {
     id: String,
     /// Multicodec and public key, when the method's key can be read.
     key: Option<(u64, Vec<u8>)>,
 }
 
-impl OperationalMethod {
+impl ListedMethod {
+    /// `method`, unless it is revoked or expired.
+    fn in_force(id: &str, method: &VerificationMethod) -> Option<Self> {
+        in_force(method).then(|| Self {
+            id: id.to_string(),
+            key: method.decode_public_key().ok(),
+        })
+    }
+
     /// Its absolute DID URL.
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -99,30 +93,9 @@ fn same_key(a: &(u64, Vec<u8>), b: &(u64, Vec<u8>)) -> bool {
 /// Every one must be listed under `authentication`, where a requester looks
 /// for the key of a reply's proof. A method marked `revoked`, or whose
 /// `expires` has passed or cannot be read, is left out.
-pub(crate) fn operational_methods(document: &Document) -> Vec<OperationalMethod> {
-    let did = strip_scid_src(document.id.as_str()).into_owned();
-    let absolute = |id: &str| match id.strip_prefix('#') {
-        Some(fragment) => format!("{did}#{fragment}"),
-        None => strip_scid_src(id).into_owned(),
-    };
-    let listed: Vec<(String, Option<&VerificationMethod>)> = document
-        .authentication
-        .iter()
-        .filter_map(|entry| match entry {
-            VerificationRelationship::Reference(id) => {
-                let id = absolute(id);
-                let method = document
-                    .verification_method
-                    .iter()
-                    .find(|m| absolute(m.id.as_str()) == id);
-                Some((id, method))
-            }
-            VerificationRelationship::VerificationMethod(m) => {
-                Some((absolute(m.id.as_str()), Some(m.as_ref())))
-            }
-            _ => None,
-        })
-        .collect();
+pub(crate) fn operational_methods(document: &Document) -> Vec<ListedMethod> {
+    let absolute = |id: &str| absolute(document, id);
+    let listed = listed(document, &document.authentication);
     let role = |name: &str| -> Vec<String> {
         document
             .parameters_set
@@ -148,10 +121,47 @@ pub(crate) fn operational_methods(document: &Document) -> Vec<OperationalMethod>
         .filter(|id| !attestation.contains(id))
         .filter_map(|id| listed.iter().find(|(listed, _)| *listed == id))
         .filter_map(|(id, method)| Some((id, (*method)?)))
-        .filter(|(_, method)| in_force(method))
-        .map(|(id, method)| OperationalMethod {
-            id: id.clone(),
-            key: method.decode_public_key().ok(),
+        .filter_map(|(id, method)| ListedMethod::in_force(id, method))
+        .collect()
+}
+
+/// The verification methods `document` lists under `keyAgreement`, which open
+/// messages sealed to the registry, less those revoked or expired.
+pub(crate) fn key_agreement_methods(document: &Document) -> Vec<ListedMethod> {
+    listed(document, &document.key_agreement)
+        .into_iter()
+        .filter_map(|(id, method)| ListedMethod::in_force(&id, method?))
+        .collect()
+}
+
+/// `id`, which may be relative to `document`, as an absolute DID URL.
+fn absolute(document: &Document, id: &str) -> String {
+    match id.strip_prefix('#') {
+        Some(fragment) => format!("{}#{fragment}", strip_scid_src(document.id.as_str())),
+        None => strip_scid_src(id).into_owned(),
+    }
+}
+
+/// The methods a verification relationship of `document` names, by absolute id.
+fn listed<'a>(
+    document: &'a Document,
+    relationship: &'a [VerificationRelationship],
+) -> Vec<(String, Option<&'a VerificationMethod>)> {
+    relationship
+        .iter()
+        .filter_map(|entry| match entry {
+            VerificationRelationship::Reference(id) => {
+                let id = absolute(document, id);
+                let method = document
+                    .verification_method
+                    .iter()
+                    .find(|m| absolute(document, m.id.as_str()) == id);
+                Some((id, method))
+            }
+            VerificationRelationship::VerificationMethod(m) => {
+                Some((absolute(document, m.id.as_str()), Some(m.as_ref())))
+            }
+            _ => None,
         })
         .collect()
 }
@@ -162,95 +172,6 @@ fn in_force(method: &VerificationMethod) -> bool {
         && method.expires.as_deref().is_none_or(|expires| {
             affinidi_time::parse_rfc3339(expires).is_ok_and(|at| at > affinidi_time::now())
         })
-}
-
-/// Read the registry's published DID document now and every
-/// [`REFRESH_INTERVAL`] until `shutdown`, and let it choose what `signer`
-/// signs with. A read that fails keeps what the last one chose and is retried
-/// sooner.
-pub(crate) fn spawn_refresh(
-    signer: ReplySigner,
-    shutdown: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let client: Arc<tokio::sync::OnceCell<DIDCacheClient>> = Arc::default();
-        let did = signer.did().to_string();
-        refresh(&signer, &shutdown, || {
-            let (client, did) = (client.clone(), did.clone());
-            async move { resolve(&client, &did).await }
-        })
-        .await;
-    })
-}
-
-/// Resolve `did` past the resolver's cache, which would answer with the
-/// document read last time.
-async fn resolve(
-    client: &tokio::sync::OnceCell<DIDCacheClient>,
-    did: &str,
-) -> Result<Document, String> {
-    use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
-
-    let client = client
-        .get_or_try_init(|| DIDCacheClient::new(DIDCacheConfigBuilder::default().build()))
-        .await
-        .map_err(|e| e.to_string())?;
-    client.remove(did).await;
-    client
-        .resolve(did)
-        .await
-        .map(|resolved| resolved.doc)
-        .map_err(|e| e.to_string())
-}
-
-/// The loop behind [`spawn_refresh`], over any way of reading the document.
-async fn refresh<F, Fut>(signer: &ReplySigner, shutdown: &CancellationToken, mut read: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Document, String>>,
-{
-    let mut retry = RETRY_INITIAL;
-    loop {
-        let document = tokio::select! {
-            _ = shutdown.cancelled() => return,
-            document = tokio::time::timeout(READ_TIMEOUT, read()) => {
-                document.unwrap_or_else(|_| Err(format!("no answer in {READ_TIMEOUT:?}")))
-            }
-        };
-        let adopted = document.and_then(|document| signer.adopt(&document));
-        let delay = match adopted {
-            Ok(changed) => {
-                if changed && signer.holds_keys() {
-                    signer.log_keys();
-                }
-                retry = RETRY_INITIAL;
-                REFRESH_INTERVAL
-            }
-            Err(e) => {
-                if signer.posture() == OwnPosture::Unread {
-                    warn!(
-                        did = signer.did(),
-                        "the registry's published DID document could not be read, so its \
-                         cryptographic posture is unknown and tasks that need a proof are \
-                         answered `unavailable`; trying again in {retry:?}: {e}"
-                    );
-                } else {
-                    debug!(
-                        did = signer.did(),
-                        "the registry's published DID document could not be read; the signing \
-                         keys chosen before stay in use, trying again in {retry:?}: {e}"
-                    );
-                }
-                let delay = retry;
-                retry = (retry * 2).min(REFRESH_INTERVAL);
-                delay
-            }
-        };
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(delay) => {}
-        }
-    }
 }
 
 /// DID documents for tests of what a posture and key roles change.
@@ -312,11 +233,9 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{document, document_json, ed25519, ml_dsa_65, parse};
+    use super::fixtures::{document, document_json, ed25519, parse};
     use super::*;
-    use affinidi_did_common::posture::CryptoPosture;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     const DID: &str = "did:web:registry.example";
 
@@ -414,96 +333,5 @@ mod tests {
         method["type"] = json!("JsonWebKey2020");
         method["publicKeyJwk"] = jwk;
         assert!(operational_methods(&parse(json))[0].is(&held));
-    }
-
-    /// The posture is taken up when the document can be read, and a read that
-    /// fails later keeps it.
-    #[tokio::test(start_paused = true)]
-    async fn the_document_is_read_until_it_answers_and_again_after() {
-        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
-        let signer =
-            ReplySigner::from_profile(DID, &[classical.clone(), ml_dsa.clone()]).expect("a signer");
-        signer.expect_published_document();
-        assert_eq!(signer.posture(), OwnPosture::Unread);
-
-        let reads = Arc::new(AtomicU32::new(0));
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn({
-            let (signer, shutdown, reads) = (signer.clone(), shutdown.clone(), reads.clone());
-            let hybrid = document(DID, &[&classical, &ml_dsa], Some("hybrid"));
-            let other = document("did:web:other.example", &[&classical], None);
-            async move {
-                refresh(&signer, &shutdown, || {
-                    let read = reads.fetch_add(1, Ordering::SeqCst);
-                    let answer = match read {
-                        0 => Err("not yet".to_string()),
-                        1 => Ok(other.clone()),
-                        2 => Ok(hybrid.clone()),
-                        _ => Err("gone".to_string()),
-                    };
-                    async move { answer }
-                })
-                .await;
-            }
-        });
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(
-            signer.posture(),
-            OwnPosture::Unread,
-            "another DID's document says nothing about this registry"
-        );
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert_eq!(signer.posture(), OwnPosture::Known(CryptoPosture::Hybrid));
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
-
-        tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
-        assert!(reads.load(Ordering::SeqCst) > 3, "read again");
-        assert_eq!(signer.posture(), OwnPosture::Known(CryptoPosture::Hybrid));
-
-        shutdown.cancel();
-        task.await.expect("ends with the shutdown token");
-    }
-
-    /// The published document is followed while the registry runs, up and down,
-    /// and never below the configured minimum; with none, it is followed all
-    /// the way.
-    #[tokio::test(start_paused = true)]
-    async fn a_document_read_again_does_not_go_below_the_minimum() {
-        use CryptoPosture::{Classical, Hybrid, Pq};
-        let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
-        for (minimum, expected) in [
-            (None, [Hybrid, Pq, Classical]),
-            (Some(Hybrid), [Hybrid, Pq, Hybrid]),
-        ] {
-            for keys in [vec![], vec![classical.clone(), ml_dsa.clone()]] {
-                let mut config = crate::configs::TrustRegistryConfig::embedded("/nonexistent");
-                config.didcomm_config.profile_config.did = DID.to_string();
-                config.didcomm_config.profile_config.secrets = keys;
-                config.server_config.min_crypto_posture = minimum;
-                let signer = ReplySigner::for_config(&config).expect("a DID");
-                let shutdown = CancellationToken::new();
-                let task = tokio::spawn({
-                    let (signer, shutdown) = (signer.clone(), shutdown.clone());
-                    let mut published = [Some("hybrid"), Some("pq"), None]
-                        .map(|posture| document(DID, &[&classical, &ml_dsa], posture))
-                        .into_iter();
-                    async move {
-                        refresh(&signer, &shutdown, || {
-                            let answer = published.next().ok_or_else(|| "gone".to_string());
-                            async move { answer }
-                        })
-                        .await;
-                    }
-                });
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                for posture in expected {
-                    assert_eq!(signer.posture(), OwnPosture::Known(posture), "{minimum:?}");
-                    tokio::time::sleep(REFRESH_INTERVAL).await;
-                }
-                shutdown.cancel();
-                task.await.expect("ends with the shutdown token");
-            }
-        }
     }
 }

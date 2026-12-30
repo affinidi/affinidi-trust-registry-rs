@@ -55,6 +55,7 @@ pub mod embed;
 pub mod health;
 pub mod http;
 pub mod mediator_acl;
+pub mod own_did;
 pub mod server;
 #[cfg(feature = "vta")]
 pub mod setup;
@@ -89,6 +90,8 @@ where
     /// Who may ask the query routes, built once from
     /// `server_config.query_access` (it holds the bearer-token key cache).
     pub(crate) query_gate: Arc<http::query_auth::QueryGate>,
+    /// The registry's DID document as published. `None` without a DID.
+    pub(crate) own_document: Option<own_did::OwnDocument>,
 }
 
 impl<R: TrustRecordRepository + ?Sized> fmt::Debug for SharedData<R> {
@@ -109,6 +112,7 @@ where
             repository: Arc::clone(&self.repository),
             query_tasks: self.query_tasks.clone(),
             query_gate: Arc::clone(&self.query_gate),
+            own_document: self.own_document.clone(),
         }
     }
 }

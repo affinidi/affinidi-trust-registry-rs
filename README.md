@@ -399,7 +399,9 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `writes` | `ok`, `starting`, `unavailable`, `disabled`, `unknown` | The DIDComm write path. `starting` until the listener has completed a round trip with the mediator (`unavailable` if it has not within five minutes of start); `ok` while those round trips (one every 30 seconds) succeed; `unavailable` after two failures in a row, when none has succeeded for five minutes, or when the listener stopped (degraded); `disabled` with `ENABLE_DIDCOMM=false`; with TSP enabled, the delivery-layer connection's state instead (`ok` while connected, `unavailable` while it reconnects); `unknown` when this process cannot observe it (a host-driven embedding). A host that reports its own state with `RegistryHealth::mark_writes_ok` must also report failures: that value has no heartbeat behind it. |
 | `storage` | `ok`, `unavailable` | A lookup against the record store, made at most every five seconds when `/health` is asked. `unavailable` is degraded. |
 | `verifier` | `ok`, `didKeyOnly` | `didKeyOnly` (degraded) while the DID resolver cannot be built: only `did:key` write proofs can be checked, other writes are answered `unavailable` (retryable), and the resolver is rebuilt in the background. |
-| `transports` | `ok`, `mismatch`, `unknown` | Whether the DID document peers resolve advertises a transport this registry does not serve (`mismatch`, degraded). Checked at startup and every 15 minutes. `unknown` when it could not be resolved; absent when the registry has no DID. |
+| `transports` | `ok`, `mismatch`, `unknown` | Whether the DID document peers resolve advertises a transport this registry does not serve (`mismatch`, degraded). Checked each time the document is read, at startup and every five minutes. `unknown` when none could be read yet; absent when the registry has no DID. |
+| `didDocument` | `ok`, `unverified`, `unreadable`, `refused`, `deactivated` | The last read of the registry's own published DID document. `unverified`: read, but its DID method (`did:web`, say) proves no version, so only the posture and the choice of signing key follow it. `unreadable`: the registry goes on with the last good one; degraded when that lasts over an hour. `refused` (degraded): the published document is older than one read before, or of another history, and the registry goes on with the last good one; the log gives the versions. `deactivated` (degraded): the DID is. Absent when the registry has no DID, and until the first read. |
+| `didDocumentKeys` | `ok`, `missing` | Whether the registry holds every key its followed DID document lists for signing and key agreement; the log names those it lacks. Degraded when one is for key agreement, since messages sealed to it cannot be opened. Absent until a document with a proven version was read. |
 | `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are loaded only at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
 | `tspRelationships` | `ok`, `full` | See `TR_TSP_MAX_RELATIONSHIPS`. |
 | `givenUpMessages` | number | Messages the DIDComm listener deleted from the mediator after they failed to be handled five times over at least ten minutes, since start. Present while the pickup listener runs. |
@@ -1545,6 +1547,7 @@ none of these variables reach it.
 | `JWT_AUDIENCE` | The value a token's `aud` must contain. Required with `JWT_ISSUER` on a private registry: unset or blank, startup fails, since any token `JWT_ISSUER` signs, including one it minted for another service, would be accepted. No effect without `JWT_ISSUER`. | required with `JWT_ISSUER` |
 | `JWT_JWKS_URL` | Where to fetch the issuer's signing keys (a JWKS), instead of its discovery document's `jwks_uri`. `https` (`http` only on a loopback host). | default: discovered from `JWT_ISSUER` |
 | `TR_CAPABILITY_STATE` | File capability enablement state is persisted in, with the CSV, in-memory and fjall backends (one process; never share it between two). With Redis or DynamoDB the state is kept in the record backend instead, and this file, if present, is merged into the shared state (adding only enablements it has never held) and then renamed to `<file>.imported`. Relative paths are relative to the working directory. | default: `./.trust-registry/capabilities.json` |
+| `TR_OWN_DOCUMENT_STATE` | File the newest version read of the registry's own DID document is kept in, so that a restart starts on it and an older one is refused ([Following the DID document](#following-the-did-document)). Read at start (a file that cannot be read stops the start). Keep it on storage that survives a restart, and never share it between two processes. | default: `./.trust-registry/own-document.json` |
 | `TR_SCID_FLOOR_STATE` | File the version floors of admins that are did:scid identities are kept in, so a restart cannot bring back an admin's log from before a key rotation. Read at start (a file that cannot be read stops the start) and written as the resolver verifies a newer version or a new source. Keep it on storage that survives a restart, and never share it between two processes. | default: `./.trust-registry/scid-floors.json` |
 | `TR_CAPABILITY_REFRESH_SECS` | With Redis or DynamoDB, how often each replica re-reads the shared capability state in the background, so its dispatcher handles converge on other replicas' changes. Capability tasks re-read it before they are authorised whatever this is. A positive whole number. | default: `5` |
 | `TR_MIN_CRYPTO_POSTURE` | The lowest cryptographic posture the registry acts on: `classical`, `hybrid` or `pq`. The posture in force is the stricter of this and the one in the registry's DID document, also after the document changes. Any other value stops the start, and so does `hybrid` or `pq` on a registry without a DID (the server has none with `ENABLE_DIDCOMM=false`). See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). | default: unset (the DID document's posture) |
@@ -1720,6 +1723,38 @@ exactly as before.
   startup: the hybrid envelope needs both. A `did:peer` cannot hold one (it
   would be longer than DID resolvers accept), so the registry's DID must be a
   did:web, did:webvh or did:scid.
+
+#### Following the DID document
+
+The registry reads its own published DID document at startup and every five
+minutes, and acts on a new version without a restart: the posture, the choice
+among the signing keys it holds, the document it serves at
+`/.well-known/did.json`, and the check of the transports it advertises.
+
+| Published document | What the registry does |
+| --- | --- |
+| A later version of a `did:webvh` or `did:scid` DID, whose history verifies and contains the version read before | follows it |
+| An older version, or one of another history | refuses it, goes on with the last good one, logs an error with `security_alert`, and `/health` is `degraded` |
+| It cannot be read, or its history does not verify | goes on with the last good one, tries again after a second and then ever less often, up to five minutes; `/health` is `degraded` after an hour |
+| The DID is deactivated | goes on with the last good one; `/health` is `degraded` |
+| Any other DID method: it proves no version | follows its posture and its choice among the held signing keys, and nothing else |
+
+The newest version is written to `TR_OWN_DOCUMENT_STATE` before anything acts on
+it, so after a crash or a restart the registry starts on it, also while the DID's
+host is down, and still refuses an older one. If the file is lost, the document
+published at the next start is accepted whatever its version. If the file is
+damaged the registry does not start; restore it, or delete it when you know that
+the published document is the current one.
+
+A document below `TR_MIN_CRYPTO_POSTURE` is followed too, because the registry's
+peers check its replies against it, but the minimum still holds: callers are held
+to it, and when the document lists no set of held keys that reaches it, replies go
+out unsigned and `/health` is `degraded`. Going on with the previous document
+instead would sign with keys that document's controller has taken out.
+
+Keys the document lists and the registry does not hold never sign. The log names
+them and `/health` reports `"didDocumentKeys": "missing"`. Restart the registry
+once its key store holds them.
 
 #### Cryptographic posture and signing keys
 

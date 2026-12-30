@@ -62,8 +62,24 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   the registry at startup. `trust-registry setup --from` follows it too, and
   writes it to `env_out`.
 
+- **The registry follows new versions of its own DID document without a
+  restart** (`did:webvh` and `did:scid`): posture, signing keys among those held,
+  `/.well-known/did.json` and the transport check. An older version, one of
+  another history and one that cannot be verified change nothing. The newest
+  version is kept in `TR_OWN_DOCUMENT_STATE` (new; for a host,
+  `ServerConfig::own_document_state_path`, `own-document.json` in the data
+  directory of `TrustRegistryConfig::embedded`), which must survive a restart. A
+  damaged file stops the start. `/health` has `didDocument` and
+  `didDocumentKeys`. A host can supply the document itself
+  (`TrustRegistryBuilder::own_document_source`) and watch it
+  (`TrustRegistry::own_document`). See
+  [Following the DID document](README.md#following-the-did-document).
+
 ### Changed
 
+- **Breaking:** `ServerConfig` has the field `own_document_state_path`;
+  `transport_capability::CHECK_TIMEOUT` and `RECHECK_INTERVAL` are gone: the transport check runs on each document read,
+  every five minutes.
 - **The registry's DID document chooses its signing keys, by role.** A key
   signs replies only when the document lists it under `authentication` (and
   `keyRoles.operational`, when there are key roles) and it is neither revoked

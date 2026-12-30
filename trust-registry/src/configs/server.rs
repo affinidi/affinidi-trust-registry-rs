@@ -10,6 +10,9 @@ pub const DEFAULT_CAPABILITY_STATE_PATH: &str = "./.trust-registry/capabilities.
 /// Where the admins' did:scid version floors are kept when
 /// `ServerConfig::scid_floor_state_path` is unset.
 pub const DEFAULT_SCID_FLOOR_STATE_PATH: &str = "./.trust-registry/scid-floors.json";
+/// Where the registry's own DID document is kept when
+/// `ServerConfig::own_document_state_path` is unset.
+pub const DEFAULT_OWN_DOCUMENT_STATE_PATH: &str = "./.trust-registry/own-document.json";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -37,6 +40,15 @@ pub struct ServerConfig {
     /// A host embedding the registry should set this explicitly, as for
     /// `capability_state_path`.
     pub scid_floor_state_path: Option<PathBuf>,
+    /// Where the newest version read of the registry's own DID document is
+    /// kept, so an older one is refused after a restart too (see
+    /// [`own_did`](crate::own_did)).
+    ///
+    /// `None` means "use [`DEFAULT_OWN_DOCUMENT_STATE_PATH`]", relative to the
+    /// process working directory. Keep it on storage that survives a restart.
+    /// A host embedding the registry should set this explicitly, as for
+    /// `capability_state_path`: two registries must not share it.
+    pub own_document_state_path: Option<PathBuf>,
     /// How often a registry whose capability state is shared with other
     /// replicas (the Redis and DynamoDB backends) re-reads it in the
     /// background, so the dispatcher handles a host reads directly converge
@@ -72,6 +84,7 @@ impl Default for ServerConfig {
             cors_allowed_origins: Vec::new(),
             capability_state_path: None,
             scid_floor_state_path: None,
+            own_document_state_path: None,
             capability_refresh_interval: crate::capabilities::DEFAULT_REFRESH_INTERVAL,
             min_crypto_posture: None,
             http_limits: HttpLimits::default(),
@@ -94,6 +107,14 @@ impl ServerConfig {
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SCID_FLOOR_STATE_PATH))
     }
+
+    /// The path of the registry's own DID document, applying the default when
+    /// unset.
+    pub fn own_document_state_path(&self) -> PathBuf {
+        self.own_document_state_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_OWN_DOCUMENT_STATE_PATH))
+    }
 }
 
 #[async_trait::async_trait]
@@ -115,6 +136,7 @@ impl Configs for ServerConfig {
             cors_allowed_origins,
             capability_state_path: optional_env("TR_CAPABILITY_STATE").map(PathBuf::from),
             scid_floor_state_path: optional_env("TR_SCID_FLOOR_STATE").map(PathBuf::from),
+            own_document_state_path: optional_env("TR_OWN_DOCUMENT_STATE").map(PathBuf::from),
             capability_refresh_interval: std::time::Duration::from_secs(positive_env(
                 "TR_CAPABILITY_REFRESH_SECS",
                 crate::capabilities::DEFAULT_REFRESH_INTERVAL.as_secs(),

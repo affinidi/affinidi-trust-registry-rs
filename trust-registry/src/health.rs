@@ -27,6 +27,8 @@
 //!   or only `did:key` while the DID resolver is being rebuilt.
 //! - **transports** — whether the DID document peers resolve advertises a
 //!   transport this process does not serve.
+//! - **DID document** — whether the registry's own published document can be
+//!   read and is the one it acts on, and whether it holds the keys listed.
 //! - **reply signing** — whether the registry holds the keys its DID document
 //!   signs replies with, read from the signer itself on every report.
 //!
@@ -125,6 +127,8 @@ pub struct RegistryHealth {
     verifier_did_key_only: RwLock<Option<bool>>,
     /// The advertised-vs-served transport check: `None` until it has run.
     transports: RwLock<Option<TransportState>>,
+    /// How following the registry's own DID document goes.
+    did_document: RwLock<DidDocument>,
     /// What signs the registry's replies. Unset for a registry without a DID,
     /// which has no replies to sign.
     reply_signer: OnceLock<ReplySigner>,
@@ -179,6 +183,51 @@ impl TransportState {
     }
 }
 
+/// What the last read of the registry's published DID document gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DidDocumentState {
+    /// It was read, and is the one the registry acts on.
+    Ok,
+    /// It was read, but its DID method proves no version, so the registry
+    /// follows it only for its posture and the choice of its signing key.
+    Unverified,
+    /// It could not be read. The registry goes on with the last good one.
+    Unreadable,
+    /// It is older than one read before, or of another history. The registry
+    /// goes on with the last good one.
+    Refused,
+    /// The DID is deactivated.
+    Deactivated,
+}
+
+impl DidDocumentState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Unverified => "unverified",
+            Self::Unreadable => "unreadable",
+            Self::Refused => "refused",
+            Self::Deactivated => "deactivated",
+        }
+    }
+}
+
+/// How long the published DID document may stay unreadable, after it was read,
+/// before that is reported as degraded.
+pub const DID_DOCUMENT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DidDocument {
+    state: Option<DidDocumentState>,
+    /// When it was last read.
+    read_at: Option<Instant>,
+    /// Whether the registry holds every key it lists; `None` until one was read.
+    holds_keys: Option<bool>,
+    cannot_decrypt: bool,
+    unsaved: bool,
+}
+
 #[derive(Default)]
 struct StorageProbe {
     repository: OnceLock<Arc<dyn TrustRecordRepository>>,
@@ -220,6 +269,7 @@ impl RegistryHealth {
             pickup_attached: AtomicBool::new(false),
             verifier_did_key_only: RwLock::new(None),
             transports: RwLock::new(None),
+            did_document: RwLock::default(),
             reply_signer: OnceLock::new(),
             storage: StorageProbe::default(),
         }
@@ -324,6 +374,34 @@ impl RegistryHealth {
     /// Record the outcome of the advertised-vs-served transport check.
     pub fn set_transports(&self, state: TransportState) {
         *write(&self.transports) = Some(state);
+    }
+
+    /// Record what the last read of the registry's DID document gave.
+    pub(crate) fn set_did_document(&self, state: DidDocumentState) {
+        let mut guard = write(&self.did_document);
+        guard.state = Some(state);
+        if matches!(state, DidDocumentState::Ok | DidDocumentState::Unverified) {
+            guard.read_at = Some(Instant::now());
+        }
+    }
+
+    /// The registry starts on the document last read: an hour to read it again.
+    pub(crate) fn expect_did_document(&self) {
+        write(&self.did_document).read_at = Some(Instant::now());
+    }
+
+    /// Record whether the registry holds every key its DID document lists, and
+    /// whether one it lacks is for opening messages.
+    pub(crate) fn set_did_document_keys(&self, holds_all: bool, cannot_decrypt: bool) {
+        let mut guard = write(&self.did_document);
+        guard.holds_keys = Some(holds_all);
+        guard.cannot_decrypt = cannot_decrypt;
+    }
+
+    /// Record whether the newest document is missing from the file that keeps
+    /// it across a restart.
+    pub(crate) fn set_did_document_unsaved(&self, unsaved: bool) {
+        write(&self.did_document).unsaved = unsaved;
     }
 
     /// Current write-path status, as `/health` reports it.
@@ -457,7 +535,12 @@ impl RegistryHealth {
             );
         }
 
+        let did_document = *read(&self.did_document);
+        let did_document_fault = did_document_fault(&did_document);
+        details.extend(did_document_fault.map(str::to_string));
+
         let degraded = writes.is_degraded()
+            || did_document_fault.is_some()
             || tsp_full == Some(true)
             || storage == Some(false)
             || did_key_only == Some(true)
@@ -476,6 +559,12 @@ impl RegistryHealth {
         if let Some(transports) = transports {
             body["transports"] = transports.as_str().into();
         }
+        if let Some(state) = did_document.state {
+            body["didDocument"] = state.as_str().into();
+        }
+        if let Some(holds_keys) = did_document.holds_keys {
+            body["didDocumentKeys"] = (if holds_keys { "ok" } else { "missing" }).into();
+        }
         if let Some(signed) = replies_signed {
             body["replySigning"] = (if signed { "ok" } else { "unavailable" }).into();
         }
@@ -489,6 +578,36 @@ impl RegistryHealth {
             body["detail"] = details.join("; ").into();
         }
         body
+    }
+}
+
+/// What is wrong about following the registry's DID document, the worst first.
+/// Never the versions or keys, which are in the log.
+fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
+    let stale = document
+        .read_at
+        .is_some_and(|at| at.elapsed() > DID_DOCUMENT_STALE_AFTER);
+    match document.state? {
+        DidDocumentState::Refused => Some(
+            "the published DID document is older than one read before, or of another history; \
+             the registry goes on with the last good one, see the registry's log",
+        ),
+        DidDocumentState::Deactivated => {
+            Some("the registry's DID is deactivated; see the registry's log")
+        }
+        DidDocumentState::Unreadable if stale => Some(
+            "the published DID document could not be read for over an hour; the registry goes \
+             on with the last good one, see the registry's log",
+        ),
+        _ if document.cannot_decrypt => Some(
+            "the published DID document lists a key-agreement key the registry does not hold, \
+             so it cannot open messages sealed to it; see the registry's log",
+        ),
+        _ if document.unsaved => Some(
+            "the published DID document could not be saved, so a restart would accept an older \
+             one; see the registry's log",
+        ),
+        _ => None,
     }
 }
 

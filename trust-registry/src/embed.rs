@@ -72,6 +72,8 @@ use crate::http::application_routes;
 use crate::http::query_auth::QueryGate;
 use crate::storage::repository::{TrustRecordAdminRepository, TrustRecordRepository};
 use crate::trust_tasks::{ReplySigner, TaskHandler};
+use crate::own_did::read::DocumentSource;
+use crate::own_did::{Follower, OwnDocument};
 use crate::{BoxError, SharedData, server::ServerHandle};
 use affinidi_did_common::posture::CryptoPosture;
 use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
@@ -101,6 +103,8 @@ pub struct TrustRegistry {
     /// Who may ask the HTTP query routes; shared by every
     /// [`router`](Self::router), with its bearer-token key cache.
     pub(crate) query_gate: Arc<QueryGate>,
+    /// The registry's DID document as published. `None` without a DID.
+    pub(crate) own_document: Option<OwnDocument>,
 }
 
 impl TrustRegistry {
@@ -117,6 +121,7 @@ impl TrustRegistry {
             shutdown: None,
             audit_logger: None,
             require_audit_sink: false,
+            own_document_source: None,
         }
     }
 
@@ -295,6 +300,12 @@ impl TrustRegistry {
         &self.health
     }
 
+    /// The registry's own DID document as it follows it, to look at, wait on or
+    /// have read again. `None` for a registry without a DID.
+    pub fn own_document(&self) -> Option<&OwnDocument> {
+        self.own_document.as_ref()
+    }
+
     /// The shutdown token every background task observes.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
@@ -307,6 +318,7 @@ impl TrustRegistry {
             repository: self.repository.clone() as Arc<dyn TrustRecordRepository>,
             query_tasks: self.query_tasks.clone(),
             query_gate: self.query_gate.clone(),
+            own_document: self.own_document.clone(),
         }
     }
 
@@ -396,6 +408,7 @@ pub struct TrustRegistryBuilder {
     shutdown: Option<CancellationToken>,
     audit_logger: Option<Arc<dyn AuditLogger>>,
     require_audit_sink: bool,
+    own_document_source: Option<Arc<dyn DocumentSource>>,
 }
 
 impl TrustRegistryBuilder {
@@ -527,15 +540,24 @@ impl TrustRegistryBuilder {
         self
     }
 
+    /// Where the registry reads its own published DID document.
+    ///
+    /// Defaults to resolving its DID over the network, from public hosts only.
+    /// A host that publishes the DID itself passes its own, and calls
+    /// [`OwnDocument::refresh`] after publishing.
+    pub fn own_document_source(mut self, source: Arc<dyn DocumentSource>) -> Self {
+        self.own_document_source = Some(source);
+        self
+    }
+
     /// Assemble the registry.
     ///
     /// Loads persisted capability state and composes the dispatchers, so an
     /// already-enabled capability is live before the first request, and builds
     /// the Trust Task handlers every binding shares. Binds no socket and starts
     /// no listener. Starts background tasks that end with the shutdown token:
-    /// the audit flusher, the advertised-vs-served transport check (when the
-    /// registry has a DID), the re-read of the registry's own DID document that
-    /// chooses its signing keys and its posture (when it has a DID), the re-read
+    /// the audit flusher, the re-read of the registry's own DID document
+    /// ([`own_did`](crate::own_did), when it has a DID), the re-read
     /// of a shared capability state ([`CapabilitySet::spawn_refresher`];
     /// [`ServerHandle::join`](crate::server::ServerHandle::join) awaits it, a host that does not serve calls
     /// [`CapabilitySet::join_refresher`] after cancelling the token), and,
@@ -671,6 +693,19 @@ impl TrustRegistryBuilder {
         if let Some(signer) = &signer {
             health.attach_reply_signer(signer.clone());
         }
+        // Before the verifier, which holds callers to the document's posture.
+        let follower = signer
+            .clone()
+            .map(|signer| {
+                Follower::open(
+                    &self.config,
+                    signer,
+                    self.own_document_source,
+                    health.clone(),
+                )
+            })
+            .transpose()
+            .map_err(BoxError::from)?;
 
         let verifier = match self.verifier {
             Some(v) => match &signer {
@@ -760,21 +795,13 @@ impl TrustRegistryBuilder {
         let audit = Arc::new(BoundedAuditLogger::new(audit_sink));
         audit.spawn_flusher(shutdown.clone());
 
-        // Does the document peers resolve match what this registry serves?
-        // Checked for every transport configuration, in the background, so a
-        // slow resolver delays nothing.
-        crate::didcomm::transport_capability::spawn_startup_check(
-            &self.config.didcomm_config,
-            health.clone(),
-            shutdown.clone(),
-        );
-
-        // Which keys sign, and what callers must sign with, follow the
-        // published document, read in the background from now on. The second
-        // holds for a registry with no signing key too.
-        if let Some(signer) = &signer {
-            crate::trust_tasks::own_document::spawn_refresh(signer.clone(), shutdown.clone());
-        }
+        // Follows the published document from now on, in the background. A
+        // registry with no signing key too: its document sets its posture.
+        let own_document = follower.map(|follower| {
+            let own_document = follower.own_document();
+            follower.spawn(shutdown.clone());
+            own_document
+        });
 
         let tasks = write_task_handler(
             &self.config,
@@ -803,6 +830,7 @@ impl TrustRegistryBuilder {
             tasks,
             query_tasks,
             query_gate,
+            own_document,
         })
     }
 }
@@ -1552,5 +1580,68 @@ mod tests {
             body,
             serde_json::json!({ "status": "notReady", "storage": "unavailable" })
         );
+    }
+
+    /// `/.well-known/did.json` serves the configured document until a published
+    /// one of a proven version has been read, then that.
+    #[tokio::test]
+    async fn the_served_document_follows_the_published_one() {
+        use crate::own_did::read::{DocumentVersion, PublishedDocument, ReadError};
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        const DID: &str = "did:webvh:QmA:registry.example";
+        struct Published(std::sync::Mutex<Option<PublishedDocument>>);
+        #[async_trait::async_trait]
+        impl DocumentSource for Published {
+            async fn read(
+                &self,
+                _did: &str,
+                _newest: Option<&DocumentVersion>,
+            ) -> Result<PublishedDocument, ReadError> {
+                let published = self.0.lock().unwrap().clone();
+                published.ok_or_else(|| ReadError::Unavailable("not yet".to_string()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = TrustRegistryConfig::embedded(dir.path());
+        config.didcomm_config.profile_config.did = DID.to_string();
+        config.didcomm_config.did_document = Some(serde_json::json!({ "id": DID }));
+        let source = Arc::new(Published(std::sync::Mutex::new(None)));
+        let registry = TrustRegistry::builder(config)
+            .repository(Arc::new(LocalStorage::new()) as Arc<dyn TrustRecordAdminRepository>)
+            .capability_store(Box::new(MemoryCapabilityStore::default()))
+            .own_document_source(source.clone())
+            .build()
+            .await
+            .expect("builds");
+        let served = || async {
+            let request = Request::get("/.well-known/did.json")
+                .body(Body::empty())
+                .unwrap();
+            let response = registry.router().oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 65_536).await;
+            serde_json::from_slice::<serde_json::Value>(&body.unwrap()).unwrap()
+        };
+        assert_eq!(served().await, serde_json::json!({ "id": DID }));
+
+        let new = serde_json::json!({ "id": DID, "service": [] });
+        *source.0.lock().unwrap() = Some(PublishedDocument {
+            document: new.clone(),
+            version: Some(DocumentVersion {
+                number: 2,
+                id: "2-x".to_string(),
+            }),
+        });
+        let own = registry.own_document().expect("it has a DID");
+        let mut changes = own.subscribe();
+        own.refresh();
+        tokio::time::timeout(std::time::Duration::from_secs(10), changes.changed())
+            .await
+            .expect("read")
+            .unwrap();
+        assert_eq!(served().await, new);
+        registry.shutdown_token().cancel();
     }
 }

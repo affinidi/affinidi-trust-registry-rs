@@ -288,11 +288,17 @@ fn read_file(path: &Path) -> Result<Vec<ScidSourceRecord>, String> {
 }
 
 fn write_file(path: &Path, records: &[ScidSourceRecord]) -> Result<(), String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let json = serde_json::to_vec_pretty(&FloorFile {
         records: records.to_vec(),
     })
     .map_err(|e| e.to_string())?;
+    write_atomically(path, &json)
+}
+
+/// Write `content` to `path` through a new temporary file beside it (mode 0600)
+/// and a rename, so a crash leaves the old file or the new one.
+pub(crate) fn write_atomically(path: &Path, content: &[u8]) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -315,7 +321,7 @@ fn write_file(path: &Path, records: &[ScidSourceRecord]) -> Result<(), String> {
         options.mode(0o600);
     }
     let written = options.open(&tmp).and_then(|mut file| {
-        file.write_all(&json)?;
+        file.write_all(content)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
