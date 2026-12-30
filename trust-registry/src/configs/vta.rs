@@ -54,7 +54,8 @@
 use std::path::{Path, PathBuf};
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use tracing::warn;
+use tracing::{info, warn};
+use vta_sdk::client::{SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::DidSecretsBundle;
@@ -144,6 +145,58 @@ impl VtaConfig {
         config.context.transport_preference = TransportPreference::Allow(self.transports);
         config
     }
+}
+
+/// Target of the log lines that say how the VTA was reached. The standalone
+/// registry shows them whatever `RUST_LOG` is: an operator who allows REST must
+/// be able to see that it was used.
+pub const VTA_TRANSPORT_TARGET: &str = "vta_transport";
+
+/// Log the transport `client` reached the VTA over, and whether one that is tried
+/// before it was passed over.
+fn log_transport(purpose: &str, client: &VtaClient, allowed: AllowedTransports) {
+    let used = match client.trust_task_transport() {
+        #[cfg(feature = "tsp")]
+        SurfaceTransport::Tsp => Protocol::Tsp,
+        SurfaceTransport::Rest => Protocol::Rest,
+        _ => Protocol::Didcomm,
+    };
+    let passed_over = passed_over(used, allowed);
+    if passed_over.is_empty() {
+        info!(
+            target: VTA_TRANSPORT_TARGET,
+            transport = %used,
+            "reached the VTA over {used} for {purpose}"
+        );
+    } else if used == Protocol::Rest {
+        warn!(
+            target: VTA_TRANSPORT_TARGET,
+            transport = %used,
+            passed_over,
+            "reached the VTA over its REST API for {purpose}, not over {passed_over}: the VTA's \
+             DID document names no mediator for it, could not be read, or the VTA did not answer \
+             there. Leave rest out of TR_VTA_TRANSPORTS to rule this out"
+        );
+    } else {
+        info!(
+            target: VTA_TRANSPORT_TARGET,
+            transport = %used,
+            passed_over,
+            "reached the VTA over {used} for {purpose}, not over {passed_over}: the VTA's DID \
+             document names no mediator for it, or the VTA did not answer there"
+        );
+    }
+}
+
+/// The allowed transports that are tried before `used`.
+fn passed_over(used: Protocol, allowed: AllowedTransports) -> String {
+    let before: Vec<_> = allowed
+        .iter()
+        .take_while(|p| *p != used)
+        .filter(|p| *p != Protocol::Tsp || cfg!(feature = "tsp"))
+        .map(|p| p.as_str())
+        .collect();
+    before.join(" or ")
 }
 
 /// `TR_VTA_TRANSPORTS`, or `None` when it is unset.
@@ -337,6 +390,15 @@ pub async fn startup_profile(
         )
     })?;
 
+    match &result.client {
+        Some(client) => log_transport("the registry's keys", client, vta.transports),
+        None => warn!(
+            target: VTA_TRANSPORT_TARGET,
+            allowed = %vta.transports,
+            "the VTA was not reached: the registry starts on the keys kept from an earlier start"
+        ),
+    }
+
     Ok(ProfileConfig {
         secrets: bundle_secrets(&result.bundle)?,
         alias: vta.alias.clone(),
@@ -363,6 +425,17 @@ mod tests {
         ] {
             unsafe { std::env::remove_var(k) };
         }
+    }
+
+    #[test]
+    fn a_transport_passed_over_is_named() {
+        let all = AllowedTransports::ALL;
+        let before_didcomm = if cfg!(feature = "tsp") { "tsp" } else { "" };
+        assert_eq!(passed_over(Protocol::Tsp, all), "");
+        assert_eq!(passed_over(Protocol::Didcomm, all), before_didcomm);
+        assert!(passed_over(Protocol::Rest, all).ends_with("didcomm"));
+        let rest = AllowedTransports::only(Protocol::Rest);
+        assert_eq!(passed_over(Protocol::Rest, rest), "");
     }
 
     #[tokio::test]

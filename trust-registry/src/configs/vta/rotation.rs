@@ -7,20 +7,23 @@
 //! - Until the VTA has been asked, the request owns it. If the caller stops
 //!   waiting, or [`ANSWER_WITHIN`] passes, nothing is sent and the request may
 //!   be repeated.
-//! - Once the VTA has been asked, the rotation runs to its end. Whatever then
-//!   happens, only the VTA's rate limit says it did nothing; any other failure,
-//!   a lost reply included, is not retryable.
-//! - One rotation of a DID runs at a time; another is refused, not queued.
+//! - Once the VTA has been asked, the rotation runs to its end. A failure then
+//!   is a refusal only when the VTA is certain to have given it before it changed
+//!   anything ([`refused_before_rotating`]); any other leaves the outcome
+//!   unknown. Only its rate limit is retryable.
+//! - One rotation of a DID runs at a time in this process; another is refused,
+//!   not queued.
 //!
 //! The recent rotations are kept by the reference of the request that started
-//! them, so the same request delivered again gets the first one's outcome. That
-//! lasts as long as the process. The replay record ([`crate::dedup`]) covers a
+//! them, so the same request delivered again gets the first one's outcome, also
+//! while the VTA is still being reached. That lasts as long as the process. The replay record ([`crate::dedup`]) covers a
 //! restart, except one in the seconds between asking the VTA and recording an
-//! answer.
+//! answer. The VTA does honour an idempotency key on this task, but the SDK makes
+//! up a random one per call, so none can be carried across a restart.
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -30,10 +33,10 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, warn};
 use vta_sdk::error::VtaError;
-use vta_sdk::integration::{VtaServiceConfig, authenticate};
+use vta_sdk::integration::authenticate;
 use vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody;
 
-use super::VtaConfig;
+use super::{VtaConfig, log_transport};
 
 /// How long a request waits for its rotation. Inside the DIDComm and TSP
 /// handlers' limit (30 s), so that the answer is given, and recorded, by us.
@@ -41,6 +44,10 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(20);
 
 /// How long reaching the VTA may take, over all transports together.
 const CONNECT_WITHIN: Duration = Duration::from_secs(15);
+
+/// How long to wait for the connection to close. What is left then goes on in the
+/// background.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// How many finished rotations are remembered.
 const REMEMBERED: usize = 32;
@@ -124,6 +131,9 @@ struct Rotation {
     reference: String,
     did: String,
     phase: Phase,
+    /// The requests waiting for it. Changed only with the lock on [`ROTATIONS`]
+    /// held.
+    waiting: AtomicUsize,
     /// Stops reaching for the VTA once abandoned.
     cancel: CancellationToken,
     outcome: watch::Sender<Option<Outcome>>,
@@ -138,15 +148,16 @@ fn rotations() -> std::sync::MutexGuard<'static, VecDeque<Arc<Rotation>>> {
 }
 
 impl Rotation {
-    /// The rotation `reference` asked for before, or a new one to start, with
-    /// `true`. An error when another rotation of `did` is running.
-    fn claim(reference: &str, did: &str) -> Result<(Arc<Self>, bool), RotateError> {
+    /// Wait for the rotation `reference` asked for before, or for a new one to
+    /// start, with `true`. An error when another rotation of `did` is running.
+    fn claim(reference: &str, did: &str) -> Result<(Waiting, bool), RotateError> {
         let mut rotations = rotations();
         if let Some(known) = rotations
             .iter()
-            .find(|r| r.reference == reference && r.did == did && r.phase.asked())
+            .find(|r| r.reference == reference && r.did == did)
         {
-            return Ok((known.clone(), false));
+            known.waiting.fetch_add(1, Ordering::Relaxed);
+            return Ok((Waiting(known.clone()), false));
         }
         if rotations
             .iter()
@@ -163,6 +174,7 @@ impl Rotation {
             reference: reference.to_string(),
             did: did.to_string(),
             phase: Phase(AtomicU8::new(Phase::REACHING)),
+            waiting: AtomicUsize::new(1),
             cancel: CancellationToken::new(),
             outcome: watch::Sender::new(None),
         });
@@ -173,7 +185,7 @@ impl Rotation {
             rotations.remove(oldest);
         }
         rotations.push_back(rotation.clone());
-        Ok((rotation, true))
+        Ok((Waiting(rotation), true))
     }
 
     /// Leave no trace, so that the same request may start afresh.
@@ -181,17 +193,24 @@ impl Rotation {
         rotations().retain(|r| !Arc::ptr_eq(r, self));
     }
 
-    /// Give up, if the VTA has not been asked. Whether it was given up.
-    fn abandon(self: &Arc<Self>) -> bool {
-        let abandoned = self.phase.leave_for(Phase::ABANDONED);
-        if abandoned {
+    /// A request stops waiting. With the last one the rotation is given up, if
+    /// the VTA has not been asked.
+    fn leave(self: &Arc<Self>) {
+        let mut rotations = rotations();
+        if self.waiting.fetch_sub(1, Ordering::Relaxed) == 1
+            && self.phase.leave_for(Phase::ABANDONED)
+        {
             self.cancel.cancel();
-            self.forget();
+            rotations.retain(|r| !Arc::ptr_eq(r, self));
         }
-        abandoned
     }
 
+    /// Report the outcome. The first one stands: what goes wrong afterwards does
+    /// not change it.
     fn finish(self: &Arc<Self>, outcome: Outcome) {
+        if self.outcome.borrow().is_some() {
+            return;
+        }
         match &outcome {
             Ok(_) => warn!(
                 "the keys of {} were rotated at the VTA; restart the registry, which still \
@@ -217,8 +236,8 @@ impl Rotation {
 
     /// Reach the VTA, ask it, and report. Its own task, so that a connection is
     /// always closed and an asked rotation always seen through.
-    async fn run(self: Arc<Self>, config: VtaServiceConfig, body: RotateDidWebvhKeysBody) {
-        let work = AssertUnwindSafe(self.ask(config, body)).catch_unwind();
+    async fn run(self: Arc<Self>, vta: VtaConfig, body: RotateDidWebvhKeysBody) {
+        let work = AssertUnwindSafe(self.ask(&vta, body)).catch_unwind();
         if work.await.is_err() {
             self.finish(Err(if self.phase.asked() {
                 RotateError::unknown("the registry failed while waiting for the answer")
@@ -228,7 +247,8 @@ impl Rotation {
         }
     }
 
-    async fn ask(self: &Arc<Self>, mut config: VtaServiceConfig, body: RotateDidWebvhKeysBody) {
+    async fn ask(self: &Arc<Self>, vta: &VtaConfig, body: RotateDidWebvhKeysBody) {
+        let mut config = vta.service_config();
         config.auth.timeout = Some(CONNECT_WITHIN);
         let reach = async {
             let webvh_did = webvh_log_did(&self.did).await?;
@@ -243,6 +263,7 @@ impl Rotation {
                 Err(e) => return self.finish(Err(e)),
             },
         };
+        log_transport("the key rotation", &client, vta.transports);
         if self.phase.leave_for(Phase::ASKED) {
             let result = client.rotate_did_webvh_keys_by_did(&webvh_did, body).await;
             // Before the connection is closed, which can take a while when its
@@ -259,16 +280,22 @@ impl Rotation {
                 Err(e) => Err(not_rotated(e)),
             });
         }
-        client.shutdown().await;
+        let closing = tokio::spawn(async move { client.shutdown().await });
+        if !matches!(
+            tokio::time::timeout(CLOSE_WITHIN, closing).await,
+            Ok(Ok(()))
+        ) {
+            warn!("the connection to the VTA was not closed within {CLOSE_WITHIN:?}");
+        }
     }
 }
 
-/// Gives a rotation up when its request is dropped.
+/// A request waiting for a rotation, until it is dropped.
 struct Waiting(Arc<Rotation>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.abandon();
+        self.0.leave();
     }
 }
 
@@ -288,6 +315,43 @@ fn not_reached(e: &VtaError) -> RotateError {
     }
 }
 
+/// The codes a VTA refuses a rotation with before it changes anything: checks of
+/// the request itself, and of who holds the DID's keys.
+///
+/// `internalError`, `taskFailed` and `unavailable` are not among them. A VTA also
+/// answers so when it has published the new keys and something after that failed.
+const REFUSED_BEFORE_ROTATING: [&str; 9] = [
+    "malformedRequest",
+    "unsupportedExtension",
+    "expired",
+    "proofRequired",
+    "proofInvalid",
+    "wrongRecipient",
+    "identityMismatch",
+    "vta/webvh:heldElsewhere",
+    "vta/webvh:wouldStrandTransport",
+];
+
+/// Whether `e` is certain to come from before the VTA changed anything. New
+/// kinds of error are not, until they are listed here.
+fn refused_before_rotating(e: &VtaError) -> bool {
+    match e {
+        // Who may ask, for which DID, and what: checked first. A VTA answers
+        // `Conflict` for keys held outside it, or when the DID changed before
+        // the new version was written.
+        VtaError::Auth(_)
+        | VtaError::Forbidden(_)
+        | VtaError::NotFound(_)
+        | VtaError::Validation(_)
+        | VtaError::Conflict(_)
+        | VtaError::UnsupportedTaskType { .. }
+        // It runs only when it is asked again with the consent.
+        | VtaError::ConsentRequired { .. } => true,
+        VtaError::Rejected { code, .. } => REFUSED_BEFORE_ROTATING.contains(&code.as_str()),
+        _ => false,
+    }
+}
+
 /// Why the VTA, once asked, did not say that it rotated.
 fn not_rotated(e: VtaError) -> RotateError {
     match &e {
@@ -295,21 +359,14 @@ fn not_rotated(e: VtaError) -> RotateError {
         VtaError::RateLimited { .. } => {
             RotateError::transient(format!("the VTA did not rotate the keys: {e}"))
         }
-        // A decision of the VTA's. The usual one: the keys are held by a service
-        // outside it (`heldElsewhere`), this registry, which could not decrypt
-        // until it loaded the new ones.
-        VtaError::Conflict(_)
-        | VtaError::Auth(_)
-        | VtaError::Forbidden(_)
-        | VtaError::NotFound(_)
-        | VtaError::Validation(_)
-        | VtaError::Gone(_)
-        | VtaError::ConsentRequired { .. }
-        | VtaError::Rejected { .. } => RotateError::permanent(format!(
+        // The usual one: the keys are held by a service outside the VTA
+        // (`heldElsewhere`), this registry, which could not decrypt until it
+        // loaded the new ones.
+        e if refused_before_rotating(e) => RotateError::permanent(format!(
             "the VTA refused the did:webvh key rotation: {e}. Rotate at the VTA, then restart \
              the registry so it loads the new keys"
         )),
-        _ => RotateError::unknown(format!("its answer was not received: {e}")),
+        _ => RotateError::unknown(format!("it did not say that it has: {e}")),
     }
 }
 
@@ -325,7 +382,8 @@ fn not_rotated(e: VtaError) -> RotateError {
 /// `(did, new_scid, new_version_id)` on success.
 ///
 /// `reference` identifies the request: the same one again gets the outcome of
-/// the rotation it started, and never starts a second. Answers within 20
+/// the rotation it started, and does not start a second while this process lives.
+/// Answers within 20
 /// seconds. A rotation still running then is
 /// [`outcome_unknown`](RotateError::outcome_unknown), and goes on.
 ///
@@ -344,8 +402,8 @@ pub async fn rotate_did(
     let vta = vta.ok_or_else(|| {
         RotateError::permanent("VTA is not configured (TR_VTA_CREDENTIAL unset)".to_string())
     })?;
-    let (rotation, new) = Rotation::claim(reference, did)?;
-    let waiting = Waiting(rotation.clone());
+    let (waiting, new) = Rotation::claim(reference, did)?;
+    let rotation = waiting.0.clone();
     let mut outcome = rotation.outcome.subscribe();
     if new {
         let body = RotateDidWebvhKeysBody {
@@ -355,7 +413,7 @@ pub async fn rotate_did(
             // protecting this registry; the operator overrides that at the VTA.
             acknowledge_holder_break: None,
         };
-        let run = rotation.clone().run(vta.service_config(), body);
+        let run = rotation.clone().run(vta.clone(), body);
         tokio::spawn(run.in_current_span());
     }
 
@@ -365,7 +423,8 @@ pub async fn rotate_did(
     {
         return outcome;
     }
-    if waiting.0.abandon() {
+    drop(waiting);
+    if !rotation.phase.asked() {
         return Err(RotateError::transient(format!(
             "the VTA was not reached within {} seconds, nothing was rotated",
             ANSWER_WITHIN.as_secs()
@@ -431,24 +490,41 @@ async fn webvh_log_did(did: &str) -> Result<String, RotateError> {
 mod tests {
     use super::*;
 
-    /// Only what certainly rotated nothing, and may pass, is retryable.
+    fn rejected(code: &str) -> VtaError {
+        VtaError::Rejected {
+            code: code.to_string(),
+            message: "vta/webvh:heldElsewhere".to_string(),
+            details: None,
+        }
+    }
+
+    /// Only what certainly rotated nothing, and may pass, is retryable, and only
+    /// what certainly rotated nothing is a refusal.
     #[test]
     fn once_asked_only_a_rate_limit_is_retryable() {
         let held = "vta/webvh:heldElsewhere: its keys were exported";
         for refusal in [
             VtaError::Conflict(held.to_string()),
-            VtaError::Rejected {
-                code: "vta/webvh:heldElsewhere".to_string(),
-                message: "its keys were exported".to_string(),
-                details: None,
-            },
+            rejected("vta/webvh:heldElsewhere"),
         ] {
             let refused = not_rotated(refusal);
             assert!(!refused.transient && !refused.outcome_unknown, "{refused}");
             assert!(refused.reason.contains("heldElsewhere"), "{refused}");
             assert!(refused.reason.contains("restart"), "{refused}");
         }
+        assert!(!not_rotated(rejected("malformedRequest")).outcome_unknown);
         for lost in [
+            // A VTA says these also when it failed after publishing the keys.
+            rejected("internalError"),
+            rejected("taskFailed"),
+            rejected("vta/webvh:notYetKnown"),
+            VtaError::Unavailable { retry_after: None },
+            VtaError::Gone("gone".to_string()),
+            VtaError::NoMatchingProtocol {
+                counterparty_did: "did:example:host".to_string(),
+                ours: Vec::new(),
+                theirs: Vec::new(),
+            },
             VtaError::TspTransport("timed out".to_string()),
             VtaError::DidcommTransport("timed out".to_string()),
             VtaError::Server {
@@ -488,23 +564,38 @@ mod tests {
         let busy = Rotation::claim("b", did).err().expect("one at a time");
         assert!(!busy.transient, "{busy}");
 
+        // The same request again while the VTA is being reached waits for the
+        // same rotation, which goes on until neither waits.
+        let (again, new) = Rotation::claim("a", did).expect("known");
+        assert!(!new && Arc::ptr_eq(&again.0, &first.0));
+        drop(first);
+        assert!(!again.0.cancel.is_cancelled());
+
         // Given up before the VTA was asked: the same request starts afresh.
-        assert!(first.abandon());
-        assert!(!first.phase.leave_for(Phase::ASKED), "it must not be sent");
+        let given_up = again.0.clone();
+        drop(again);
+        assert!(given_up.cancel.is_cancelled());
+        assert!(!given_up.phase.leave_for(Phase::ASKED), "it must not be sent");
         let (second, new) = Rotation::claim("a", did).expect("free again");
         assert!(new);
 
         // Asked: it can no longer be given up, and its request finds it.
-        assert!(second.phase.leave_for(Phase::ASKED));
-        assert!(!second.abandon());
-        second.finish(Err(RotateError::unknown("lost")));
+        assert!(second.0.phase.leave_for(Phase::ASKED));
+        let asked = second.0.clone();
+        drop(second);
+        assert!(!asked.cancel.is_cancelled());
+        asked.finish(Err(RotateError::unknown("lost")));
+        // The first outcome stands.
+        asked.finish(Err(RotateError::transient("closing failed".to_string())));
         let (known, new) = Rotation::claim("a", did).expect("known");
-        assert!(!new && Arc::ptr_eq(&known, &second));
+        assert!(!new && Arc::ptr_eq(&known.0, &asked));
+        let outcome = known.0.outcome.borrow().clone();
+        assert!(outcome.unwrap().unwrap_err().outcome_unknown);
 
         // Another request may rotate again.
         let (third, new) = Rotation::claim("b", did).expect("finished");
         assert!(new);
-        third.forget();
-        second.forget();
+        third.0.forget();
+        asked.forget();
     }
 }

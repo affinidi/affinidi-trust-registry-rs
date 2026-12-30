@@ -1215,18 +1215,25 @@ The registry reaches the VTA, at startup and for `registry/did/rotate`, over TSP
 then DIDComm, then REST: TSP and DIDComm when the VTA's DID document names a
 mediator for them, REST when there is a VTA URL. It moves to the next one when the
 VTA does not answer; a refusal is an answer. For a VTA with no public REST API set
-`TR_VTA_TRANSPORTS=tsp,didcomm`: its REST API is then never called, and neither
+`TR_VTA_TRANSPORTS=tsp,didcomm`: the registry then never calls it, and neither
 `TR_VTA_URL` nor `vtaUrl` in the credential is needed. Do the same to keep someone
 who can silence the VTA's mediators from bringing the registry down to REST. An
 unknown name, or a blank value, stops the registry at startup. The VTA's DID must
 still resolve, which for a `did:webvh` means its log is reachable over HTTPS
 wherever that DID is hosted: on the VTA itself, if it hosts its own DID.
 
-`registry/did/rotate` runs one rotation at a time and answers within 20 seconds.
+The log says which transport was used, at startup and for each rotation, and
+which was passed over, with a warning when that led to REST. These lines (target
+`vta_transport`) are shown whatever `RUST_LOG` is.
+
+A registry process runs one `registry/did/rotate` at a time and answers it within
+20 seconds. Two processes do not know of each other's.
 Until the VTA has been asked, a failure is retryable (unless the credential is
-refused or no allowed transport is offered). After that no failure is, a lost
-reply included, except the VTA's rate limit: the keys may have been rotated, and
-asking again would rotate them again. Check the DID's log first.
+refused or no allowed transport is offered). After that no failure is, except the
+VTA's rate limit. The answer says whether the VTA refused before it changed
+anything, or the outcome is unknown, as after a lost reply or an internal error of
+the VTA: the keys may then have been rotated, and asking again would rotate them
+again. Check the DID's log first.
 
 The same build adds `trust-registry setup`, which provisions the registry at a
 VTA headless, in two phases (`--setup-key-out`, then `--from <toml>`), the way
@@ -1525,7 +1532,8 @@ Every variable the `trust-registry` server reads is listed here, grouped by
 what it configures. A value that does not parse — an unknown backend name, a
 non-numeric or zero interval, a boolean other than `true`/`false`, a loader URI
 with an unknown scheme — stops startup with an error naming the variable; it
-is never replaced by a default. An unset or empty variable takes its default.
+is never replaced by a default. An unset or empty variable takes its default,
+except that an empty `TR_VTA_TRANSPORTS` stops startup.
 
 The standalone binary also loads a `.env` file from the working directory
 (values already in the environment win). A host [embedding the
