@@ -400,7 +400,7 @@ RUST_LOG=info
 at startup and for `registry/did/rotate`: any of `tsp`, `didcomm` and `rest`, all
 three when unset. They are tried in that order whatever the order of the list. The
 mediator comes from the VTA's DID document, so there is no setting for it. Without
-`rest` the VTA's REST API is never called and its URL need not be set; resolving
+`rest` the registry never calls the VTA's REST API, and its URL need not be set; resolving
 the VTA's DID may still contact its host, if it hosts its own DID. A blank value is
 refused: unset the variable to allow all three.
 
@@ -408,6 +408,10 @@ refused: unset the variable to allow all three.
 its environment: it provisions over those transports only, refuses a
 `provision_transport` that is not among them, leaves the VTA's URL out of the
 credential when `rest` is not, and writes the variable to `env_out`.
+
+One exception, for setup only: the VTA's DID document is read twice, once to choose
+the transport and once to connect. If a mediator is taken out of the document
+between the two, setup can still go over REST.
 
 `TR_VTA_CREDENTIAL` goes through the URI loader, so instead of `file://` you can
 use `aws_secrets://<name>`, `aws_parameter_store://<name>`, or inline the JSON as

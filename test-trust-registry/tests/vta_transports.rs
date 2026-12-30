@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use affinidi_messaging_sdk::messages::fetch::FetchOptions;
-use affinidi_messaging_test_mediator::{TestEnvironment, TestUser};
+use affinidi_messaging_test_mediator::{TestEnvironment, TestMediator, TestUser};
 use affinidi_tdk::didcomm::Message;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use serde_json::{Value, json};
@@ -27,7 +27,8 @@ use trust_tasks_rs::{ErrorPayload, RejectReason, TrustTask};
 const REGISTRY: &str = "did:webvh:QmRegistry:example.com";
 
 /// The answer to one request, signed by the VTA as a real one signs it.
-async fn answer(vta: &TestUser, request: &TrustTask<Value>, refusal: Option<&str>) -> Value {
+async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviour) -> Value {
+    let refusal = behaviour.refusal;
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let reply = if request.type_uri.to_string().contains("/contexts/secrets/") {
         // The keys of the context's DID: here, the registry's one signing key.
@@ -49,6 +50,13 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, refusal: Option<&str
             id,
             RejectReason::UnsupportedType {
                 type_uri: request.type_uri.to_string(),
+            },
+        ))
+    } else if behaviour.fails_after_rotating {
+        serde_json::to_value(request.reject_with(
+            id,
+            RejectReason::InternalError {
+                reason: "the VTA's store failed".to_string(),
             },
         ))
     } else if let Some(reason) = refusal {
@@ -91,6 +99,14 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, refusal: Option<&str
 #[derive(Default)]
 struct Behaviour {
     refusal: Option<&'static str>,
+    /// It rotates, fails afterwards, and says so.
+    fails_after_rotating: bool,
+    /// It never reads what arrives over TSP.
+    #[cfg(feature = "tsp")]
+    deaf_to_tsp: bool,
+    /// What it did not read.
+    #[cfg(feature = "tsp")]
+    unheard: AtomicUsize,
     /// How long it takes to answer. [`NEVER`]: it rotates, and the reply is lost.
     answers_after_ms: AtomicU64,
     /// How many it was asked for.
@@ -138,7 +154,12 @@ async fn serve(env: Arc<TestEnvironment>, vta: TestUser, behaviour: Arc<Behaviou
             let Some(packed) = item.msg else { continue };
             #[cfg(feature = "tsp")]
             if env.atm.tsp().is_tsp(&packed) {
-                if frames.insert(item.msg_id) {
+                if !frames.insert(item.msg_id) {
+                    continue;
+                }
+                if behaviour.deaf_to_tsp {
+                    behaviour.unheard.fetch_add(1, SeqCst);
+                } else {
                     tsp_frame(&env, &vta, &behaviour, &packed).await;
                 }
                 continue;
@@ -160,7 +181,7 @@ async fn serve(env: Arc<TestEnvironment>, vta: TestUser, behaviour: Arc<Behaviou
             }
             let reply = Message::new(
                 ENVELOPE_TYPE,
-                answer(&vta, &request, behaviour.refusal).await,
+                answer(&vta, &request, &behaviour).await,
             )
             .from(vta.did.clone())
             .to(vec![from.clone()])
@@ -219,7 +240,7 @@ async fn tsp_frame(env: &TestEnvironment, vta: &TestUser, behaviour: &Behaviour,
                 .and_then(Envelope::into_trust_task)
                 .expect("a Trust Task");
             if behaviour.take(&request, true).await {
-                let reply = answer(vta, &request, behaviour.refusal).await;
+                let reply = answer(vta, &request, behaviour).await;
                 tsp.send(
                     &vta.profile,
                     &sender,
@@ -262,24 +283,10 @@ async fn setup_with(
 ) -> Setup {
     let env = Arc::new(env);
 
-    // The credential a VTA issues: a did:key and its private key.
-    let key = Secret::generate_ed25519(None, Some(&[seed; 32]));
-    let did = format!("did:key:{}", key.get_public_keymultibase().unwrap());
-    env.mediator
-        .register_local_did(&did)
-        .await
-        .expect("register the credential's DID");
-
     let rest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", rest.local_addr().unwrap());
     let config = VtaConfig {
-        credential: serde_json::from_value(json!({
-            "did": did,
-            "privateKeyMultibase": key.get_private_keymultibase().unwrap(),
-            "vtaDid": vta.did,
-            "vtaUrl": url,
-        }))
-        .expect("a credential"),
+        credential: serde_json::from_value(credential(&env, seed, &vta.did, &url).await).unwrap(),
         context_id: "trust-registry".to_string(),
         url_override: Some(url),
         transports: transports.parse().expect("transports"),
@@ -294,6 +301,23 @@ async fn setup_with(
         rest,
         server,
     }
+}
+
+/// The credential a VTA issues, a did:key and its private key, whose DID may use
+/// the mediator.
+async fn credential(env: &TestEnvironment, seed: u8, vta_did: &str, url: &str) -> Value {
+    let key = Secret::generate_ed25519(None, Some(&[seed; 32]));
+    let did = format!("did:key:{}", key.get_public_keymultibase().unwrap());
+    env.mediator
+        .register_local_did(&did)
+        .await
+        .expect("register the credential's DID");
+    json!({
+        "did": did,
+        "privateKeyMultibase": key.get_private_keymultibase().unwrap(),
+        "vtaDid": vta_did,
+        "vtaUrl": url,
+    })
 }
 
 impl Setup {
@@ -319,8 +343,7 @@ impl Setup {
 
 type Outcome = Result<(String, String, String), RotateError>;
 
-/// Rotate twice, since a session left open by the first would take the
-/// second's socket.
+/// Two rotations, one after the other.
 async fn rotate_twice(seed: u8, did: &str, refusal: Option<&'static str>) -> Vec<Outcome> {
     let s = setup(
         seed,
@@ -426,6 +449,118 @@ async fn a_lost_reply_is_not_retryable() {
     s.end().await;
 }
 
+/// A VTA that rotated and then failed does not say so: `internalError` is no
+/// refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn a_failure_after_rotating_is_not_a_refusal() {
+    let behaviour = Behaviour {
+        fails_after_rotating: true,
+        ..Default::default()
+    };
+    let s = setup(13, behaviour).await;
+    let did = "did:webvh:QmFailed:example.com";
+    let failed = s.rotate("first", did).await.expect_err("it failed");
+    assert!(!failed.transient && failed.outcome_unknown, "{failed}");
+    s.rotate("first", did).await.expect_err("the same outcome");
+    assert_eq!(s.rotations(), 1);
+    s.end().await;
+}
+
+/// The connection is closed after a rotation: the mediator takes one socket in
+/// all, and a caller with another DID gets it next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn the_connection_is_closed_after_a_rotation() {
+    let mediator = TestMediator::builder()
+        .max_websocket_connections(1)
+        .spawn()
+        .await
+        .expect("spawn test mediator");
+    let env = TestEnvironment::new(mediator).await.expect("environment");
+    let vta = env.add_user("vta").await.expect("add the VTA");
+    let mut s = setup_with(env, vta, 14, "didcomm", Behaviour::default()).await;
+    s.rotate("first", "did:webvh:QmClosedA:example.com")
+        .await
+        .expect("rotated");
+
+    let url = s.config.url_override.clone().expect("a URL");
+    let next = credential(&s.env, 15, &s.config.credential.vta_did, &url).await;
+    s.config.credential = serde_json::from_value(next).unwrap();
+    s.rotate("second", "did:webvh:QmClosedB:example.com")
+        .await
+        .expect("the first connection was left open");
+    s.end().await;
+}
+
+/// A VTA that offers TSP and does not answer there is reached over DIDComm, in
+/// time for the rotation to be answered.
+#[cfg(feature = "tsp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn a_vta_silent_over_tsp_is_reached_over_didcomm() {
+    use affinidi_messaging_sdk::{ATM, config::ATMConfig, profiles::ATMProfile};
+    use affinidi_tdk::common::{TDKSharedState, config::TDKConfig};
+    use affinidi_tdk::did_resolver::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    use affinidi_tdk::dids::{DID, KeyType, PeerKeyRole, PeerService, PeerServiceEndpoint};
+    use affinidi_tdk::secrets_resolver::SecretsResolver;
+
+    let mut env = TestEnvironment::spawn_with_direct_delivery()
+        .await
+        .expect("spawn test mediator");
+    // A did:peer naming the mediator twice is longer than the test client's
+    // resolver takes by default.
+    let resolver = DIDCacheConfigBuilder::default()
+        .with_max_did_size_in_bytes(4_096)
+        .build();
+    let tdk = TDKConfig::builder()
+        .with_load_environment(false)
+        .with_did_resolver(DIDCacheClient::new(resolver).await.unwrap())
+        .build()
+        .unwrap();
+    env.tdk = Arc::new(TDKSharedState::new(tdk).await.unwrap());
+    env.atm = ATM::new(ATMConfig::builder().build().unwrap(), env.tdk.clone())
+        .await
+        .unwrap();
+    // Both transports, at the same mediator.
+    let mediator = env.mediator.did().to_string();
+    let service = |type_: &str, id: &str| PeerService {
+        type_: type_.to_string(),
+        endpoint: PeerServiceEndpoint::Uri(mediator.clone()),
+        id: Some(id.to_string()),
+    };
+    let keys = vec![
+        (PeerKeyRole::Verification, KeyType::Ed25519),
+        (PeerKeyRole::Encryption, KeyType::X25519),
+    ];
+    let services = vec![service("TSPTransport", "#tsp"), service("dm", "#didcomm")];
+    let (did, secrets) = DID::generate_did_peer_with_services(keys, Some(services)).unwrap();
+    env.tdk.secrets_resolver().insert_vec(&secrets).await;
+    env.mediator.register_local_did(&did).await.unwrap();
+    let profile = ATMProfile::new(&env.atm, Some("vta".into()), did.clone(), Some(mediator))
+        .await
+        .unwrap();
+    let vta = TestUser {
+        profile: env.atm.profile_add(&profile, false).await.unwrap(),
+        did,
+        alias: "vta".to_string(),
+        secrets,
+    };
+
+    let behaviour = Behaviour {
+        deaf_to_tsp: true,
+        ..Default::default()
+    };
+    let s = setup_with(env, vta, 16, "tsp,didcomm,rest", behaviour).await;
+    let did = "did:webvh:QmSilent:example.com";
+    s.rotate("first", did).await.expect("rotated over DIDComm");
+    assert_eq!(s.rotations(), 1);
+    assert!(s.behaviour.unheard.load(SeqCst) > 0, "TSP was not tried");
+    let seen = s.behaviour.over_tsp.lock().unwrap().clone();
+    assert!(seen.iter().all(|(_, tsp)| !tsp), "{seen:?}");
+    s.end().await;
+}
+
 /// With every transport allowed, a VTA that offers TSP is reached over TSP, for
 /// the startup fetch and for a rotation, and its URL is not contacted.
 #[cfg(feature = "tsp")]
@@ -444,8 +579,6 @@ async fn a_vta_that_offers_tsp_is_reached_over_tsp() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = secret_store::secrets_config_from_env().expect("no secret store configured");
     let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
-    // Twice, since a session left open by the first would take the second's
-    // socket.
     for _ in 0..2 {
         let profile = vta::startup_profile(&s.config, &cache)
             .await

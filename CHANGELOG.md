@@ -57,10 +57,15 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   signing keys its DID document asks for; `ok` otherwise.
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
-  fetch and to `registry/did/rotate`. With `rest` left out the VTA's REST API is
-  never called and no VTA URL is needed. An unknown name or a blank value stops
-  the registry at startup. `trust-registry setup --from` follows it too, and
-  writes it to `env_out`.
+  fetch and to `registry/did/rotate`. With `rest` left out the registry never
+  calls the VTA's REST API and needs no VTA URL. An unknown name, a blank value,
+  or `rest` alone without a VTA URL stops the registry at startup.
+  `trust-registry setup --from` follows it too, and writes it to `env_out`; for
+  its one exception see [VTA_SETUP.md](VTA_SETUP.md).
+- **The log says how the VTA was reached** (`vta` feature), at startup and for each
+  rotation, and which transport was passed over: a warning when that led to REST.
+  The standalone registry shows these lines whatever `RUST_LOG` is; their target
+  is `vta_transport`.
 
 - **The registry follows new versions of its own DID document without a
   restart** (`did:webvh` and `did:scid`): posture, signing keys among those held,
@@ -98,12 +103,17 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   rotation failed at a VTA without a public REST API. When a VTA's document names
   a TSP mediator that does not answer, a start takes up to about 10 seconds
   longer (15 without a VTA URL), then goes on over DIDComm.
-- **`registry/did/rotate` never rotates twice for one request.** Once the VTA has
-  been asked, no failure is retryable except its rate limit: a lost reply used to
-  be, and the retry rotated the keys again. It answers within 20 seconds; a
-  rotation still running then goes on, and the answer says so. A second rotation
-  is refused while one runs, and one whose caller has gone is not started. A
+- **`registry/did/rotate` no longer repeats a rotation whose reply was lost.** Once
+  the VTA has been asked, no failure is retryable except its rate limit: a lost
+  reply used to be, and the retry rotated the keys again. Only an answer the VTA
+  is certain to give before it changes anything is reported as a refusal; any
+  other failure, an internal error of the VTA included, says that the keys may
+  have been rotated. It answers within 20 seconds; a rotation still running then
+  goes on, and the answer says so. A registry process runs one rotation of its DID
+  at a time and refuses a second; one whose caller has gone is not started. A
   refused credential, or a VTA offering no allowed transport, is not retryable.
+  Rotations are remembered in memory: if the process dies between asking the VTA
+  and recording the answer, the same request sent again can rotate again.
 
 ### Fixed
 
@@ -111,9 +121,7 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`
   again. A DID that does not exist or is deactivated stays `proofInvalid`.
-- **The connection to the VTA is closed after a rotation, whatever its outcome**,
-  and after a startup fetch that fails or times out. A leftover mediator session
-  took the socket of the next one.
+- **The connection to the VTA is closed after a rotation, whatever its outcome.**
 - **A signed DIDComm message is accepted only when it is signed with one of the
   sender's authentication keys** (security, `affinidi-messaging-sdk` 0.59.4). Any other
   key in the sender's DID document, such as one meant only for `assertionMethod`, was
