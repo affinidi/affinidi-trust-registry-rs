@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use affinidi_messaging_test_mediator::{TestEnvironment, TestUser};
 use affinidi_tdk::dids::{DID, KeyType, PeerKeyRole};
-use affinidi_tdk::secrets_resolver::secrets::Secret;
 use affinidi_tdk::messaging::protocols::mediator::acls::AccessListModeType;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use serde_json::{Value, json};
 use support::{
     inbox_len, recognition_over_didcomm, recognition_over_tsp, relate_with_registry, sample_record,
@@ -74,8 +74,12 @@ struct Running {
 
 impl Setup {
     async fn new(tsp: bool) -> Self {
-        let old = TestEnvironment::spawn_with_direct_delivery().await.expect("the old mediator");
-        let new = TestEnvironment::spawn_with_direct_delivery().await.expect("the new mediator");
+        let old = TestEnvironment::spawn_with_direct_delivery()
+            .await
+            .expect("the old mediator");
+        let new = TestEnvironment::spawn_with_direct_delivery()
+            .await
+            .expect("the new mediator");
         // It names no mediator: one that reads in a did:peer that the registry
         // is at another mediator relays there. The host's document names one.
         let keys = vec![
@@ -212,7 +216,9 @@ async fn a_move_loses_no_message(tsp: bool) {
     let registry = s.start(&s.old).await;
     let reply = recognition_over_didcomm(&s.old, &s.at_old, &s.did).await;
     assert!(reply.recognized);
-    registry.until("on version 1", |r| version(r) == Some(1)).await;
+    registry
+        .until("on version 1", |r| version(r) == Some(1))
+        .await;
     assert!(registry.mediators().is_empty(), "one is not listed");
     registry.server.shutdown().await;
 
@@ -228,7 +234,9 @@ async fn a_move_loses_no_message(tsp: bool) {
     let moved = async {
         s.serves(2, &s.new);
         registry.own.refresh();
-        registry.until("on version 2", |r| version(r) == Some(2)).await;
+        registry
+            .until("on version 2", |r| version(r) == Some(2))
+            .await;
     };
     tokio::join!(moved, s.answers_at_both("while the document changes"));
     s.answers_at_both("after the document changed").await;
@@ -270,7 +278,11 @@ async fn a_move_loses_no_message(tsp: bool) {
         recognition_over_didcomm(&s.old, &s.at_old, &s.did),
     );
     sent.await.expect_err("nobody receives at the old one");
-    assert_eq!(inbox_len(&s.old, &s.did, &s.secrets).await, 1, "it waits there");
+    assert_eq!(
+        inbox_len(&s.old, &s.did, &s.secrets).await,
+        1,
+        "it waits there"
+    );
 
     registry.server.shutdown().await;
     s.old.shutdown().await.ok();
@@ -319,7 +331,9 @@ async fn tsp_is_answered_at_both_mediators_during_a_move() {
     s.serves(2, &s.new);
     registry.own.refresh();
     registry
-        .until("moved", |r| r.mediators()[0].1 == "current" && r.mediators()[1].1 == "leaving")
+        .until("moved", |r| {
+            r.mediators()[0].1 == "current" && r.mediators()[1].1 == "leaving"
+        })
         .await;
     both().await;
     registry.server.shutdown().await;
@@ -344,14 +358,18 @@ async fn a_mediator_that_is_down_does_not_end_the_old_connection() {
     s.new.mediator.shutdown();
     s.serves(2, &s.new);
     registry.own.refresh();
-    registry.until("at both", |r| r.mediators().len() == 2).await;
+    registry
+        .until("at both", |r| r.mediators().len() == 2)
+        .await;
     let reply = recognition_over_didcomm(&s.old, &s.at_old, &s.did).await;
     assert!(reply.recognized);
     registry.server.shutdown().await;
 
     end_the_hold(&s.state());
     let registry = s.start(&s.old).await;
-    registry.until("read again", |r| r.health()["didDocument"] == "ok").await;
+    registry
+        .until("read again", |r| r.health()["didDocument"] == "ok")
+        .await;
     let reply = recognition_over_didcomm(&s.old, &s.at_old, &s.did).await;
     assert!(reply.recognized);
     assert_eq!(registry.mediators().len(), 2);

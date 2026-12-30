@@ -200,7 +200,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// Append a version of `document` whose service is `service`.
-    async fn publish(log: &mut DIDWebVHState, document: &Value, service: &str, key: &Secret) -> Value {
+    async fn publish(
+        log: &mut DIDWebVHState,
+        document: &Value,
+        service: &str,
+        key: &Secret,
+    ) -> Value {
         let mut document = document.clone();
         document["service"] = json!([{
             "id": format!("{}#tsp", document["id"].as_str().unwrap()),
@@ -298,7 +303,9 @@ mod tests {
 
         *served.lock().unwrap() = two;
         assert!(
-            read_webvh(&did, None, HostPolicy::PublicOnly).await.is_err(),
+            read_webvh(&did, None, HostPolicy::PublicOnly)
+                .await
+                .is_err(),
             "a private host is refused"
         );
     }

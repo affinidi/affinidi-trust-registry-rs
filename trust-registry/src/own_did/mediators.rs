@@ -168,11 +168,7 @@ impl Mediators {
                 role,
             }
         };
-        let mut all: Vec<_> = self
-            .named
-            .iter()
-            .map(with(MediatorRole::Current))
-            .collect();
+        let mut all: Vec<_> = self.named.iter().map(with(MediatorRole::Current)).collect();
         if self.named.is_empty() {
             all.push(with(MediatorRole::Current)(&self.configured));
         } else if !self.superseded && !contains(&self.named, &self.configured) {

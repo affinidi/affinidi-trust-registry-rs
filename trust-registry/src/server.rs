@@ -440,9 +440,8 @@ async fn start_didcomm_server(
     };
     let result = match mediators {
         Some(mediators) => {
-            let listen = |mediator, health, stop, restart| {
-                listen(Some(mediator), health, stop, restart)
-            };
+            let listen =
+                |mediator, health, stop, restart| listen(Some(mediator), health, stop, restart);
             keep_mediators(mediators, listen, &health, &shutdown, restart).await
         }
         None => listen(None, health, shutdown, restart).await,
@@ -591,7 +590,10 @@ where
         }
         let permanent = matches!(&result, Err(e) if is_permanent(e));
         if let Err(e) = result {
-            error!(mediator, "the listener at one of the registry's mediators ended: {e}");
+            error!(
+                mediator,
+                "the listener at one of the registry's mediators ended: {e}"
+            );
         }
         if permanent {
             if let Some(listener) = running.get_mut(&mediator) {
@@ -963,9 +965,9 @@ pub async fn start() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::own_did::mediators::MediatorRole;
     use crate::capabilities::MemoryCapabilityStore;
     use crate::didcomm::listener::DidCommSource;
+    use crate::own_did::mediators::MediatorRole;
     use crate::storage::adapters::local_storage::LocalStorage;
 
     async fn registry(
@@ -1426,9 +1428,13 @@ mod tests {
         use MediatorRole::{Current, Leaving};
         let listeners = Arc::new(Listeners::default());
         let (mediators, wanted) = watch::channel(at(&[("a", Current)]));
-        let (health, shutdown) = (Arc::new(RegistryHealth::new(true)), CancellationToken::new());
+        let (health, shutdown) = (
+            Arc::new(RegistryHealth::new(true)),
+            CancellationToken::new(),
+        );
         let task = tokio::spawn({
-            let (listeners, health, shutdown) = (listeners.clone(), health.clone(), shutdown.clone());
+            let (listeners, health, shutdown) =
+                (listeners.clone(), health.clone(), shutdown.clone());
             async move {
                 let listen = |did, health, stop, _| listeners.clone().listen(did, health, stop);
                 keep_mediators(wanted, listen, &health, &shutdown, true).await
@@ -1437,9 +1443,14 @@ mod tests {
         let settle = |secs| tokio::time::sleep(Duration::from_secs(secs));
         settle(1).await;
         assert_eq!(listeners.log(), ["+a"]);
-        assert!(health.to_json().get("mediators").is_none(), "one is no news");
+        assert!(
+            health.to_json().get("mediators").is_none(),
+            "one is no news"
+        );
 
-        let leaving = Leaving { until: 1_800_000_000 };
+        let leaving = Leaving {
+            until: 1_800_000_000,
+        };
         mediators.send_replace(at(&[("b", Current), ("a", leaving)]));
         settle(1).await;
         assert_eq!(listeners.log(), ["+b"], "a goes on");
@@ -1473,9 +1484,13 @@ mod tests {
         let listeners = Arc::new(Listeners::default());
         let leaving = Leaving { until: 0 };
         let (mediators, wanted) = watch::channel(at(&[("b", Current), ("a", leaving)]));
-        let (health, shutdown) = (Arc::new(RegistryHealth::new(true)), CancellationToken::new());
+        let (health, shutdown) = (
+            Arc::new(RegistryHealth::new(true)),
+            CancellationToken::new(),
+        );
         let task = tokio::spawn({
-            let (listeners, health, shutdown) = (listeners.clone(), health.clone(), shutdown.clone());
+            let (listeners, health, shutdown) =
+                (listeners.clone(), health.clone(), shutdown.clone());
             async move {
                 let listen = |did, health, stop, _| listeners.clone().listen(did, health, stop);
                 keep_mediators(wanted, listen, &health, &shutdown, false).await

@@ -278,11 +278,8 @@ impl AdvertisedCheck {
     pub(crate) fn check(&mut self, document: Option<&Value>, health: &RegistryHealth) {
         let state = match document {
             Some(document) => {
-                let findings = findings_for(
-                    &advertised_in(document),
-                    &self.served,
-                    self.rest_public_url,
-                );
+                let findings =
+                    findings_for(&advertised_in(document), &self.served, self.rest_public_url);
                 if self.last == Some(summarise(&findings)) {
                     summarise(&findings)
                 } else {
