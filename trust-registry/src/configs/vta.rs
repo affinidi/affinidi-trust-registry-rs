@@ -59,8 +59,9 @@ use vta_sdk::client::{SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::DidSecretsBundle;
-use vta_sdk::integration::{FallbackReason, 
-    AllowedTransports, SecretCache, TransportPreference, VtaServiceConfig, startup_with_reason,
+use vta_sdk::integration::{
+    AllowedTransports, FallbackReason, SecretCache, TransportPreference, VtaServiceConfig,
+    startup_with_reason,
 };
 use vta_sdk::protocol::matching::Protocol;
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
