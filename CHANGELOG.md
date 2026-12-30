@@ -119,9 +119,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.
-- **Dependencies in the public API moved**: affinidi-tdk 0.61,
-  affinidi-messaging-sdk 0.59, trust-tasks-rs 0.48 and its bindings, vta-sdk
-  0.117, vti-secrets 0.66. A Trust Task's `proof` may now be a proof set: a
+- **Dependencies in the public API moved**: affinidi-tdk 0.62,
+  affinidi-messaging-sdk 0.60, trust-tasks-rs 0.48 and its bindings, vta-sdk
+  0.123, vti-secrets 0.72. A Trust Task's `proof` may now be a proof set: a
   write is accepted only when every member is by the issuer, has the
   `authentication` purpose, and verifies.
 - **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono
