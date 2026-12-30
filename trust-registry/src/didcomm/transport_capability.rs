@@ -268,6 +268,11 @@ impl AdvertisedCheck {
         }
     }
 
+    /// What this registry serves.
+    pub(crate) fn served(&self) -> &Transports {
+        &self.served
+    }
+
     /// `document` was read; `None` when it could not be, which says nothing
     /// new about one read before.
     pub(crate) fn check(&mut self, document: Option<&Value>, health: &RegistryHealth) {

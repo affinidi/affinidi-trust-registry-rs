@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
+use super::mediators::Mediators;
 use super::read::DocumentVersion;
 use crate::trust_tasks::scid_floors::write_atomically;
 
@@ -25,6 +26,9 @@ pub(super) struct Record {
     pub(super) did: String,
     /// The newest document whose version is proven.
     pub(super) newest: Option<Proven>,
+    /// The mediators in use, written with the document that moved them.
+    #[serde(default)]
+    pub(super) mediators: Mediators,
 }
 
 /// A document of a proven version.
@@ -45,6 +49,7 @@ impl Record {
         let empty = Self {
             did: did.to_string(),
             newest: None,
+            mediators: Mediators::default(),
         };
         let failed = |e: &dyn std::fmt::Display| {
             format!(
@@ -115,6 +120,7 @@ mod tests {
                 },
                 document: json!({ "id": DID }),
             }),
+            mediators: Mediators::default(),
         };
         record.save(&path).unwrap();
         assert_eq!(Record::load(&path, DID).unwrap(), record);

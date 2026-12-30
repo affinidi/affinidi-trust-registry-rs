@@ -5,6 +5,9 @@
 //! signing keys held, the document served at `/.well-known/did.json`, and the
 //! comparison of the transports it advertises with those served.
 //!
+//! For a registry with its own mediator connection, it also decides which
+//! mediators it receives at ([`mediators`]).
+//!
 //! # Which document counts
 //!
 //! - One whose version the DID method proves ([`read`]), and which continues the
@@ -38,6 +41,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+pub mod mediators;
 pub mod read;
 mod record;
 
@@ -46,6 +50,7 @@ use crate::didcomm::transport_capability::AdvertisedCheck;
 use crate::health::{DidDocumentState, RegistryHealth};
 use crate::trust_tasks::own_document::{key_agreement_methods, operational_methods};
 use crate::trust_tasks::reply::{OwnPosture, ReplySigner};
+use mediators::{MediatorInUse, named_in};
 use read::{DocumentSource, DocumentVersion, PublishedDocument, ReadError};
 use record::{Proven, Record};
 
@@ -106,6 +111,9 @@ pub(crate) struct Follower {
     advertised: AdvertisedCheck,
     record: Record,
     path: PathBuf,
+    /// Where the registry receives; `None` when a host connects it, or nothing
+    /// does.
+    mediators: Option<watch::Sender<Vec<MediatorInUse>>>,
     /// The record in memory is not in the file.
     unsaved: bool,
     state: Option<DidDocumentState>,
@@ -113,7 +121,8 @@ pub(crate) struct Follower {
 
 impl Follower {
     /// Start from the document last read, of the registry whose keys `signer`
-    /// chooses.
+    /// chooses. `connects`: the registry opens its mediator connection itself,
+    /// so the document and the configuration say which.
     ///
     /// # Errors
     /// The file that keeps it cannot be read.
@@ -122,6 +131,7 @@ impl Follower {
         signer: ReplySigner,
         source: Option<Arc<dyn DocumentSource>>,
         health: Arc<RegistryHealth>,
+        connects: bool,
     ) -> Result<Self, String> {
         let path = config.server_config.own_document_state_path();
         let record = Record::load(&path, signer.did())?;
@@ -137,9 +147,26 @@ impl Follower {
             advertised: AdvertisedCheck::new(&config.didcomm_config),
             record,
             path,
+            mediators: None,
             unsaved: false,
             state: None,
         };
+        let configured = &config.didcomm_config.mediator_did;
+        if connects && !configured.is_empty() {
+            let before = follower.record.mediators.clone();
+            follower.record.mediators.configure(configured, now());
+            // The document on record may have been read by a start that did not
+            // connect, or served other transports.
+            if let Some(newest) = &follower.record.newest {
+                let named = named_in(&newest.document, follower.advertised.served());
+                follower.record.mediators.name(named, now());
+            }
+            // So that the next start knows of a mediator configured before it.
+            if follower.record.mediators != before {
+                follower.save();
+            }
+            follower.mediators = Some(watch::Sender::new(follower.record.mediators.in_use()));
+        }
         if let Some(newest) = follower.record.newest.clone() {
             let document = parse(&newest.document)?;
             follower.signer.adopt(&document)?;
@@ -156,6 +183,12 @@ impl Follower {
 
     pub(crate) fn own_document(&self) -> OwnDocument {
         self.own.clone()
+    }
+
+    /// The mediators to receive at, now and as they change; `None` when the
+    /// registry opens no connection.
+    pub(crate) fn mediators(&self) -> Option<watch::Receiver<Vec<MediatorInUse>>> {
+        self.mediators.as_ref().map(watch::Sender::subscribe)
     }
 
     /// Read the document now, every [`REFRESH_INTERVAL`], and when asked to
@@ -185,12 +218,42 @@ impl Follower {
                     delay
                 }
             };
+            self.leave_mediators();
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = self.own.wake.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
             }
         }
+    }
+
+    /// Stop receiving at the mediators whose time is over.
+    fn leave_mediators(&mut self) {
+        if self.mediators.is_some()
+            && self
+                .record
+                .mediators
+                .expire(now(), self.health.receives_at_current())
+        {
+            self.save();
+            self.move_mediators();
+        }
+    }
+
+    /// Have the listeners follow the record.
+    fn move_mediators(&self) {
+        let Some(mediators) = &self.mediators else {
+            return;
+        };
+        let in_use = self.record.mediators.in_use();
+        mediators.send_if_modified(|current| {
+            let changed = *current != in_use;
+            if changed {
+                info!(mediators = ?in_use, "the mediators the registry receives at change");
+                *current = in_use;
+            }
+            changed
+        });
     }
 
     async fn read(&self) -> Result<PublishedDocument, ReadError> {
@@ -237,6 +300,11 @@ impl Follower {
                 self.adopt(&document)?;
                 self.advertised
                     .check(Some(&published.document), &self.health);
+                let named = named_in(&published.document, self.advertised.served());
+                if self.mediators.is_some() && self.record.mediators.still_named(&named, now()) {
+                    self.save();
+                    self.move_mediators();
+                }
                 // A did:key or did:peer is its own document: it cannot be old.
                 let fixed = ["did:key:", "did:peer:"]
                     .iter()
@@ -283,10 +351,15 @@ impl Follower {
         let new = before.as_ref() != Some(&proven.version);
         if new {
             self.record.newest = Some(proven.clone());
+            if self.mediators.is_some() {
+                let named = named_in(&proven.document, self.advertised.served());
+                self.record.mediators.name(named, now());
+            }
             self.save();
         }
         self.adopt(document)?;
         self.publish(&proven, document);
+        self.move_mediators();
         if new {
             info!(
                 did = self.signer.did(),
@@ -358,13 +431,16 @@ impl Follower {
             Ok(()) => self.unsaved = false,
             Err(e) => {
                 error!(
-                    "the registry's DID document could not be saved: {e}. The registry acts on \
-                     it, but a restart would accept an older one; trying again at the next read"
+                    "what the registry follows of its DID document could not be saved: {e}. The \
+                     registry acts on it, but a restart would accept an older document and not \
+                     know the mediators in use before; trying again at the next read"
                 );
                 self.unsaved = true;
             }
         }
-        self.health.set_did_document_unsaved(self.unsaved);
+        // Without a proven version there is no older document to keep out.
+        self.health
+            .set_did_document_unsaved(self.unsaved && self.record.newest.is_some());
     }
 
     /// Nothing changes. Said in the log when it begins, not each time.
@@ -420,6 +496,13 @@ impl Follower {
         self.health.set_did_document(state);
         self.state.replace(state) != Some(state)
     }
+}
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn parse(document: &Value) -> Result<Document, String> {

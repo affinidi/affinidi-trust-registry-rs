@@ -43,6 +43,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::own_did::mediators::{MediatorInUse, MediatorRole};
 use crate::storage::repository::{TrustRecordQuery, TrustRecordRepository};
 use crate::trust_tasks::ReplySigner;
 
@@ -112,16 +113,19 @@ impl WriteStatus {
 /// the background tasks, and read by the `/health` handler.
 pub struct RegistryHealth {
     writes: RwLock<WriteState>,
+    /// The registry's own mediator connections. Once there are any, `writes` is
+    /// the state of those the DID document names.
+    links: RwLock<Vec<MediatorLink>>,
     /// Whether the TSP relationship store is at its limit: `None` until a TSP
     /// listener reports it, then updated on every change, so it reads `false`
     /// again once room is made.
-    tsp_relationships_full: RwLock<Option<bool>>,
+    tsp_relationships_full: Arc<RwLock<Option<bool>>>,
     /// Messages the pickup listener deleted from the mediator after they kept
     /// failing to be handled.
-    given_up: AtomicU64,
+    given_up: Arc<AtomicU64>,
     /// Whether a pickup listener reports given-up messages here, which is
     /// when `givenUpMessages` is part of the body.
-    pickup_attached: AtomicBool,
+    pickup_attached: Arc<AtomicBool>,
     /// `Some(true)` while the proof verifier can only check `did:key` issuers.
     /// `None` when the host supplied its own verifier.
     verifier_did_key_only: RwLock<Option<bool>>,
@@ -141,6 +145,14 @@ impl std::fmt::Debug for RegistryHealth {
             .field("body", &self.to_json())
             .finish()
     }
+}
+
+/// One of the registry's own mediator connections.
+#[derive(Clone)]
+pub(crate) struct MediatorLink {
+    pub(crate) mediator: MediatorInUse,
+    /// Where its listener reports, made by [`RegistryHealth::link`].
+    pub(crate) health: Arc<RegistryHealth>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,15 +276,69 @@ impl RegistryHealth {
                 link_window: None,
                 created: Instant::now(),
             }),
-            tsp_relationships_full: RwLock::new(None),
-            given_up: AtomicU64::new(0),
-            pickup_attached: AtomicBool::new(false),
+            links: RwLock::default(),
+            tsp_relationships_full: Arc::default(),
+            given_up: Arc::default(),
+            pickup_attached: Arc::default(),
             verifier_did_key_only: RwLock::new(None),
             transports: RwLock::new(None),
             did_document: RwLock::default(),
             reply_signer: OnceLock::new(),
             storage: StorageProbe::default(),
         }
+    }
+
+    /// Where the listener of one mediator connection reports: its own write
+    /// state, and the counts that are the registry's.
+    pub(crate) fn link(&self) -> Self {
+        Self {
+            tsp_relationships_full: self.tsp_relationships_full.clone(),
+            given_up: self.given_up.clone(),
+            pickup_attached: self.pickup_attached.clone(),
+            ..Self::new(true)
+        }
+    }
+
+    /// The mediator connections there are now.
+    pub(crate) fn set_links(&self, links: Vec<MediatorLink>) {
+        *write(&self.links) = links;
+    }
+
+    /// Whether the registry is connected at a mediator its DID document names.
+    pub(crate) fn receives_at_current(&self) -> bool {
+        read(&self.links).iter().any(|link| {
+            link.mediator.role == MediatorRole::Current
+                && link.health.write_status() == WriteStatus::Ok
+        })
+    }
+
+    /// The mediators received at, for the body: only while there is more than
+    /// one, which is during a move.
+    fn mediators(&self) -> Option<serde_json::Value> {
+        let links = read(&self.links);
+        if links.len() < 2 {
+            return None;
+        }
+        let mediators = links.iter().map(|link| {
+            let (role, until) = match link.mediator.role {
+                MediatorRole::Current => ("current", None),
+                MediatorRole::Next => ("next", None),
+                MediatorRole::Leaving { until } => ("leaving", Some(until)),
+            };
+            let mut mediator = serde_json::json!({
+                "did": link.mediator.mediator,
+                "role": role,
+                "writes": link.health.write_status().as_str(),
+            });
+            if let Some(until) = until
+                .and_then(|until| affinidi_time::from_unix_seconds(until.try_into().ok()?))
+                .and_then(|until| affinidi_time::format_rfc3339_secs(until).ok())
+            {
+                mediator["until"] = until.into();
+            }
+            mediator
+        });
+        Some(mediators.collect())
     }
 
     /// Report whether `signer` can sign replies as the registry's DID document
@@ -414,6 +480,20 @@ impl RegistryHealth {
     /// long — or a listener that never connected — reported unavailable
     /// rather than at its last good value.
     fn effective_writes(&self) -> (WriteStatus, Option<String>) {
+        // The worst of the current mediators. One the registry leaves, or is
+        // to move to, being down costs no message sent as the document says.
+        let current = read(&self.links)
+            .iter()
+            .filter(|link| link.mediator.role == MediatorRole::Current)
+            .map(|link| link.health.effective_writes())
+            .max_by_key(|(status, _)| match status {
+                WriteStatus::Unavailable => 2,
+                WriteStatus::Ok => 0,
+                _ => 1,
+            });
+        if let Some(current) = current {
+            return current;
+        }
         let state = read(&self.writes).clone();
         if state.status == WriteStatus::Starting && state.created.elapsed() > MEDIATOR_STALE_AFTER {
             return (
@@ -558,6 +638,9 @@ impl RegistryHealth {
         }
         if let Some(transports) = transports {
             body["transports"] = transports.as_str().into();
+        }
+        if let Some(mediators) = self.mediators() {
+            body["mediators"] = mediators;
         }
         if let Some(state) = did_document.state {
             body["didDocument"] = state.as_str().into();

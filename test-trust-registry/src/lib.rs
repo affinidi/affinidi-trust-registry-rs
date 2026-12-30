@@ -263,6 +263,7 @@ impl TestTrustRegistryBuilder {
         let config = Arc::new(TrustRegistryConfig {
             server_config: ServerConfig {
                 listen_address: "127.0.0.1:0".to_string(),
+                own_document_state_path: Some(messaging_store.path().join("own-document.json")),
                 ..Default::default()
             },
             storage_config: StorageConfig::default(),

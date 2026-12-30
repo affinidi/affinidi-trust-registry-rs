@@ -402,6 +402,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `transports` | `ok`, `mismatch`, `unknown` | Whether the DID document peers resolve advertises a transport this registry does not serve (`mismatch`, degraded). Checked each time the document is read, at startup and every five minutes. `unknown` when none could be read yet; absent when the registry has no DID. |
 | `didDocument` | `ok`, `unverified`, `unreadable`, `refused`, `deactivated` | The last read of the registry's own published DID document. `unverified`: read, but its DID method (`did:web`, say) proves no version, so only the posture and the choice of signing key follow it. `unreadable`: the registry goes on with the last good one; degraded when that lasts over an hour. `refused` (degraded): the published document is older than one read before, or of another history, and the registry goes on with the last good one; the log gives the versions. `deactivated` (degraded): the DID is. Absent when the registry has no DID, and until the first read. |
 | `didDocumentKeys` | `ok`, `missing` | Whether the registry holds every key its followed DID document lists for signing and key agreement; the log names those it lacks. Degraded when one is for key agreement, since messages sealed to it cannot be opened. Absent until a document with a proven version was read. |
+| `mediators` | a list | Only while the registry receives at more than one mediator ([Moving to another mediator](#moving-to-another-mediator)): the `did` of each, its `role` (`current`, `next` or `leaving`), its own `writes`, and `until` for one it is leaving. `writes` at the top level is then that of the `current` ones. |
 | `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are loaded only at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
 | `tspRelationships` | `ok`, `full` | See `TR_TSP_MAX_RELATIONSHIPS`. |
 | `givenUpMessages` | number | Messages the DIDComm listener deleted from the mediator after they failed to be handled five times over at least ten minutes, since start. Present while the pickup listener runs. |
@@ -1596,7 +1597,7 @@ Read only when `ENABLE_DIDCOMM=true` (the default), except the three
 | `ENABLE_REST` | Serve TRQP over REST and advertise `TRQPRest` (needs `TR_PUBLIC_URL` to be advertised). `true` or `false`. | default: `true` |
 | `ENABLE_DIDCOMM` | Run the DIDComm listener and advertise `DIDCommMessaging`. `true` or `false`. | default: `true` |
 | `ENABLE_TSP` | Route multiplexed TSP frames and advertise `TSPTransport`. Requires `ENABLE_DIDCOMM=true` and a binary built with `--features tsp`. `true` or `false`. | default: `false` |
-| `MEDIATOR_DID` | DID of the DIDComm mediator the registry connects through. | **Required** when DIDComm is enabled |
+| `MEDIATOR_DID` | DID of the DIDComm mediator the registry connects through. After a change the registry also receives at the one before for 8 days ([Moving to another mediator](#moving-to-another-mediator)). | **Required** when DIDComm is enabled |
 | `PROFILE_CONFIG` | The registry's DID and private keys, as a [loader value](#profile-config-options). **_Sensitive information, do not share._** Not read when the identity comes from a VTA (`TR_VTA_CREDENTIAL`) or from a configured secret store that holds a profile bundle. | **Required** when DIDComm is enabled and neither of those supplies the identity |
 | `DID_DOCUMENT` | A [loader value](#profile-config-options) holding a DID document JSON to publish instead of the generated one. Must be a JSON object; anything else stops startup. | default: generated from the profile |
 | `TR_PUBLIC_URL` | Externally reachable base URL of the REST/TRQP surface (e.g. `https://registry.example.org`). When set, the generated DID document advertises a `TRQPRest` service entry so peers can discover the REST endpoint by resolving the registry's DID. Must be `https://` (loopback `http://` allowed for local dev). Unset ⇒ REST is still served, but not advertised. | default: unset |
@@ -1737,7 +1738,8 @@ exactly as before.
 The registry reads its own published DID document at startup and every five
 minutes, and acts on a new version without a restart: the posture, the choice
 among the signing keys it holds, the document it serves at
-`/.well-known/did.json`, and the check of the transports it advertises.
+`/.well-known/did.json`, the check of the transports it advertises, and the
+mediator it receives at.
 
 | Published document | What the registry does |
 | --- | --- |
@@ -1763,6 +1765,43 @@ instead would sign with keys that document's controller has taken out.
 Keys the document lists and the registry does not hold never sign. The log names
 them and `/health` reports `"didDocumentKeys": "missing"`. Restart the registry
 once its key store holds them.
+
+#### Moving to another mediator
+
+The registry can receive at its old and its new mediator at the same time, so no
+message is lost in a move:
+
+1. Register the registry's DID at the new mediator, if that one asks for it. Set
+   `MEDIATOR_DID` to the new mediator and restart. The registry now receives at
+   both. Until its DID document names the new one, `/health` lists that as `next`.
+2. When `/health` shows `"writes": "ok"` for the new mediator, publish the DID
+   document that names it. The registry follows within five minutes.
+3. The registry goes on receiving at the old mediator for 8 days: a sender may
+   keep the old document for 24 hours, and a mediator keeps a message for up to 7
+   days. Then it closes that connection, provided that it is connected at a
+   current mediator.
+4. After that, take the registry's DID off the old mediator if you want to.
+
+If the document is published first, the registry connects to the new mediator as
+soon as it has read it, and warns at each start until `MEDIATOR_DID` is set too.
+
+- A reply goes out over the mediator the request came in on.
+- Only a document of a proven version (`did:webvh`, `did:scid`) moves the
+  registry. With any other DID method `MEDIATOR_DID` alone does, and the old
+  mediator is kept for 8 days, and for as long as the document still names it. The
+  registry must have run with the old one on a release that keeps it (see
+  `TR_OWN_DOCUMENT_STATE`).
+- A document that names no mediator changes nothing.
+- At most four mediators are being left at a time. A fifth move closes the one
+  left first, and an error says so.
+- The mediators in use are kept in `TR_OWN_DOCUMENT_STATE`, so a restart during a
+  move goes on with it. If that file is lost, the registry receives at
+  `MEDIATOR_DID` and at the mediators of the document it reads next, and no longer
+  at one it was leaving.
+- To close the old connection earlier, stop the registry and delete that
+  mediator's entry under `mediators.leaving` in the file.
+- A host that connects the registry itself moves the connection itself. It can
+  watch the document with `TrustRegistry::own_document`.
 
 #### Cryptographic posture and signing keys
 

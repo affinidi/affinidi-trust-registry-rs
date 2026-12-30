@@ -66,7 +66,6 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   rotation, and which transport was passed over: a warning when that led to REST.
   The standalone registry shows these lines whatever `RUST_LOG` is; their target
   is `vta_transport`.
-
 - **The registry follows new versions of its own DID document without a
   restart** (`did:webvh` and `did:scid`): posture, signing keys among those held,
   `/.well-known/did.json` and the transport check. An older version, one of
@@ -79,9 +78,22 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   (`TrustRegistryBuilder::own_document_source`) and watch it
   (`TrustRegistry::own_document`). See
   [Following the DID document](README.md#following-the-did-document).
+- **The registry moves to another mediator without losing messages.** It receives
+  at the old and the new one at the same time, whether the move begins with
+  `MEDIATOR_DID` or with a new version of its `did:webvh` or `did:scid` document,
+  and closes the old connection 8 days after it left that mediator, once it is
+  connected at the new one. A restart meanwhile goes on with the move. `/health`
+  lists the `mediators` while there is more than one. See
+  [Moving to another mediator](README.md#moving-to-another-mediator).
 
 ### Changed
 
+- **Breaking:** `messaging::service::start_managed_delivery` and `build_messaging`
+  take the relationship store ready made, opened by the new
+  `messaging::service::SharedRelationships`, which also runs its maintenance:
+  connections at several mediators share it.
+- A changed `MEDIATOR_DID` no longer gives up the mediator before at once: the
+  registry receives there for 8 more days, if this release has run with it.
 - **Breaking:** `ServerConfig` has the field `own_document_state_path`;
   `transport_capability::CHECK_TIMEOUT` and `RECHECK_INTERVAL` are gone: the transport check runs on each document read,
   every five minutes.

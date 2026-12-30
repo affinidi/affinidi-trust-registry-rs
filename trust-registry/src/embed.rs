@@ -53,6 +53,7 @@
 
 use std::sync::Arc;
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -72,6 +73,7 @@ use crate::http::application_routes;
 use crate::http::query_auth::QueryGate;
 use crate::storage::repository::{TrustRecordAdminRepository, TrustRecordRepository};
 use crate::trust_tasks::{ReplySigner, TaskHandler};
+use crate::own_did::mediators::MediatorInUse;
 use crate::own_did::read::DocumentSource;
 use crate::own_did::{Follower, OwnDocument};
 use crate::{BoxError, SharedData, server::ServerHandle};
@@ -105,6 +107,8 @@ pub struct TrustRegistry {
     pub(crate) query_gate: Arc<QueryGate>,
     /// The registry's DID document as published. `None` without a DID.
     pub(crate) own_document: Option<OwnDocument>,
+    /// The mediators to receive at, for a registry that connects itself.
+    pub(crate) mediators: Option<watch::Receiver<Vec<MediatorInUse>>>,
 }
 
 impl TrustRegistry {
@@ -545,6 +549,10 @@ impl TrustRegistryBuilder {
     /// Defaults to resolving its DID over the network, from public hosts only.
     /// A host that publishes the DID itself passes its own, and calls
     /// [`OwnDocument::refresh`] after publishing.
+    ///
+    /// With a connection the host drives, the registry does not follow the
+    /// document to another mediator; the host does, told by
+    /// [`OwnDocument::subscribe`].
     pub fn own_document_source(mut self, source: Arc<dyn DocumentSource>) -> Self {
         self.own_document_source = Some(source);
         self
@@ -702,6 +710,8 @@ impl TrustRegistryBuilder {
                     signer,
                     self.own_document_source,
                     health.clone(),
+                    self.config.didcomm_config.is_enabled
+                        && matches!(didcomm_source, DidCommSource::Managed),
                 )
             })
             .transpose()
@@ -797,6 +807,7 @@ impl TrustRegistryBuilder {
 
         // Follows the published document from now on, in the background. A
         // registry with no signing key too: its document sets its posture.
+        let mediators = follower.as_ref().and_then(Follower::mediators);
         let own_document = follower.map(|follower| {
             let own_document = follower.own_document();
             follower.spawn(shutdown.clone());
@@ -831,6 +842,7 @@ impl TrustRegistryBuilder {
             query_tasks,
             query_gate,
             own_document,
+            mediators,
         })
     }
 }

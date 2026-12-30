@@ -61,7 +61,21 @@ fn start(
     keys: &[&Secret],
     minimum: Option<CryptoPosture>,
 ) -> Result<Registry, String> {
+    start_at(dir, did, keys, minimum, "")
+}
+
+/// As [`start`], connecting itself to the configured `mediator`, if any.
+fn start_at(
+    dir: &std::path::Path,
+    did: &str,
+    keys: &[&Secret],
+    minimum: Option<CryptoPosture>,
+    mediator: &str,
+) -> Result<Registry, String> {
     let mut config = TrustRegistryConfig::embedded(dir);
+    config.didcomm_config.mediator_did = mediator.to_string();
+    config.didcomm_config.is_enabled = !mediator.is_empty();
+    config.didcomm_config.transport_flags.didcomm = !mediator.is_empty();
     config.didcomm_config.profile_config.did = did.to_string();
     config.didcomm_config.profile_config.secrets = keys.iter().map(|k| (*k).clone()).collect();
     config.server_config.min_crypto_posture = minimum;
@@ -74,6 +88,7 @@ fn start(
             signer,
             Some(Arc::new(Script::default())),
             health.clone(),
+            config.didcomm_config.is_enabled,
         )?,
         health,
         _dir: None,
@@ -329,4 +344,125 @@ async fn the_document_is_read_again_and_when_asked() {
     assert_eq!(registry.health.to_json()["didDocument"], "unreadable");
     shutdown.cancel();
     task.await.unwrap();
+}
+
+const A: &str = "did:web:a.example";
+const B: &str = "did:web:b.example";
+
+fn at_mediator(number: u32, mediator: &str, key: &Secret) -> PublishedDocument {
+    let mut published = published(number, "x", &[key], None);
+    published.document["service"] = json!([{
+        "id": format!("{DID}#didcomm"),
+        "type": "DIDCommMessaging",
+        "serviceEndpoint": { "uri": mediator, "accept": ["didcomm/v2"] },
+    }]);
+    published
+}
+
+impl Registry {
+    /// The mediators received at.
+    fn receives_at(&self) -> Vec<String> {
+        let mediators = self.follower.mediators().expect("it connects");
+        let mediators = mediators.borrow();
+        mediators.iter().map(|m| m.mediator.clone()).collect()
+    }
+}
+
+/// A new document moves the registry, and an old one replayed, at any moment and
+/// after a restart, does not move it back.
+#[test]
+fn a_document_moves_the_registry_and_an_old_one_does_not_move_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(DID, "a", 1);
+    let start = |mediator| start_at(dir.path(), DID, &[&a], None, mediator).unwrap();
+    let mut registry = start(A);
+    assert_eq!(registry.receives_at(), [A], "before any document was read");
+    registry.take(at_mediator(1, A, &a)).unwrap();
+    assert_eq!(registry.receives_at(), [A]);
+
+    registry.take(at_mediator(2, B, &a)).unwrap();
+    assert_eq!(registry.receives_at(), [B, A]);
+    registry.take(at_mediator(1, A, &a)).unwrap_err();
+    assert_eq!(registry.receives_at(), [B, A]);
+    drop(registry);
+
+    // With the old setting, and the host down or serving the old document.
+    let mut registry = start(A);
+    assert_eq!(registry.receives_at(), [B, A]);
+    registry.take(at_mediator(1, A, &a)).unwrap_err();
+    assert_eq!(registry.receives_at(), [B, A]);
+}
+
+/// The process ends after the document that moves the registry is saved and
+/// before anything acts on it, or before it is saved: the next start receives at
+/// both, or at the old one until it reads the document again.
+#[test]
+fn a_crash_during_the_move_loses_neither_mediator() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(DID, "a", 1);
+    let start = || start_at(dir.path(), DID, &[&a], None, A).unwrap();
+    let mut registry = start();
+    registry.take(at_mediator(1, A, &a)).unwrap();
+    let before = std::fs::read(dir.path().join("own-document.json")).unwrap();
+    registry.take(at_mediator(2, B, &a)).unwrap();
+    drop(registry);
+    assert_eq!(start().receives_at(), [B, A], "saved in one write");
+
+    std::fs::write(dir.path().join("own-document.json"), before).unwrap();
+    let mut registry = start();
+    assert_eq!(registry.receives_at(), [A]);
+    registry.take(at_mediator(2, B, &a)).unwrap();
+    assert_eq!(registry.receives_at(), [B, A]);
+}
+
+/// The mediator left is let go of only when its time is over and the registry is
+/// connected at the new one.
+#[test]
+fn the_old_mediator_is_left_only_when_the_new_one_works() {
+    use crate::health::MediatorLink;
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(DID, "a", 1);
+    let mut registry = start_at(dir.path(), DID, &[&a], None, A).unwrap();
+    registry.take(at_mediator(1, A, &a)).unwrap();
+    registry.take(at_mediator(2, B, &a)).unwrap();
+    drop(registry);
+    // Its time is over.
+    let path = dir.path().join("own-document.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["mediators"]["leaving"][0]["until"] = json!(1);
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut registry = start_at(dir.path(), DID, &[&a], None, A).unwrap();
+    let link = Arc::new(registry.health.link());
+    let mediator = registry.follower.mediators().unwrap().borrow()[0].clone();
+    registry.health.set_links(vec![MediatorLink {
+        mediator,
+        health: link.clone(),
+    }]);
+    registry.follower.leave_mediators();
+    assert_eq!(registry.receives_at(), [B, A], "B is not connected yet");
+    link.record_mediator_ok();
+    registry.follower.leave_mediators();
+    assert_eq!(registry.receives_at(), [B]);
+    drop(registry);
+    let registry = start_at(dir.path(), DID, &[&a], None, A).unwrap();
+    assert_eq!(registry.receives_at(), [B], "and stays so");
+}
+
+/// A document of no proven version moves nothing.
+#[test]
+fn an_unproven_document_moves_no_mediator() {
+    let did = "did:web:registry.example";
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(did, "a", 1);
+    let mut registry = start_at(dir.path(), did, &[&a], None, A).unwrap();
+    let mut document = document_json(did, &[&a], None);
+    document["service"] = at_mediator(1, B, &a).document["service"].clone();
+    registry
+        .take(PublishedDocument {
+            document,
+            version: None,
+        })
+        .unwrap();
+    assert_eq!(registry.receives_at(), [A]);
 }
