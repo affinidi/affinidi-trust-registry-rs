@@ -59,8 +59,9 @@ pub struct RotateError {
     /// Whether the same request may be repeated: nothing was rotated, and what
     /// was in the way may pass.
     pub transient: bool,
-    /// The VTA was asked and its answer is not known: the keys may have been
-    /// rotated, or may yet be.
+    /// The keys may have been rotated, or may yet be: the VTA was asked and its
+    /// answer is not known, or it may still be asked for another request that
+    /// waits for the same rotation.
     pub outcome_unknown: bool,
 }
 
@@ -423,17 +424,32 @@ pub async fn rotate_did(
     {
         return outcome;
     }
+    Err(unanswered(waiting))
+}
+
+/// Stop waiting for a rotation that has no outcome yet, and say what is known.
+fn unanswered(waiting: Waiting) -> RotateError {
+    let rotation = waiting.0.clone();
     drop(waiting);
-    if !rotation.phase.asked() {
-        return Err(RotateError::transient(format!(
-            "the VTA was not reached within {} seconds, nothing was rotated",
-            ANSWER_WITHIN.as_secs()
-        )));
+    let within = ANSWER_WITHIN.as_secs();
+    match rotation.phase.0.load(Ordering::Acquire) {
+        // Given up for good: the VTA is not asked any more.
+        Phase::ABANDONED => RotateError::transient(format!(
+            "the VTA was not reached within {within} seconds, nothing was rotated"
+        )),
+        Phase::ASKED => {
+            RotateError::unknown(format!("it has not answered within {within} seconds"))
+        }
+        _ => RotateError {
+            reason: format!(
+                "the VTA was not reached within {within} seconds. The same request was sent \
+                 more than once and another one still waits, so the keys may yet be rotated: \
+                 check the DID's log before asking again"
+            ),
+            transient: false,
+            outcome_unknown: true,
+        },
     }
-    Err(RotateError::unknown(format!(
-        "it has not answered within {} seconds",
-        ANSWER_WITHIN.as_secs()
-    )))
 }
 
 /// The did:webvh DID of `did`'s log: `did` itself for a did:webvh, and for a
@@ -554,6 +570,36 @@ mod tests {
         }
         let e = not_reached(&VtaError::TspTransport("down".to_string()));
         assert!(e.transient, "{e}");
+    }
+
+    /// Of two requests waiting, the first to give up must not hear that nothing
+    /// was rotated: the rotation goes on for the other.
+    #[test]
+    fn nothing_was_rotated_is_said_only_once_the_rotation_is_given_up() {
+        let did = "did:webvh:QmTwoWaiting:example.com";
+        let (first, _) = Rotation::claim("a", did).expect("free");
+        let (second, _) = Rotation::claim("a", did).expect("known");
+        let rotation = second.0.clone();
+        let e = unanswered(first);
+        assert!(!e.transient && e.outcome_unknown, "{e}");
+        assert!(!e.reason.contains("was asked"), "{e}");
+        assert!(!rotation.cancel.is_cancelled());
+
+        let e = unanswered(second);
+        assert!(e.transient && !e.outcome_unknown, "{e}");
+        assert!(!rotation.phase.leave_for(Phase::ASKED), "it must not be sent");
+
+        // Asked for the other one: neither hears it.
+        let (first, _) = Rotation::claim("a", did).expect("free again");
+        let (second, _) = Rotation::claim("a", did).expect("known");
+        let rotation = second.0.clone();
+        let e = unanswered(first);
+        assert!(!e.transient && e.outcome_unknown, "{e}");
+        assert!(rotation.phase.leave_for(Phase::ASKED));
+        let e = unanswered(second);
+        assert!(!e.transient && e.outcome_unknown, "{e}");
+        assert!(e.reason.contains("was asked"), "{e}");
+        rotation.forget();
     }
 
     #[test]

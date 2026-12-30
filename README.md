@@ -1223,8 +1223,11 @@ still resolve, which for a `did:webvh` means its log is reachable over HTTPS
 wherever that DID is hosted: on the VTA itself, if it hosts its own DID.
 
 The log says which transport was used, at startup and for each rotation, and
-which was passed over, with a warning when that led to REST. These lines (target
-`vta_transport`) are shown whatever `RUST_LOG` is.
+which was passed over, with a warning when that led to REST. A registry that
+reaches its VTA only over REST gets that warning at each start, unless
+`TR_VTA_TRANSPORTS=rest` is set. When the registry starts on its kept keys, the
+log says whether the VTA refused it. These lines (target `vta_transport`) are
+shown whatever `RUST_LOG` is.
 
 A registry process runs one `registry/did/rotate` at a time and answers it within
 20 seconds. Two processes do not know of each other's.
