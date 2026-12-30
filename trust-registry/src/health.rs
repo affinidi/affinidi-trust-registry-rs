@@ -202,7 +202,8 @@ pub enum DidDocumentState {
     /// It was read, and is the one the registry acts on.
     Ok,
     /// It was read, but its DID method proves no version, so the registry
-    /// follows it only for its posture and the choice of its signing key.
+    /// follows it only for its posture and the choice of its signing key, and
+    /// compares the transports it advertises.
     Unverified,
     /// It could not be read. The registry goes on with the last good one.
     Unreadable,
@@ -707,7 +708,7 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
         ),
         _ if document.unsaved => Some(
             "what the registry follows of its DID document could not be saved, so a restart would \
-             accept an older one or no longer receive at a mediator it is leaving; see the \
+             accept an older one or no longer receive at a mediator used before; see the \
              registry's log",
         ),
         _ => None,

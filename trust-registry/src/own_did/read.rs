@@ -51,7 +51,8 @@ pub enum ReadError {
     Older { read: Option<u32>, newest: u32 },
     /// Its history does not contain the version already read.
     Forked { newest: String },
-    /// The DID is deactivated.
+    /// The DID is deactivated. Known for a did:webvh only; a deactivated did:scid
+    /// is [`Unavailable`](Self::Unavailable).
     Deactivated,
 }
 
@@ -161,7 +162,11 @@ impl DocumentSource for Network {
 
 /// What the resolver's error `e` for a did:scid means, when it is a refusal and
 /// not a failure. The resolver has one kind of error for both, so its words tell
-/// them apart; the tests hold them to the resolver in use.
+/// them apart; the tests hold them to the resolver in use. Words it does not know
+/// are a failed read, whatever they are about.
+///
+/// A deactivated did:scid is not among them: the resolver says no more of it than
+/// of a log that does not verify.
 fn scid_refusal(e: &str, newest: &DocumentVersion) -> Option<ReadError> {
     if e.contains("the log is behind the version already verified for this SCID") {
         Some(ReadError::Older {
@@ -172,8 +177,6 @@ fn scid_refusal(e: &str, newest: &DocumentVersion) -> Option<ReadError> {
         Some(ReadError::Forked {
             newest: newest.id.clone(),
         })
-    } else if e.contains("is deactivated") {
-        Some(ReadError::Deactivated)
     } else {
         None
     }
@@ -276,6 +279,7 @@ mod tests {
         one: String,
         two: String,
         forked: String,
+        deactivated: String,
     }
 
     async fn host() -> Hosted {
@@ -294,9 +298,12 @@ mod tests {
         let one = jsonl(&log);
         publish(&mut log, &first, "did:web:b.example", &key).await;
         let two = jsonl(&log);
+        let one_entry = log.log_entries()[0].clone();
+        log.deactivate(&key).await.unwrap();
+        let deactivated = jsonl(&log);
         // Another continuation of version 1 by the same key, and longer.
         let mut fork = DIDWebVHState::default();
-        fork.log_entries_mut().push(log.log_entries()[0].clone());
+        fork.log_entries_mut().push(one_entry);
         let other = publish(&mut fork, &first, "did:web:x.example", &key).await;
         publish(&mut fork, &other, "did:web:y.example", &key).await;
         let forked = jsonl(&fork);
@@ -315,6 +322,7 @@ mod tests {
             one,
             two,
             forked,
+            deactivated,
         }
     }
 
@@ -327,6 +335,7 @@ mod tests {
             one,
             two,
             forked,
+            deactivated,
         } = host().await;
         let read = |newest: Option<DocumentVersion>| {
             let did = did.clone();
@@ -356,6 +365,12 @@ mod tests {
             Err(ReadError::Forked {
                 newest: newest.id.clone()
             })
+        );
+
+        *served.lock().unwrap() = deactivated;
+        assert_eq!(
+            read(Some(newest.clone())).await,
+            Err(ReadError::Deactivated)
         );
 
         *served.lock().unwrap() = two.replace("b.example", "z.example");
@@ -414,11 +429,34 @@ mod tests {
                 newest: newest.id.clone()
             })
         );
+        *hosted.served.lock().unwrap() = hosted.deactivated;
+        assert!(matches!(
+            read(Some(newest.clone())).await,
+            Err(ReadError::Unavailable(_))
+        ));
         *hosted.served.lock().unwrap() = String::new();
         assert!(matches!(
             read(Some(newest)).await,
             Err(ReadError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn words_of_the_resolver_that_are_not_known_are_a_failed_read() {
+        let newest = DocumentVersion {
+            number: 2,
+            id: "2-b".to_string(),
+        };
+        for unknown in [
+            "",
+            "refused",
+            "the log was revoked",
+            "did:scid:vh:1:QmA is deactivated",
+            "it forks",
+            "the log is behind",
+        ] {
+            assert_eq!(scid_refusal(unknown, &newest), None, "{unknown}");
+        }
     }
 
     #[tokio::test]

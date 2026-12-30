@@ -16,7 +16,9 @@
 //!   so an older one is refused after a restart too.
 //! - One of a method that proves no version (`did:web`, say) chooses among the
 //!   signing keys held and sets the posture, never below the operator's minimum,
-//!   as before; its peers verify against it too. It changes nothing else.
+//!   as before; its peers verify against it too. The transports it advertises
+//!   are compared as well, and a mediator it still names is not left yet. It
+//!   changes nothing else.
 //! - An older one, one of another history, and one that cannot be read change
 //!   nothing: the registry goes on with the last good one, and says so in its
 //!   log and on `/health`.
@@ -207,6 +209,8 @@ impl Follower {
     async fn run(mut self, shutdown: CancellationToken) {
         let mut retry = RETRY_INITIAL;
         let mut save_retry = RETRY_INITIAL;
+        // Kept over the reads, so that none of them puts it off.
+        let mut next_save = None;
         loop {
             let read = tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -231,14 +235,18 @@ impl Follower {
             loop {
                 if !self.unsaved {
                     save_retry = RETRY_INITIAL;
+                    next_save = None;
                 }
+                let save_at =
+                    *next_save.get_or_insert_with(|| tokio::time::Instant::now() + save_retry);
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = self.own.wake.notified() => break,
                     _ = tokio::time::sleep_until(next_read) => break,
-                    _ = tokio::time::sleep(save_retry), if self.unsaved => {
+                    _ = tokio::time::sleep_until(save_at), if self.unsaved => {
                         self.save();
                         save_retry = (save_retry * 2).min(REFRESH_INTERVAL);
+                        next_save = None;
                     }
                 }
             }
@@ -253,7 +261,7 @@ impl Follower {
         }
         let (working, connected) = self.health.connections();
         let mediators = &mut self.record.mediators;
-        let noted = mediators.connected(&connected);
+        let noted = mediators.connected(&connected, &working);
         let expired = mediators.expire(now(), self.health.receives_at_current());
         let limited = mediators.limit(&working);
         if noted || expired || limited {
@@ -375,7 +383,7 @@ impl Follower {
                 let named = named_in(&proven.document, self.advertised.served());
                 let (working, connected) = self.health.connections();
                 let mediators = &mut self.record.mediators;
-                mediators.connected(&connected);
+                mediators.connected(&connected, &working);
                 mediators.name(named, now());
                 mediators.limit(&working);
             }
@@ -496,9 +504,9 @@ impl Follower {
                 self.unsaved = true;
             }
         }
-        // Without a proven version there is no older document to keep out, and
-        // while no mediator is being left none is forgotten.
-        let matters = self.record.newest.is_some() || self.record.mediators.is_leaving();
+        // Without a proven version there is no older document to keep out. The
+        // next start leaves the mediator configured now only if it knows of it.
+        let matters = self.record.newest.is_some() || self.record.mediators.is_configured();
         self.health
             .set_did_document_unsaved(self.unsaved && matters);
     }

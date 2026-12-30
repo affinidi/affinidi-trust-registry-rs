@@ -400,7 +400,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `storage` | `ok`, `unavailable` | A lookup against the record store, made at most every five seconds when `/health` is asked. `unavailable` is degraded. |
 | `verifier` | `ok`, `didKeyOnly` | `didKeyOnly` (degraded) while the DID resolver cannot be built: only `did:key` write proofs can be checked, other writes are answered `unavailable` (retryable), and the resolver is rebuilt in the background. |
 | `transports` | `ok`, `mismatch`, `unknown` | Whether the DID document peers resolve advertises a transport this registry does not serve (`mismatch`, degraded). Checked each time the document is read, at startup and every five minutes. `unknown` when none could be read yet; absent when the registry has no DID. |
-| `didDocument` | `ok`, `unverified`, `unreadable`, `refused`, `deactivated` | The last read of the registry's own published DID document. `unverified`: read, but its DID method (`did:web`, say) proves no version, so only the posture and the choice of signing key follow it. `unreadable`: the registry goes on with the last good one; degraded when that lasts over an hour. `refused` (degraded): the published document is older than one read before, or of another history, and the registry goes on with the last good one; the log gives the versions. `deactivated` (degraded): the DID is. Absent when the registry has no DID, and until the first read. |
+| `didDocument` | `ok`, `unverified`, `unreadable`, `refused`, `deactivated` | The last read of the registry's own published DID document. `unverified`: read, but its DID method (`did:web`, say) proves no version, so only the posture and the choice of signing key follow it, and the transports it advertises are checked. `unreadable`: the registry goes on with the last good one; degraded when that lasts over an hour. `refused` (degraded): the published document is older than one read before, or of another history, and the registry goes on with the last good one; the log gives the versions. `deactivated` (degraded): the DID is, for a `did:webvh`; a deactivated `did:scid` is `unreadable`. Absent when the registry has no DID, and until the first read. |
 | `didDocumentKeys` | `ok`, `missing` | Whether the registry holds every key its followed DID document lists for signing and key agreement; the log names those it lacks. Degraded when one is for key agreement, since messages sealed to it cannot be opened. Absent until a document with a proven version was read. |
 | `mediators` | a list | Only while the registry receives at more than one mediator ([Moving to another mediator](#moving-to-another-mediator)): the `did` of each, its `role` (`current`, `next` or `leaving`), its own `writes`, and `until` for one it is leaving. `writes` at the top level is then that of the `current` ones. |
 | `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are loaded only at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
@@ -1749,9 +1749,9 @@ mediator it receives at.
 | A later version of a `did:webvh` or `did:scid` DID, whose history verifies and contains the version read before | follows it |
 | An older version, or one of another history | refuses it, goes on with the last good one, logs an error with `security_alert`, and `/health` is `degraded` |
 | It cannot be read, or its history does not verify | goes on with the last good one, tries again after a second and then ever less often, up to five minutes; `/health` is `degraded` after an hour |
-| The DID is deactivated | goes on with the last good one; `/health` is `degraded` |
-| It cannot be read after one was refused, or after the DID was deactivated | `/health` stays `degraded` until a good document is read |
-| Any other DID method: it proves no version | follows its posture and its choice among the held signing keys, and nothing else |
+| The DID is deactivated | goes on with the last good one; a `did:webvh` makes `/health` `degraded`, a `did:scid` counts as a document that cannot be read |
+| It cannot be read after one was refused, or after a `did:webvh` was deactivated | `/health` stays `degraded` until a good document is read |
+| Any other DID method: it proves no version | follows its posture and its choice among the held signing keys, and checks the transports it advertises. The mediator, the document it serves and the check for missing keys do not follow it |
 
 The newest version is written to `TR_OWN_DOCUMENT_STATE` before anything acts on
 it, so after a crash or a restart the registry starts on it, also while the DID's
@@ -1819,10 +1819,14 @@ also warns at each start while the document names another mediator than
 - A document that names no mediator changes nothing.
 - At most four mediators are being left at a time. A fifth move closes one before
   its time, and an error says so: first one the registry was never connected at,
-  then one it is not connected at now, never the last that works.
+  then one it is not connected at now, never the last that works. While it is
+  connected nowhere it keeps up to 16, among them always `MEDIATOR_DID` and the one
+  that worked last.
 - With `ENABLE_REST=false` the process ends when the listeners at all its mediators
   have failed since one of them last worked. While one works, the others are tried
-  again.
+  again. A start while no mediator can be reached ends the process too, so have the
+  supervisor start it again until one is back. systemd gives up after a few quick
+  starts by default: set `RestartSec=10` and `StartLimitIntervalSec=0`.
 - Name a mediator by the same DID in `MEDIATOR_DID` and in the document. The registry
   takes two DIDs of one mediator (its `did:web` and its `did:webvh`, say) for two
   mediators and opens two connections, and a mediator that allows one connection for

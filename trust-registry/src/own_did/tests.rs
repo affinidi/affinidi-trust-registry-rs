@@ -25,6 +25,40 @@ impl DocumentSource for Script {
     }
 }
 
+/// What this thread logs, from a warning up.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Record until the guards are dropped. The second subscriber: with one,
+    /// tracing asks the thread that first reaches a log line whether to keep it,
+    /// and another test's thread says no for all.
+    fn start(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        (second, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn lines(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
 fn gone() -> Result<PublishedDocument, ReadError> {
     Err(ReadError::Unavailable("unreachable".to_string()))
 }
@@ -254,6 +288,34 @@ async fn a_document_that_cannot_be_saved_is_followed_and_saved_later() {
     assert_eq!(registry.number(), Some(2));
 }
 
+/// Reads that come more often than the next attempt to save do not put it off.
+#[tokio::test(start_paused = true)]
+async fn reads_do_not_put_off_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(DID, "a", 1);
+    let mut registry = start(dir.path(), DID, &[&a], None).unwrap();
+    let blocked = dir.path().join("file");
+    std::fs::write(&blocked, "").unwrap();
+    registry.follower.path = blocked.join("own.json");
+    let source = Arc::new(Script::default());
+    let document = Ok(published(2, "x", &[&a], None));
+    source.0.lock().unwrap().push_back(document);
+    registry.follower.source = source;
+    let own = registry.follower.own_document();
+    let shutdown = CancellationToken::new();
+    let task = registry.follower.spawn(shutdown.clone());
+    tokio::time::sleep(RETRY_INITIAL / 2).await;
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    for _ in 0..6 {
+        own.refresh();
+        tokio::time::sleep(RETRY_INITIAL / 2).await;
+    }
+    assert!(blocked.join("own.json").exists());
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
 /// The same for a move by `MEDIATOR_DID` of a registry whose DID proves no
 /// version: a restart would no longer receive at the mediator before.
 #[test]
@@ -277,6 +339,25 @@ fn a_move_that_cannot_be_saved_is_on_health_without_a_proven_document() {
     assert_eq!(registry.health.to_json()["status"], "degraded");
 }
 
+/// Nor is the first mediator known to the next start when it cannot be saved,
+/// though none is being left yet.
+#[test]
+fn a_first_mediator_that_cannot_be_saved_is_on_health() {
+    let did = "did:web:registry.example";
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(did, "a", 1);
+    let mut registry = start_at(dir.path(), did, &[&a], None, A).unwrap();
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    registry.follower.path = dir.path().join("file").join("own.json");
+    registry.follower.save();
+    let document = PublishedDocument {
+        document: document_json(did, &[&a], None),
+        version: None,
+    };
+    registry.take(document).unwrap();
+    assert_eq!(registry.health.to_json()["status"], "degraded");
+}
+
 /// A document of no proven version that lists a key again it had left out may be
 /// an old one: noticed, for a key the registry holds.
 #[test]
@@ -285,6 +366,8 @@ fn a_signing_key_that_comes_back_without_a_proven_version_is_noticed() {
     let (a, b) = (ed25519(did, "a", 1), ed25519(did, "b", 2));
     let dir = tempfile::tempdir().unwrap();
     let mut registry = start(dir.path(), did, &[&a, &b], None).unwrap();
+    let log = Log::default();
+    let _logging = log.start();
     let mut take = |keys: &[&Secret]| {
         registry
             .take(PublishedDocument {
@@ -297,7 +380,14 @@ fn a_signing_key_that_comes_back_without_a_proven_version_is_noticed() {
     assert_eq!(take(&[&a]), HashMap::from([(a.id.clone(), true)]));
     assert!(take(&[&b, &a])[&b.id], "a new key is no news");
     assert!(!take(&[&b])[&a.id], "it has left");
+    assert_eq!(log.lines(), "", "nothing to warn of so far");
     assert!(take(&[&a, &b])[&a.id], "and is back");
+    let warned = log.lines();
+    assert!(warned.contains("lists a signing key again"), "{warned}");
+    assert!(warned.contains("security_alert=true") && warned.contains(&a.id));
+    assert!(!warned.contains(&b.id), "{warned}");
+    take(&[&a, &b]);
+    assert_eq!(log.lines(), warned, "said once");
 }
 
 /// The operator's minimum holds against every document read while running. One

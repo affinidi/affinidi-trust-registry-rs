@@ -529,6 +529,16 @@ where
     // The sender goes away with the follower, which ends only at shutdown.
     let mut changing = true;
     let result = loop {
+        // Since it was started, not at this moment: one that is reconnecting has
+        // not failed. Before any is taken out: what ended while that one worked
+        // may still come back.
+        let works = running
+            .values()
+            .any(|l| !l.failed && l.health.worked_since(l.started));
+        if works {
+            // One that cannot work has ended for good.
+            ended_at.retain(|did| running.get(did).is_some_and(|l| l.failed));
+        }
         let in_use = mediators.borrow_and_update().clone();
         running.retain(|mediator, listener| {
             if in_use.iter().any(|m| m.mediator == *mediator) {
@@ -609,15 +619,10 @@ where
             );
         }
         last_end = result;
-        let works = running.iter().any(|(did, listener)| {
-            if *did == mediator {
-                listener.health.worked_since(listener.started)
-            } else {
-                !listener.failed && listener.health.write_status() == crate::health::WriteStatus::Ok
-            }
-        });
-        if works {
-            // One that cannot work has ended for good.
+        let worked = running
+            .get(&mediator)
+            .is_some_and(|l| l.health.worked_since(l.started));
+        if worked {
             ended_at.retain(|did| running.get(did).is_some_and(|l| l.failed));
         }
         ended_at.insert(mediator.clone());
@@ -1578,6 +1583,78 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(150), task).await;
         ended.expect("ended").unwrap().expect_err("nothing works");
         assert_eq!(health.to_json()["writes"], "unavailable");
+    }
+
+    /// One that worked since it was started and is reconnecting when another ends
+    /// has not failed, whatever became of its earlier starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_mediator_that_is_reconnecting_keeps_the_service() {
+        use MediatorRole::{Current, Next};
+        let (_mediators, wanted) = watch::channel(at(&[("a", Current), ("b", Next)]));
+        let (health, shutdown) = (
+            Arc::new(RegistryHealth::new(true)),
+            CancellationToken::new(),
+        );
+        let task = tokio::spawn(async move {
+            let starts = std::sync::atomic::AtomicUsize::new(0);
+            let listen = |did: String, health: Arc<RegistryHealth>, stop: CancellationToken, _| {
+                let first =
+                    did == "a" && starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                async move {
+                    if did == "b" {
+                        tokio::time::sleep(Duration::from_secs(40)).await;
+                    } else if !first {
+                        health.record_mediator_ok();
+                        health.mark_writes_unavailable("reconnecting");
+                        stop.cancelled().await;
+                    }
+                    Err::<(), BoxError>("down".into())
+                }
+            };
+            keep_mediators(wanted, listen, &health, &shutdown, false).await
+        });
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!task.is_finished(), "a has not ended");
+        task.abort();
+    }
+
+    /// A listener that failed once and works since is not one that has ended, when
+    /// the mediator the registry leaves is taken out days later.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_failure_does_not_end_the_service_when_a_mediator_is_taken_out() {
+        use MediatorRole::{Current, Leaving};
+        let (mediators, wanted) =
+            watch::channel(at(&[("a", Leaving { until: 1 }), ("b", Current)]));
+        let (health, shutdown) = (
+            Arc::new(RegistryHealth::new(true)),
+            CancellationToken::new(),
+        );
+        let task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let starts = std::sync::atomic::AtomicUsize::new(0);
+                let listen =
+                    |did: String, health: Arc<RegistryHealth>, stop: CancellationToken, _| {
+                        let fails = did == "b"
+                            && starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                        async move {
+                            if fails {
+                                return Err::<(), BoxError>("down".into());
+                            }
+                            health.record_mediator_ok();
+                            stop.cancelled().await;
+                            Ok(())
+                        }
+                    };
+                keep_mediators(wanted, listen, &health, &shutdown, false).await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(8 * 86_400)).await;
+        mediators.send_replace(at(&[("b", Current)]));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!task.is_finished(), "b works");
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
     }
 
     /// Without REST the listener is the service, and its end the process's.
