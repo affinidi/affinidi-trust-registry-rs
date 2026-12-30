@@ -34,7 +34,12 @@ TR operator can open it. Private keys never cross the wire.
 
 ## Prerequisites
 
-- A running VTA service reachable over HTTPS.
+- A running VTA service. The registry reaches it over TSP or DIDComm through a
+  mediator, or over HTTPS; `pnm` with `--url` or `VTA_URL` needs HTTPS. With
+  the VTA's REST API not public, use the [headless setup](#headless-setup-automated)
+  and see [`TR_VTA_TRANSPORTS`](#step-5--set-the-environment-env).
+- The VTA's DID resolvable from the registry. For a `did:webvh` that is its log,
+  over HTTPS, at the host its DID names.
 - The `pnm` CLI installed (`~/.cargo/bin/pnm`), for the `pnm` path.
 - A WebVH DID-hosting server the VTA can create the registry's `did:webvh` on.
 - The Trust Registry built **with the `vta` feature**. It is not in the default
@@ -337,8 +342,9 @@ why the output is piped through `base64 -d`. That file is **`TR_VTA_CREDENTIAL`*
 in the same `{did, privateKeyMultibase, vtaDid, vtaUrl}` shape that Step 3
 produces.
 
-`vtaUrl` is filled in only when the VTA config sets `public_url`. If the file has
-no `vtaUrl`, set **`TR_VTA_URL`** in the registry's `.env`.
+`vtaUrl` is filled in only when the VTA config sets `public_url`. The registry
+needs a URL only to reach the VTA over REST: if the file has no `vtaUrl` and the
+VTA has no mediator, set **`TR_VTA_URL`** in the registry's `.env`.
 
 ### A4 — Restart the VTA, then continue with Part B
 
@@ -376,6 +382,7 @@ MEDIATOR_DID=did:web:mediator.example
 TR_VTA_CREDENTIAL=file:///etc/trust-registry/vta-credential.json
 TR_VTA_CONTEXT_ID=trust-registry    # the --id slug from Step 2
 # TR_VTA_URL=https://vta.example.com  # optional; overrides vtaUrl in the credential
+# TR_VTA_TRANSPORTS=tsp,didcomm       # optional; never use the VTA's REST API
 # TR_ALIAS=Trust Registry             # optional; default "Trust Registry"
 
 # --- offline cache (see Step 6; without one, startup warns) ---
@@ -388,6 +395,23 @@ TR_VTA_CONTEXT_ID=trust-registry    # the --id slug from Step 2
 LISTEN_ADDRESS=0.0.0.0:3232
 RUST_LOG=info
 ```
+
+`TR_VTA_TRANSPORTS` lists the transports the registry may use to reach the VTA,
+at startup and for `registry/did/rotate`: any of `tsp`, `didcomm` and `rest`, all
+three when unset. They are tried in that order whatever the order of the list. The
+mediator comes from the VTA's DID document, so there is no setting for it. Without
+`rest` the registry never calls the VTA's REST API, and its URL need not be set; resolving
+the VTA's DID may still contact its host, if it hosts its own DID. A blank value is
+refused: unset the variable to allow all three.
+
+`trust-registry setup --from` follows `TR_VTA_TRANSPORTS` too, when it is set in
+its environment: it provisions over those transports only, refuses a
+`provision_transport` that is not among them, leaves the VTA's URL out of the
+credential when `rest` is not, and writes the variable to `env_out`.
+
+One exception, for setup only: the VTA's DID document is read twice, once to choose
+the transport and once to connect. If a mediator is taken out of the document
+between the two, setup can still go over REST.
 
 `TR_VTA_CREDENTIAL` goes through the URI loader, so instead of `file://` you can
 use `aws_secrets://<name>`, `aws_parameter_store://<name>`, or inline the JSON as
@@ -464,8 +488,8 @@ refused with `permissionDenied`.
 | Native, offline: admin credential | `vta create-did-key --context <ctx> --admin \| base64 -d > <path>` |
 
 **Mapping to TR config:** `--id` slug → `TR_VTA_CONTEXT_ID` · recovered bundle
-JSON → `TR_VTA_CREDENTIAL` · `vtaUrl` in the bundle (or `TR_VTA_URL`) → the VTA
-endpoint.
+JSON → `TR_VTA_CREDENTIAL` · `vtaUrl` in the bundle (or `TR_VTA_URL`) → the VTA's
+REST endpoint, unused when `TR_VTA_TRANSPORTS` leaves out `rest`.
 
 ## Related docs
 

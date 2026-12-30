@@ -101,7 +101,12 @@ affinidi-messaging-core = { workspace = true, optional = true }
 # sources.
 vti-secrets = { workspace = true, default-features = false, optional = true }
 fjall = { workspace = true, optional = true }
-vta-sdk = { workspace = true, optional = true, features = ["integration"] }
+# `tsp` is on here, so a `vta` build reaches its VTA over TSP first whether or
+# not it serves TSP itself. Not as `vta-sdk?/tsp` under this crate's `tsp`
+# feature: Cargo records an optional dependency that a weak feature names in the
+# consumer's lockfile even when nothing enables it, which would put a registry
+# copy of `vta-sdk` in the lockfile of a VTC embedding us.
+vta-sdk = { workspace = true, optional = true, features = ["integration", "tsp"] }
 url = "2.5.8"
 # `setup-trust-registry` (gated by `dev-tools`) and `trust-registry setup`
 # (gated by `vta`).

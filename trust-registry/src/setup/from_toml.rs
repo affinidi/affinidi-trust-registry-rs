@@ -20,11 +20,15 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use vta_sdk::credentials::CredentialBundle;
+use vta_sdk::integration::AllowedTransports;
+use vta_sdk::protocol::matching;
 use vta_sdk::provision_client::diagnostics::Protocol;
 use vta_sdk::provision_client::{
-    EphemeralSetupKey, ProvisionAsk, ProvisionResultV2, VtaEvent, VtaIntent, VtaReply,
-    run_connection_test, run_provision_flight,
+    AttemptResultKind, EphemeralSetupKey, ProvisionAsk, ProvisionResultV2, ResolvedVta, VtaEvent,
+    VtaIntent, VtaReply, resolve_vta, run_connection_test, run_provision_flight,
 };
+
+use crate::configs::vta::transports_from_env;
 
 use super::{DEFAULT_CONTEXT, TEMPLATE_NAME, TrustRegistryMessages};
 use crate::didcomm::did_document::{
@@ -113,6 +117,14 @@ impl ProvisionTransport {
             Self::Rest => Protocol::Rest,
             Self::Didcomm => Protocol::DidComm,
             Self::Tsp => Protocol::Tsp,
+        }
+    }
+
+    fn matching(self) -> matching::Protocol {
+        match self {
+            Self::Rest => matching::Protocol::Rest,
+            Self::Didcomm => matching::Protocol::Didcomm,
+            Self::Tsp => matching::Protocol::Tsp,
         }
     }
 }
@@ -263,7 +275,7 @@ impl SetupFile {
     }
 
     /// The environment the registry needs to run as what was provisioned.
-    fn env_lines(&self, credential_path: &Path) -> Vec<String> {
+    fn env_lines(&self, credential_path: &Path, allowed: Option<AllowedTransports>) -> Vec<String> {
         let flags = self.flags();
         let mut lines = vec![
             format!("TR_VTA_CREDENTIAL=file://{}", credential_path.display()),
@@ -277,6 +289,9 @@ impl SetupFile {
         }
         if let Some(url) = self.public_url() {
             lines.push(format!("TR_PUBLIC_URL={url}"));
+        }
+        if let Some(allowed) = allowed {
+            lines.push(format!("TR_VTA_TRANSPORTS={allowed}"));
         }
         lines
     }
@@ -334,6 +349,15 @@ pub(crate) async fn run_setup(path: &Path, force: bool) -> Result<(), String> {
         }
         check_writable(env_out)?;
     }
+    let allowed = transports_from_env()?;
+    if let (Some(allowed), Some(forced)) = (allowed, file.provision_transport)
+        && !allowed.contains(forced.matching())
+    {
+        return Err(format!(
+            "provision_transport is not among the transports TR_VTA_TRANSPORTS allows \
+             ({allowed}); nothing was sent to the VTA"
+        ));
+    }
     let setup_key = EphemeralSetupKey::load_from(&file.setup_key_file).map_err(|e| {
         format!(
             "could not load the setup key {} (run `trust-registry setup --setup-key-out` \
@@ -345,11 +369,12 @@ pub(crate) async fn run_setup(path: &Path, force: bool) -> Result<(), String> {
     let ask =
         ProvisionAsk::for_template(TEMPLATE_NAME, file.template_vars()?, file.context.clone())
             .with_label("trust-registry integration");
-    let reply = drive_provision(
+    let reply = provision(
         file.vta_did.clone(),
         &setup_key,
         ask,
-        file.provision_transport.map(ProvisionTransport::protocol),
+        file.provision_transport,
+        allowed,
     )
     .await?;
 
@@ -374,7 +399,13 @@ pub(crate) async fn run_setup(path: &Path, force: bool) -> Result<(), String> {
     };
 
     let outcome = match Outcome::from_provision(&provision) {
-        Ok(outcome) => outcome,
+        Ok(mut outcome) => {
+            // Without REST the registry never uses the VTA's URL.
+            if allowed.is_some_and(|a| !a.contains(matching::Protocol::Rest)) {
+                outcome.credential.vta_url = None;
+            }
+            outcome
+        }
         Err(reason) => {
             return Err(save_recovery(
                 &file.credential_out,
@@ -403,7 +434,7 @@ pub(crate) async fn run_setup(path: &Path, force: bool) -> Result<(), String> {
 
     let credential_path =
         std::path::absolute(&file.credential_out).unwrap_or_else(|_| file.credential_out.clone());
-    let env = file.env_lines(&credential_path);
+    let env = file.env_lines(&credential_path, allowed);
     // The credential is safe; a failed env file is a warning, since its lines
     // are printed below anyway.
     let env_written = match &file.env_out {
@@ -658,7 +689,70 @@ impl Outcome {
     }
 }
 
-/// Drive the provisioning to its reply, publishing to the server the ask names.
+/// Why provisioning over one transport ended.
+struct ProvisionFailure {
+    message: String,
+    /// The transport was not connected, so the VTA was asked for nothing and
+    /// another may be tried.
+    not_admitted: bool,
+}
+
+/// The transports to provision over, in order: those the VTA advertises and
+/// `allowed` holds, or `forced` alone when it is one of them.
+///
+/// Only these are ever handed to the SDK, whose own choice may include REST,
+/// at a URL taken from the VTA DID's domain when its document names no service.
+fn usable(
+    vta: &ResolvedVta,
+    forced: Option<ProvisionTransport>,
+    allowed: AllowedTransports,
+) -> Vec<Protocol> {
+    [
+        ProvisionTransport::Tsp,
+        ProvisionTransport::Didcomm,
+        ProvisionTransport::Rest,
+    ]
+    .into_iter()
+    .filter(|t| forced.is_none_or(|f| f == *t))
+    .filter(|t| allowed.contains(t.matching()) && vta.advertised().contains(&t.matching()))
+    .map(ProvisionTransport::protocol)
+    .collect()
+}
+
+/// Provision over the transports `TR_VTA_TRANSPORTS` allows. Unset, the SDK
+/// picks the best one the VTA advertises.
+async fn provision(
+    vta_did: String,
+    setup_key: &EphemeralSetupKey,
+    ask: ProvisionAsk,
+    forced: Option<ProvisionTransport>,
+    allowed: Option<AllowedTransports>,
+) -> Result<VtaReply, String> {
+    let Some(allowed) = allowed else {
+        let forced = forced.map(ProvisionTransport::protocol);
+        return drive_provision(vta_did, setup_key, ask, forced)
+            .await
+            .map_err(|e| e.message);
+    };
+    let vta = resolve_vta(&vta_did).await.map_err(|e| e.to_string())?;
+    let mut transports = usable(&vta, forced, allowed).into_iter().peekable();
+    while let Some(transport) = transports.next() {
+        match drive_provision(vta_did.clone(), setup_key, ask.clone(), Some(transport)).await {
+            Ok(reply) => return Ok(reply),
+            Err(e) if e.not_admitted && transports.peek().is_some() => {
+                eprintln!("{}\nTrying the next transport.", e.message);
+            }
+            Err(e) => return Err(e.message),
+        }
+    }
+    Err(format!(
+        "the VTA advertises none of the transports to use (TR_VTA_TRANSPORTS allows {allowed}); \
+         nothing was sent to it"
+    ))
+}
+
+/// Drive the provisioning over one choice of transport to its reply, publishing
+/// to the server the ask names.
 ///
 /// `vta_sdk::provision_client::run_provision` picks the hosting server itself
 /// on the DIDComm path, and refuses a VTA with two or more. This is its loop
@@ -670,7 +764,12 @@ async fn drive_provision(
     setup_key: &EphemeralSetupKey,
     ask: ProvisionAsk,
     force_transport: Option<Protocol>,
-) -> Result<VtaReply, String> {
+) -> Result<VtaReply, ProvisionFailure> {
+    let failed = |msg: &str, not_admitted| ProvisionFailure {
+        message: provision_failed(msg),
+        not_admitted,
+    };
+    let mut not_admitted = false;
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(run_connection_test(
         VtaIntent::FullSetup,
@@ -686,7 +785,10 @@ async fn drive_provision(
         match event {
             // The REST path finishes in one round trip.
             VtaEvent::Connected { reply, .. } => return Ok(reply),
-            VtaEvent::Failed(msg) => return Err(provision_failed(&msg)),
+            VtaEvent::AttemptCompleted { outcome, .. } => {
+                not_admitted = matches!(outcome, AttemptResultKind::PreAuthFailure(_));
+            }
+            VtaEvent::Failed(msg) => return Err(failed(&msg, not_admitted)),
             VtaEvent::PreflightDone {
                 rest_url,
                 mediator_did,
@@ -708,7 +810,7 @@ async fn drive_provision(
                 while let Some(event) = frx.recv().await {
                     match event {
                         VtaEvent::Connected { reply, .. } => return Ok(reply),
-                        VtaEvent::Failed(msg) => return Err(provision_failed(&msg)),
+                        VtaEvent::Failed(msg) => return Err(failed(&msg, false)),
                         _ => {}
                     }
                 }
@@ -717,7 +819,7 @@ async fn drive_provision(
             _ => {}
         }
     }
-    Err(provision_failed("provisioning ended without an answer"))
+    Err(failed("provisioning ended without an answer", false))
 }
 
 /// A terminal failure with the likeliest fix.
@@ -882,7 +984,7 @@ mod tests {
     #[test]
     fn env_lines_start_the_registry_as_provisioned() {
         let f = file(r#"transports = ["didcomm"]"#);
-        let lines = f.env_lines(Path::new("/work/tr/vta-credential.json"));
+        let lines = f.env_lines(Path::new("/work/tr/vta-credential.json"), None);
         assert_eq!(
             lines,
             [
@@ -1129,5 +1231,44 @@ mod tests {
     fn the_shipped_example_parses_and_validates() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/vta-setup.example.toml");
         parse_setup_file(&path).unwrap();
+    }
+
+    /// With REST left out it is never used, not even at the URL the SDK takes
+    /// from the DID's domain when the document names no service.
+    #[test]
+    fn provisioning_uses_only_the_transports_allowed() {
+        let vta = |tsp: bool, didcomm: bool| ResolvedVta {
+            vta_did: "did:webvh:QmVta:vta.example.com".to_string(),
+            tsp_mediator_did: tsp.then(|| MEDIATOR.to_string()),
+            mediator_did: didcomm.then(|| MEDIATOR.to_string()),
+            rest_url: Some("https://vta.example.com".to_string()),
+        };
+        let never_rest: AllowedTransports = "tsp,didcomm".parse().unwrap();
+        assert_eq!(
+            usable(&vta(true, true), None, never_rest),
+            [Protocol::Tsp, Protocol::DidComm]
+        );
+        assert_eq!(
+            usable(
+                &vta(true, true),
+                Some(ProvisionTransport::Didcomm),
+                never_rest
+            ),
+            [Protocol::DidComm]
+        );
+        assert!(usable(&vta(false, false), None, never_rest).is_empty());
+        assert_eq!(
+            usable(&vta(false, false), None, AllowedTransports::ALL),
+            [Protocol::Rest]
+        );
+    }
+
+    #[test]
+    fn the_transports_allowed_are_written_to_the_environment() {
+        let f = file(r#"transports = ["didcomm"]"#);
+        let lines = f.env_lines(Path::new("/c.json"), Some("didcomm,tsp".parse().unwrap()));
+        assert!(lines.contains(&"TR_VTA_TRANSPORTS=tsp,didcomm".to_string()));
+        let lines = f.env_lines(Path::new("/c.json"), None);
+        assert!(!lines.iter().any(|l| l.starts_with("TR_VTA_TRANSPORTS")));
     }
 }

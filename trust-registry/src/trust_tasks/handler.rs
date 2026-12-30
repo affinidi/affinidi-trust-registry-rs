@@ -1186,15 +1186,17 @@ impl TaskHandler {
                     let label = req.label.map(|l| l.to_string());
                     let (did, new_scid, new_version_id) = crate::configs::vta::rotate_did(
                         self.vta.as_deref(),
+                        &crate::dedup::message_key(doc),
                         &self.my_did,
                         pre_rotation_count,
                         label,
                     )
                     .await
                     .map_err(|failure| {
-                        // A failure reaching the VTA or resolving the DID may
-                        // pass, so it is retryable: the replay record then
-                        // does not keep it as this document's answer.
+                        // Retryable only when nothing was rotated: the replay
+                        // record then does not keep it as this document's
+                        // answer. An unknown outcome is kept, so the document
+                        // delivered again does not rotate a second time.
                         let payload =
                             trust_tasks_rs::ErrorPayload::from(RejectReason::TaskFailed {
                                 reason: failure.reason,

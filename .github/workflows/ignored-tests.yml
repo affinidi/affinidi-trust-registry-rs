@@ -80,5 +80,5 @@ jobs:
           shared-key: 'rust-cache-ignored'
       # `--include-ignored`: the mediator tests that are not ignored need Redis
       # too, so the PR gate only builds them. `tsp` implies `mediator`.
-      - name: cargo test -p test-trust-registry --features tsp -- --include-ignored
-        run: cargo test --locked -p test-trust-registry --features tsp -- --include-ignored --nocapture
+      - name: cargo test -p test-trust-registry --features tsp,vta -- --include-ignored
+        run: cargo test --locked -p test-trust-registry --features tsp,vta -- --include-ignored --nocapture

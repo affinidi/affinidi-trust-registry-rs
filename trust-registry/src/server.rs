@@ -54,7 +54,7 @@ fn setup_logging() {
         .with_target(false)
         .with_level(true)
         .with_thread_ids(true)
-        .with_filter(EnvFilter::from_default_env()) // reads RUST_LOG
+        .with_filter(diagnostics_filter(EnvFilter::from_default_env())) // reads RUST_LOG
         .with_filter(filter_fn(|metadata| metadata.target() != AUDIT_TARGET));
     let audit = tracing_subscriber::fmt::layer()
         .with_target(false)
@@ -67,6 +67,18 @@ fn setup_logging() {
         .with(diagnostics)
         .with(audit)
         .try_init();
+}
+
+/// `filter`, with how the VTA was reached always shown
+/// ([`VTA_TRANSPORT_TARGET`](crate::configs::vta::VTA_TRANSPORT_TARGET)).
+#[cfg(feature = "standalone")]
+fn diagnostics_filter(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
+    #[cfg(feature = "vta")]
+    let filter = match format!("{}=info", crate::configs::vta::VTA_TRANSPORT_TARGET).parse() {
+        Ok(always) => filter.add_directive(always),
+        Err(_) => filter,
+    };
+    filter
 }
 
 /// A running Trust Registry server.
@@ -1313,5 +1325,24 @@ mod tests {
             .expect("a second signal forces")
             .unwrap();
         assert_eq!(forced, "SIGINT");
+    }
+
+    /// How the VTA was reached is shown with `RUST_LOG` unset, or set for other
+    /// modules; nothing else changes.
+    #[cfg(all(feature = "standalone", feature = "vta"))]
+    #[test]
+    fn the_vta_transport_is_logged_whatever_the_filter() {
+        use crate::configs::vta::VTA_TRANSPORT_TARGET;
+        use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
+
+        // As `from_default_env` reads an unset variable.
+        for rust_log in ["error", "trust_registry=info", "off"] {
+            let filter = diagnostics_filter(EnvFilter::new(rust_log));
+            let subscriber = tracing_subscriber::registry().with(filter);
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(tracing::enabled!(target: VTA_TRANSPORT_TARGET, tracing::Level::INFO));
+                assert!(!tracing::enabled!(target: "elsewhere", tracing::Level::INFO));
+            });
+        }
     }
 }
