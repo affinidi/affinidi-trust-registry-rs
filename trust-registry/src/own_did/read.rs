@@ -47,7 +47,8 @@ pub enum ReadError {
     /// It could not be read, or its history does not verify.
     Unavailable(String),
     /// It is a version before one already read.
-    Older { read: u32, newest: u32 },
+    /// `read` is `None` when the resolver does not say which.
+    Older { read: Option<u32>, newest: u32 },
     /// Its history does not contain the version already read.
     Forked { newest: String },
     /// The DID is deactivated.
@@ -58,10 +59,19 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(reason) => f.write_str(reason),
-            Self::Older { read, newest } => write!(
+            Self::Older {
+                read: Some(read),
+                newest,
+            } => write!(
                 f,
                 "it is version {read}, and version {newest} was read before"
             ),
+            Self::Older { read: None, newest } => {
+                write!(
+                    f,
+                    "it is older than version {newest}, which was read before"
+                )
+            }
             Self::Forked { newest } => write!(
                 f,
                 "its history does not contain version {newest}, which was read before"
@@ -128,7 +138,12 @@ impl DocumentSource for Network {
         }
         // Past the cache, which would answer with the document read last time.
         resolver.remove(did).await;
-        let resolved = resolver.resolve(did).await.map_err(|e| unavailable(&e))?;
+        let resolved = resolver.resolve(did).await.map_err(|e| {
+            newest
+                .filter(|_| scid)
+                .and_then(|newest| scid_refusal(&e.to_string(), newest))
+                .unwrap_or_else(|| unavailable(&e))
+        })?;
         // This resolver reads nothing else, so the version is this document's.
         let version = scid
             .then(|| resolver.scid_sources().record(did)?.version)
@@ -141,6 +156,26 @@ impl DocumentSource for Network {
             document: serde_json::to_value(&resolved.doc).map_err(|e| unavailable(&e))?,
             version,
         })
+    }
+}
+
+/// What the resolver's error `e` for a did:scid means, when it is a refusal and
+/// not a failure. The resolver has one kind of error for both, so its words tell
+/// them apart; the tests hold them to the resolver in use.
+fn scid_refusal(e: &str, newest: &DocumentVersion) -> Option<ReadError> {
+    if e.contains("the log is behind the version already verified for this SCID") {
+        Some(ReadError::Older {
+            read: None,
+            newest: newest.number,
+        })
+    } else if e.contains("the log forks from the version already verified for this SCID") {
+        Some(ReadError::Forked {
+            newest: newest.id.clone(),
+        })
+    } else if e.contains("is deactivated") {
+        Some(ReadError::Deactivated)
+    } else {
+        None
     }
 }
 
@@ -166,7 +201,7 @@ async fn read_webvh(
     if let Some(newest) = newest {
         if version.number < newest.number {
             return Err(ReadError::Older {
-                read: version.number,
+                read: Some(version.number),
                 newest: newest.number,
             });
         }
@@ -234,10 +269,16 @@ mod tests {
             .collect()
     }
 
-    /// A log served over HTTP: read with the version it proves; cut back,
-    /// forked or altered, refused.
-    #[tokio::test]
-    async fn a_webvh_document_is_read_only_as_a_continuation_of_the_newest_version() {
+    /// A log served over HTTP, and other states of it.
+    struct Hosted {
+        did: String,
+        served: Arc<Mutex<String>>,
+        one: String,
+        two: String,
+        forked: String,
+    }
+
+    async fn host() -> Hosted {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut key = Secret::generate_ed25519(None, Some(&[7; 32]));
@@ -268,6 +309,25 @@ mod tests {
             axum::routing::get(move || std::future::ready(answer.lock().unwrap().clone())),
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Hosted {
+            did,
+            served,
+            one,
+            two,
+            forked,
+        }
+    }
+
+    /// Read with the version it proves; cut back, forked or altered, refused.
+    #[tokio::test]
+    async fn a_webvh_document_is_read_only_as_a_continuation_of_the_newest_version() {
+        let Hosted {
+            did,
+            served,
+            one,
+            two,
+            forked,
+        } = host().await;
         let read = |newest: Option<DocumentVersion>| {
             let did = did.clone();
             async move { read_webvh(&did, newest.as_ref(), HostPolicy::AllowPrivate).await }
@@ -283,7 +343,10 @@ mod tests {
         assert!(read(None).await.is_ok(), "it verifies by itself");
         assert_eq!(
             read(Some(newest.clone())).await,
-            Err(ReadError::Older { read: 1, newest: 2 })
+            Err(ReadError::Older {
+                read: Some(1),
+                newest: 2
+            })
         );
 
         *served.lock().unwrap() = forked;
@@ -308,6 +371,54 @@ mod tests {
                 .is_err(),
             "a private host is refused"
         );
+    }
+
+    /// The same of the did:scid of such a log, which the resolver reads: its
+    /// refusals are told from a host that does not answer.
+    #[tokio::test]
+    async fn a_refused_scid_document_is_not_reported_as_unavailable() {
+        let hosted = host().await;
+        let did = DIDWebVHState::convert_webvh_id_to_scid_id(&hosted.did);
+        assert!(did.starts_with("did:scid:vh:1:"), "{did}");
+        // A resolver for each read, as after a restart: only what the registry
+        // remembers says what is newest.
+        let read = |newest: Option<DocumentVersion>| {
+            let did = did.clone();
+            async move {
+                use affinidi_tdk::did_resolver::network_resolvers::HostPolicy;
+                let config =
+                    DIDCacheConfigBuilder::default().with_host_policy(HostPolicy::AllowPrivate);
+                let resolver = DIDCacheClient::new(config.build()).await.unwrap();
+                let network = Network {
+                    resolver: OnceCell::new_with(Some(resolver)),
+                };
+                network.read(&did, newest.as_ref()).await
+            }
+        };
+        let newest = read(None).await.unwrap().version.expect("a version");
+        assert_eq!(newest.number, 2);
+        assert!(read(Some(newest.clone())).await.is_ok());
+
+        *hosted.served.lock().unwrap() = hosted.one;
+        assert_eq!(
+            read(Some(newest.clone())).await,
+            Err(ReadError::Older {
+                read: None,
+                newest: 2
+            })
+        );
+        *hosted.served.lock().unwrap() = hosted.forked;
+        assert_eq!(
+            read(Some(newest.clone())).await,
+            Err(ReadError::Forked {
+                newest: newest.id.clone()
+            })
+        );
+        *hosted.served.lock().unwrap() = String::new();
+        assert!(matches!(
+            read(Some(newest)).await,
+            Err(ReadError::Unavailable(_))
+        ));
     }
 
     #[tokio::test]

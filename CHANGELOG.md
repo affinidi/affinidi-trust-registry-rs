@@ -69,7 +69,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - **The registry follows new versions of its own DID document without a
   restart** (`did:webvh` and `did:scid`): posture, signing keys among those held,
   `/.well-known/did.json` and the transport check. An older version, one of
-  another history and one that cannot be verified change nothing. The newest
+  another history and one that cannot be verified change nothing. For a DID method
+  that proves no version (`did:web`), a signing key that a document lists again after
+  one had left it out is logged as a warning. The newest
   version is kept in `TR_OWN_DOCUMENT_STATE` (new; for a host,
   `ServerConfig::own_document_state_path`, `own-document.json` in the data
   directory of `TrustRegistryConfig::embedded`), which must survive a restart. A
@@ -78,12 +80,15 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   (`TrustRegistryBuilder::own_document_source`) and watch it
   (`TrustRegistry::own_document`). See
   [Following the DID document](README.md#following-the-did-document).
-- **The registry moves to another mediator without losing messages.** It receives
-  at the old and the new one at the same time, whether the move begins with
+- **The registry receives at its old mediator while it moves to another.** It
+  receives at both at the same time, whether the move begins with
   `MEDIATOR_DID` or with a new version of its `did:webvh` or `did:scid` document,
   and closes the old connection 8 days after it left that mediator, once it is
   connected at the new one. A restart meanwhile goes on with the move. `/health`
-  lists the `mediators` while there is more than one. See
+  lists the `mediators` while there is more than one. A write that waited there
+  longer than it may be old (5 minutes by default) is received and refused. With REST
+  off, the process ends when the listeners at all mediators have failed since one
+  last worked. See
   [Moving to another mediator](README.md#moving-to-another-mediator).
 
 ### Changed

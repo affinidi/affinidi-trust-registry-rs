@@ -29,6 +29,7 @@
 //! [`Followed::missing_keys`], takes up the keys, and has the document read
 //! again ([`OwnDocument::refresh`]).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +117,9 @@ pub(crate) struct Follower {
     mediators: Option<watch::Sender<Vec<MediatorInUse>>>,
     /// The record in memory is not in the file.
     unsaved: bool,
+    /// For a DID that proves no version: whether the last document read lists
+    /// each held signing key that one has listed.
+    listed: HashMap<String, bool>,
     state: Option<DidDocumentState>,
 }
 
@@ -149,6 +153,7 @@ impl Follower {
             path,
             mediators: None,
             unsaved: false,
+            listed: HashMap::new(),
             state: None,
         };
         let configured = &config.didcomm_config.mediator_did;
@@ -201,6 +206,7 @@ impl Follower {
 
     async fn run(mut self, shutdown: CancellationToken) {
         let mut retry = RETRY_INITIAL;
+        let mut save_retry = RETRY_INITIAL;
         loop {
             let read = tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -219,22 +225,38 @@ impl Follower {
                 }
             };
             self.leave_mediators();
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = self.own.wake.notified() => {}
-                _ = tokio::time::sleep(delay) => {}
+            let next_read = tokio::time::Instant::now() + delay;
+            // Apart from the reads: a host that serves an old document must not
+            // keep the new one out of the file until the next restart.
+            loop {
+                if !self.unsaved {
+                    save_retry = RETRY_INITIAL;
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = self.own.wake.notified() => break,
+                    _ = tokio::time::sleep_until(next_read) => break,
+                    _ = tokio::time::sleep(save_retry), if self.unsaved => {
+                        self.save();
+                        save_retry = (save_retry * 2).min(REFRESH_INTERVAL);
+                    }
+                }
             }
         }
     }
 
-    /// Stop receiving at the mediators whose time is over.
+    /// Note which mediators work, and stop receiving at those whose time is
+    /// over or that are too many.
     fn leave_mediators(&mut self) {
-        if self.mediators.is_some()
-            && self
-                .record
-                .mediators
-                .expire(now(), self.health.receives_at_current())
-        {
+        if self.mediators.is_none() {
+            return;
+        }
+        let (working, connected) = self.health.connections();
+        let mediators = &mut self.record.mediators;
+        let noted = mediators.connected(&connected);
+        let expired = mediators.expire(now(), self.health.receives_at_current());
+        let limited = mediators.limit(&working);
+        if noted || expired || limited {
             self.save();
             self.move_mediators();
         }
@@ -298,6 +320,7 @@ impl Follower {
             }
             None => {
                 self.adopt(&document)?;
+                self.notice_returning_keys(&document);
                 self.advertised
                     .check(Some(&published.document), &self.health);
                 let named = named_in(&published.document, self.advertised.served());
@@ -316,9 +339,6 @@ impl Follower {
                 }
             }
         };
-        if self.unsaved {
-            self.save();
-        }
         self.set_state(state);
         Ok(())
     }
@@ -332,7 +352,7 @@ impl Follower {
         };
         if version.number < newest.number {
             return Err(ReadError::Older {
-                read: version.number,
+                read: Some(version.number),
                 newest: newest.number,
             });
         }
@@ -353,7 +373,11 @@ impl Follower {
             self.record.newest = Some(proven.clone());
             if self.mediators.is_some() {
                 let named = named_in(&proven.document, self.advertised.served());
-                self.record.mediators.name(named, now());
+                let (working, connected) = self.health.connections();
+                let mediators = &mut self.record.mediators;
+                mediators.connected(&connected);
+                mediators.name(named, now());
+                mediators.limit(&working);
             }
             self.save();
         }
@@ -381,6 +405,37 @@ impl Follower {
             self.signer.log_keys();
         }
         Ok(())
+    }
+
+    /// Say when a document without a proven version lists a signing key again
+    /// that one before it had left out. It may be an old document, and the key
+    /// one that was taken out of use; the registry cannot tell. Known only since
+    /// the start.
+    fn notice_returning_keys(&mut self, document: &Document) {
+        let methods = operational_methods(document);
+        for key in &self.secrets {
+            let now = methods.iter().any(|method| method.is(key));
+            match self.listed.get_mut(&key.id) {
+                Some(listed) => {
+                    if now && !*listed {
+                        warn!(
+                            security_alert = true,
+                            did = self.signer.did(),
+                            key = key.id,
+                            "the registry's DID document lists a signing key again that it had \
+                             left out, and the registry signs with it. The DID method proves no \
+                             version, so this may be an old document. If the key was taken out \
+                             of use, remove it from the registry's key store and restart"
+                        );
+                    }
+                    *listed = now;
+                }
+                None if now => {
+                    self.listed.insert(key.id.clone(), true);
+                }
+                None => {}
+            }
+        }
     }
 
     /// Tell the rest of the registry of a proven document.
@@ -429,18 +484,23 @@ impl Follower {
     fn save(&mut self) {
         match self.record.save(&self.path) {
             Ok(()) => self.unsaved = false,
+            Err(e) if self.unsaved => {
+                debug!("what the registry follows of its DID document is still not saved: {e}");
+            }
             Err(e) => {
                 error!(
                     "what the registry follows of its DID document could not be saved: {e}. The \
                      registry acts on it, but a restart would accept an older document and not \
-                     know the mediators in use before; trying again at the next read"
+                     know the mediators in use before; it is tried again until it succeeds"
                 );
                 self.unsaved = true;
             }
         }
-        // Without a proven version there is no older document to keep out.
+        // Without a proven version there is no older document to keep out, and
+        // while no mediator is being left none is forgotten.
+        let matters = self.record.newest.is_some() || self.record.mediators.is_leaving();
         self.health
-            .set_did_document_unsaved(self.unsaved && self.record.newest.is_some());
+            .set_did_document_unsaved(self.unsaved && matters);
     }
 
     /// Nothing changes. Said in the log when it begins, not each time.
@@ -451,7 +511,14 @@ impl Follower {
             ReadError::Older { .. } | ReadError::Forked { .. } => DidDocumentState::Refused,
             ReadError::Deactivated => DidDocumentState::Deactivated,
         };
-        let first = self.set_state(state);
+        // A host that no longer answers takes nothing back of what was read:
+        // only a good document does.
+        let stands = state == DidDocumentState::Unreadable
+            && matches!(
+                self.state,
+                Some(DidDocumentState::Refused | DidDocumentState::Deactivated)
+            );
+        let first = !stands && self.set_state(state);
         // Until one is read there is nothing to go on with.
         self.advertised.check(None, &self.health);
         if state == DidDocumentState::Refused && first {

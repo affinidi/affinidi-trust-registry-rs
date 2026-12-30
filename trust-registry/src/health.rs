@@ -312,6 +312,25 @@ impl RegistryHealth {
         })
     }
 
+    /// The mediators the registry is connected at now, and those it has been
+    /// since its start.
+    pub(crate) fn connections(&self) -> (Vec<String>, Vec<String>) {
+        let links = read(&self.links);
+        let those = |which: &dyn Fn(&RegistryHealth) -> bool| {
+            let links = links.iter().filter(|link| which(&link.health));
+            links.map(|link| link.mediator.mediator.clone()).collect()
+        };
+        (
+            those(&|health| health.write_status() == WriteStatus::Ok),
+            those(&|health| read(&health.writes).last_link_ok.is_some()),
+        )
+    }
+
+    /// Whether the mediator has answered since `at`.
+    pub(crate) fn worked_since(&self, at: Instant) -> bool {
+        read(&self.writes).last_link_ok.is_some_and(|ok| ok >= at)
+    }
+
     /// The mediators received at, for the body: only while there is more than
     /// one, which is during a move.
     fn mediators(&self) -> Option<serde_json::Value> {
@@ -464,8 +483,8 @@ impl RegistryHealth {
         guard.cannot_decrypt = cannot_decrypt;
     }
 
-    /// Record whether the newest document is missing from the file that keeps
-    /// it across a restart.
+    /// Record whether the newest document, or a move to another mediator, is
+    /// missing from the file that keeps it across a restart.
     pub(crate) fn set_did_document_unsaved(&self, unsaved: bool) {
         write(&self.did_document).unsaved = unsaved;
     }
@@ -687,8 +706,9 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
              so it cannot open messages sealed to it; see the registry's log",
         ),
         _ if document.unsaved => Some(
-            "the published DID document could not be saved, so a restart would accept an older \
-             one; see the registry's log",
+            "what the registry follows of its DID document could not be saved, so a restart would \
+             accept an older one or no longer receive at a mediator it is leaving; see the \
+             registry's log",
         ),
         _ => None,
     }

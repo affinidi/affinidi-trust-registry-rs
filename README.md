@@ -1750,6 +1750,7 @@ mediator it receives at.
 | An older version, or one of another history | refuses it, goes on with the last good one, logs an error with `security_alert`, and `/health` is `degraded` |
 | It cannot be read, or its history does not verify | goes on with the last good one, tries again after a second and then ever less often, up to five minutes; `/health` is `degraded` after an hour |
 | The DID is deactivated | goes on with the last good one; `/health` is `degraded` |
+| It cannot be read after one was refused, or after the DID was deactivated | `/health` stays `degraded` until a good document is read |
 | Any other DID method: it proves no version | follows its posture and its choice among the held signing keys, and nothing else |
 
 The newest version is written to `TR_OWN_DOCUMENT_STATE` before anything acts on
@@ -1757,7 +1758,19 @@ it, so after a crash or a restart the registry starts on it, also while the DID'
 host is down, and still refuses an older one. If the file is lost, the document
 published at the next start is accepted whatever its version. If the file is
 damaged the registry does not start; restore it, or delete it when you know that
-the published document is the current one.
+the published document is the current one. When the file cannot be written, the
+registry follows the new document all the same, `/health` is `degraded`, and it
+tries again until it is written.
+
+**A `did:web` document proves no age.** Whoever controls its web host, or a cache
+in front of it, can serve an old one, and the registry then signs again with a key
+that one lists, if it still holds it. It logs a warning with `security_alert` when a
+signing key comes back that an earlier document had left out; it knows only the
+documents read since its start. So for such a registry:
+
+- remove a private key from its key store when you take the key out of the
+  document, and restart;
+- set `TR_MIN_CRYPTO_POSTURE`, so that an old document cannot lower the posture.
 
 A document below `TR_MIN_CRYPTO_POSTURE` is followed too, because the registry's
 peers check its replies against it, but the minimum still holds: callers are held
@@ -1771,12 +1784,19 @@ once its key store holds them.
 
 #### Moving to another mediator
 
-The registry can receive at its old and its new mediator at the same time, so no
-message is lost in a move:
+The registry can receive at its old and its new mediator at the same time, so it
+still receives what is sent to the old one during a move. It does not accept
+everything that arrives late: by default a write must reach it within 5 minutes of
+being signed, so one that waited longer at the old mediator is received and refused
+as too old, and its sender has to send it again.
 
 1. Register the registry's DID at the new mediator, if that one asks for it. Set
    `MEDIATOR_DID` to the new mediator and restart. The registry now receives at
-   both. Until its DID document names the new one, `/health` lists that as `next`.
+   both. Until its DID document names the new one, `/health` lists that as `next`,
+   to anyone who can read `/health`.
+   **In a container** a new `MEDIATOR_DID` usually means a new container: keep
+   `TR_OWN_DOCUMENT_STATE` on a volume, and check that before the move. Without the
+   file the registry does not know the old mediator.
 2. When `/health` shows `"writes": "ok"` for the new mediator, publish the DID
    document that names it. The registry follows within five minutes.
 3. The registry goes on receiving at the old mediator for 8 days: a sender may
@@ -1786,7 +1806,9 @@ message is lost in a move:
 4. After that, take the registry's DID off the old mediator if you want to.
 
 If the document is published first, the registry connects to the new mediator as
-soon as it has read it, and warns at each start until `MEDIATOR_DID` is set too.
+soon as it has read it, and warns at each start until `MEDIATOR_DID` is set too. It
+also warns at each start while the document names another mediator than
+`MEDIATOR_DID` and has never named that one.
 
 - A reply goes out over the mediator the request came in on.
 - Only a document of a proven version (`did:webvh`, `did:scid`) moves the
@@ -1795,8 +1817,16 @@ soon as it has read it, and warns at each start until `MEDIATOR_DID` is set too.
   registry must have run with the old one on a release that keeps it (see
   `TR_OWN_DOCUMENT_STATE`).
 - A document that names no mediator changes nothing.
-- At most four mediators are being left at a time. A fifth move closes the one
-  left first, and an error says so.
+- At most four mediators are being left at a time. A fifth move closes one before
+  its time, and an error says so: first one the registry was never connected at,
+  then one it is not connected at now, never the last that works.
+- With `ENABLE_REST=false` the process ends when the listeners at all its mediators
+  have failed since one of them last worked. While one works, the others are tried
+  again.
+- Name a mediator by the same DID in `MEDIATOR_DID` and in the document. The registry
+  takes two DIDs of one mediator (its `did:web` and its `did:webvh`, say) for two
+  mediators and opens two connections, and a mediator that allows one connection for
+  each DID may close each for the other.
 - The mediators in use are kept in `TR_OWN_DOCUMENT_STATE`, so a restart during a
   move goes on with it. If that file is lost, the registry receives at
   `MEDIATOR_DID` and at the mediators of the document it reads next, and no longer

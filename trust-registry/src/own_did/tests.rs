@@ -144,10 +144,10 @@ fn only_a_later_version_replaces_the_one_read() {
         version: Some(version(9, "x")),
     };
     for (refused, state) in [
-        (published(2, "x", &[&a], None), "refused"),
-        (published(3, "y", &[&a], None), "refused"),
         (unproven, "unreadable"),
         (another, "unreadable"),
+        (published(2, "x", &[&a], None), "refused"),
+        (published(3, "y", &[&a], None), "refused"),
     ] {
         registry.take(refused).unwrap_err();
         assert_eq!(registry.followed(), good);
@@ -156,6 +156,12 @@ fn only_a_later_version_replaces_the_one_read() {
         assert_eq!(health["didDocument"], state);
         assert_eq!(health["status"] == "degraded", state == "refused");
     }
+
+    // A host that then stops answering does not make it good.
+    let e = gone().unwrap_err();
+    registry.follower.failed(&e, RETRY_INITIAL);
+    assert_eq!(registry.health.to_json()["didDocument"], "refused");
+    assert_eq!(registry.health.to_json()["status"], "degraded");
 
     registry.take(published(4, "x", &[&a], None)).unwrap();
     assert_eq!(registry.number(), Some(4));
@@ -209,23 +215,89 @@ fn a_crash_after_the_document_is_saved_continues_with_it() {
 }
 
 /// A file that cannot be written does not keep the registry on an old document;
-/// it is said, and tried again.
-#[test]
-fn a_document_that_cannot_be_saved_is_followed_and_saved_later() {
+/// it is said, and tried again, also while the host serves an old one: after a
+/// restart that one is still refused.
+#[tokio::test(start_paused = true)]
+async fn a_document_that_cannot_be_saved_is_followed_and_saved_later() {
     let dir = tempfile::tempdir().unwrap();
     let a = ed25519(DID, "a", 1);
     let mut registry = start(dir.path(), DID, &[&a], None).unwrap();
     let good = registry.follower.path.clone();
     std::fs::write(dir.path().join("file"), "").unwrap();
-    registry.follower.path = dir.path().join("file").join("own.json");
-    registry.take(published(1, "x", &[&a], None)).unwrap();
-    assert_eq!(registry.number(), Some(1));
-    assert_eq!(registry.health.to_json()["status"], "degraded");
+    let blocked = dir.path().join("file");
+    registry.follower.path = blocked.join("own.json");
+    let source = Arc::new(Script::default());
+    source.0.lock().unwrap().extend([
+        Ok(published(2, "x", &[&a], None)),
+        Ok(published(1, "x", &[&a], None)),
+    ]);
+    registry.follower.source = source;
+    let (own, health) = (registry.follower.own_document(), registry.health.clone());
+    let shutdown = CancellationToken::new();
+    let task = registry.follower.spawn(shutdown.clone());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(own.current().version.as_ref().map(|v| v.number), Some(2));
+    assert_eq!(health.to_json()["status"], "degraded");
 
-    registry.follower.path = good.clone();
-    registry.take(published(1, "x", &[&a], None)).unwrap();
+    // From here on no read succeeds.
+    own.refresh();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(health.to_json()["didDocument"], "refused");
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    tokio::time::sleep(REFRESH_INTERVAL).await;
+    shutdown.cancel();
+    task.await.unwrap();
+    std::fs::rename(blocked.join("own.json"), &good).expect("saved");
+    let mut registry = start(dir.path(), DID, &[&a], None).unwrap();
+    registry.take(published(1, "x", &[&a], None)).unwrap_err();
+    assert_eq!(registry.number(), Some(2));
+}
+
+/// The same for a move by `MEDIATOR_DID` of a registry whose DID proves no
+/// version: a restart would no longer receive at the mediator before.
+#[test]
+fn a_move_that_cannot_be_saved_is_on_health_without_a_proven_document() {
+    let did = "did:web:registry.example";
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(did, "a", 1);
+    let start = |mediator| start_at(dir.path(), did, &[&a], None, mediator).unwrap();
+    drop(start(A));
+    let mut registry = start(B);
+    assert_eq!(registry.receives_at(), [B, A]);
+    let unproven = || PublishedDocument {
+        document: document_json(did, &[&a], None),
+        version: None,
+    };
+    registry.take(unproven()).unwrap();
     assert_eq!(registry.health.to_json()["status"], "OK");
-    assert!(Record::load(&good, DID).unwrap().newest.is_some());
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    registry.follower.path = dir.path().join("file").join("own.json");
+    registry.follower.save();
+    assert_eq!(registry.health.to_json()["status"], "degraded");
+}
+
+/// A document of no proven version that lists a key again it had left out may be
+/// an old one: noticed, for a key the registry holds.
+#[test]
+fn a_signing_key_that_comes_back_without_a_proven_version_is_noticed() {
+    let did = "did:web:registry.example";
+    let (a, b) = (ed25519(did, "a", 1), ed25519(did, "b", 2));
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = start(dir.path(), did, &[&a, &b], None).unwrap();
+    let mut take = |keys: &[&Secret]| {
+        registry
+            .take(PublishedDocument {
+                document: document_json(did, keys, None),
+                version: None,
+            })
+            .unwrap();
+        registry.follower.listed.clone()
+    };
+    assert_eq!(take(&[&a]), HashMap::from([(a.id.clone(), true)]));
+    assert!(take(&[&b, &a])[&b.id], "a new key is no news");
+    assert!(!take(&[&b])[&a.id], "it has left");
+    assert!(take(&[&a, &b])[&a.id], "and is back");
 }
 
 /// The operator's minimum holds against every document read while running. One
@@ -447,6 +519,44 @@ fn the_old_mediator_is_left_only_when_the_new_one_works() {
     drop(registry);
     let registry = start_at(dir.path(), DID, &[&a], None, A).unwrap();
     assert_eq!(registry.receives_at(), [B], "and stays so");
+}
+
+/// Five documents in a row name mediators that do not exist. The one that works
+/// is kept, also when the registry was restarted in between.
+#[test]
+fn wrong_mediators_never_push_out_the_one_that_works() {
+    use crate::health::MediatorLink;
+    let dir = tempfile::tempdir().unwrap();
+    let a = ed25519(DID, "a", 1);
+    let start = || start_at(dir.path(), DID, &[&a], None, A).unwrap();
+    let connect = |registry: &Registry| {
+        let in_use = registry.follower.mediators().unwrap().borrow().clone();
+        let links = in_use.into_iter().map(|mediator| {
+            let health = Arc::new(registry.health.link());
+            if mediator.mediator == A {
+                health.record_mediator_ok();
+            }
+            MediatorLink { mediator, health }
+        });
+        registry.health.set_links(links.collect());
+    };
+    let mut registry = start();
+    registry.take(at_mediator(1, A, &a)).unwrap();
+    for number in 2..9 {
+        connect(&registry);
+        if number == 6 {
+            registry.follower.leave_mediators();
+            drop(registry);
+            // Nothing is connected yet when the next document comes.
+            registry = start();
+        }
+        let wrong = format!("did:web:{number}.example");
+        registry.take(at_mediator(number, &wrong, &a)).unwrap();
+        let receives_at = registry.receives_at();
+        assert_eq!(receives_at[0], wrong);
+        assert!(receives_at.contains(&A.to_string()), "{receives_at:?}");
+        assert!(receives_at.len() <= 1 + mediators::MAX_LEAVING);
+    }
 }
 
 /// A document of no proven version moves nothing.

@@ -61,6 +61,8 @@ pub(super) struct Mediators {
     /// Those the newest document of a proven version names.
     named: Vec<String>,
     leaving: Vec<Leaving>,
+    /// Those of the mediators in use that a connection was ever made to.
+    connected: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +83,14 @@ impl Mediators {
                     "the registry's DID document has moved to another mediator, which the \
                      registry uses; set MEDIATOR_DID to it"
                 );
+            } else if self.waits_for_the_document() {
+                warn!(
+                    configured,
+                    named = ?self.named,
+                    "the registry's DID document does not name the mediator in MEDIATOR_DID. The \
+                     registry receives at both, but no sender uses the configured one: publish a \
+                     document that names it, or set MEDIATOR_DID to the one it names"
+                );
             }
             return;
         }
@@ -91,6 +101,33 @@ impl Mediators {
         if !before.is_empty() && !contains(&self.named, &before) {
             self.leave(before, now);
         }
+    }
+
+    /// The configured mediator is one the document has never named, while it
+    /// names another.
+    fn waits_for_the_document(&self) -> bool {
+        !self.superseded && !self.named.is_empty() && !contains(&self.named, &self.configured)
+    }
+
+    /// Note that a connection was made to `mediators`. Whether that is news.
+    pub(super) fn connected(&mut self, mediators: &[String]) -> bool {
+        let in_use = self.in_use();
+        let before = self.connected.clone();
+        self.connected
+            .retain(|c| in_use.iter().any(|m| same_reference(&m.mediator, c)));
+        for mediator in mediators {
+            if in_use.iter().any(|m| same_reference(&m.mediator, mediator))
+                && !contains(&self.connected, mediator)
+            {
+                self.connected.push(mediator.clone());
+            }
+        }
+        self.connected != before
+    }
+
+    /// Whether the registry is leaving a mediator.
+    pub(super) fn is_leaving(&self) -> bool {
+        !self.leaving.is_empty()
     }
 
     /// Take up the mediators a new document of a proven version names. A
@@ -171,7 +208,7 @@ impl Mediators {
         let mut all: Vec<_> = self.named.iter().map(with(MediatorRole::Current)).collect();
         if self.named.is_empty() {
             all.push(with(MediatorRole::Current)(&self.configured));
-        } else if !self.superseded && !contains(&self.named, &self.configured) {
+        } else if self.waits_for_the_document() {
             all.push(with(MediatorRole::Next)(&self.configured));
         }
         all.extend(self.leaving.iter().map(|l| MediatorInUse {
@@ -198,18 +235,46 @@ impl Mediators {
             mediator,
             until: now + HOLD.as_secs(),
         });
+    }
+
+    /// Close mediators before their time while more than [`MAX_LEAVING`] are
+    /// being left. `working` are those the registry is connected at now.
+    /// Whether that changed anything.
+    ///
+    /// First those it was never connected at, where nothing can have been
+    /// received; then those it is not connected at now. While it is connected
+    /// nowhere, one that once worked is not closed: it may be the only one that
+    /// will again. In each case the one left first, which has the fewest
+    /// messages still to come.
+    pub(super) fn limit(&mut self, working: &[String]) -> bool {
+        let mut changed = false;
         while self.leaving.len() > MAX_LEAVING {
-            // The one left first has the fewest messages still to come.
+            let rank = |l: &Leaving| {
+                if contains(working, &l.mediator) {
+                    2
+                } else {
+                    u8::from(contains(&self.connected, &l.mediator))
+                }
+            };
             let first = (0..self.leaving.len())
-                .min_by_key(|i| self.leaving[*i].until)
-                .unwrap_or(0);
+                .map(|i| (rank(&self.leaving[i]), self.leaving[i].until, i))
+                .min();
+            let Some((rank, _, first)) = first else {
+                break;
+            };
+            if rank > 0 && working.is_empty() {
+                break;
+            }
             let closed = self.leaving.remove(first);
+            changed = true;
             error!(
                 mediator = closed.mediator,
-                "the registry leaves more than {MAX_LEAVING} mediators at once and closes the \
-                 one left first before its time: messages still waiting there are not received"
+                was_connected = rank > 0,
+                "the registry leaves more than {MAX_LEAVING} mediators at once and closes this \
+                 one before its time: messages still waiting there are not received"
             );
         }
+        changed
     }
 }
 
@@ -357,16 +422,56 @@ mod tests {
         assert_eq!(roles(&m), [at(A, Current)]);
     }
 
+    fn other(i: u64) -> String {
+        format!("did:web:{i}.example")
+    }
+
+    /// Of more than four being left, one the registry was never connected at is
+    /// closed first, and the only one that works never.
     #[test]
-    fn at_most_four_are_being_left() {
+    fn at_most_four_are_being_left_and_never_the_last_that_works() {
+        let left = |m: &Mediators| -> Vec<String> {
+            m.leaving.iter().map(|l| l.mediator.clone()).collect()
+        };
         let mut m = on(A);
+        assert!(m.connected(&[A.to_string()]));
+        assert!(!m.connected(&[A.to_string()]), "no news");
         for i in 0..6 {
-            m.name(vec![format!("did:web:{i}.example")], T + i);
+            m.name(vec![other(i)], T + i);
+            m.limit(&[A.to_string()]);
         }
-        let all = roles(&m);
-        assert_eq!(all.len(), 1 + MAX_LEAVING);
-        assert_eq!(all[0].0, "did:web:5.example");
-        assert!(all.iter().all(|(m, _)| m != A), "the first left goes first");
+        assert_eq!(left(&m), [A.to_string(), other(2), other(3), other(4)]);
+
+        // All were connected once, and only A is now: still not A.
+        m.connected(&[other(2), other(3), other(4), other(5)]);
+        m.name(vec![other(6)], T + 6);
+        let mut down = m.clone();
+        assert!(m.limit(&[A.to_string()]));
+        assert_eq!(left(&m), [A.to_string(), other(3), other(4), other(5)]);
+
+        // Connected nowhere, as at a start: which one works is not known.
+        assert!(!down.limit(&[]));
+        assert_eq!(down.leaving.len(), 5);
+        assert!(
+            down.limit(&[other(6)]),
+            "the first left, now that one works"
+        );
+        assert_eq!(left(&down), [other(2), other(3), other(4), other(5)]);
+    }
+
+    /// Configured with one mediator while the document names another: said at
+    /// each start until one of them changes.
+    #[test]
+    fn a_configured_mediator_the_document_never_names_is_noticed() {
+        let mut m = Mediators::default();
+        m.configure(A, T);
+        assert!(!m.waits_for_the_document(), "no document yet");
+        m.name(vec![B.to_string()], T);
+        m.configure(A, T);
+        assert!(m.waits_for_the_document());
+        assert_eq!(roles(&m), [at(B, Current), at(A, Next)]);
+        m.name(vec![A.to_string()], T);
+        assert!(!m.waits_for_the_document());
     }
 
     #[test]
