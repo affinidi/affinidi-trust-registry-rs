@@ -50,6 +50,12 @@ impl ListedMethod {
         }
     }
 
+    /// Whether `secret` is this method's private half, with a key that can be
+    /// compared: what [`is`](Self::is) takes on trust is no proof here.
+    fn is_exactly(&self, secret: &Secret) -> bool {
+        self.key.is_some() && public_key(secret).is_some() && self.is(secret)
+    }
+
     /// Whether its key signs a classical suite the registry can sign with.
     pub(crate) fn is_classical(&self) -> bool {
         self.key.as_ref().is_some_and(|(codec, _)| {
@@ -132,6 +138,42 @@ pub(crate) fn key_agreement_methods(document: &Document) -> Vec<ListedMethod> {
         .into_iter()
         .filter_map(|(id, method)| ListedMethod::in_force(&id, method?))
         .collect()
+}
+
+/// What a document lists for each of the two uses the registry has for a key.
+pub(crate) struct ListedKeys {
+    signs: Vec<ListedMethod>,
+    decrypts: Vec<ListedMethod>,
+}
+
+impl ListedKeys {
+    pub(crate) fn of(document: &Document) -> Self {
+        Self {
+            signs: operational_methods(document),
+            decrypts: key_agreement_methods(document),
+        }
+    }
+
+    /// No key has both uses, so the lists need not be told apart by one.
+    fn all(&self) -> impl Iterator<Item = &ListedMethod> {
+        self.signs.iter().chain(&self.decrypts)
+    }
+}
+
+impl crate::held_keys::Listed for ListedKeys {
+    fn lists(&self, key: &Secret) -> bool {
+        self.all().any(|method| method.is_exactly(key))
+    }
+
+    fn lists_type_of(&self, key: &Secret) -> bool {
+        let codec = public_key(key).map(|(codec, _)| codec);
+        // A method whose key cannot be read may be of any type.
+        self.all().any(|m| {
+            m.key
+                .as_ref()
+                .is_none_or(|(listed, _)| Some(*listed) == codec)
+        })
+    }
 }
 
 /// `id`, which may be relative to `document`, as an absolute DID URL.

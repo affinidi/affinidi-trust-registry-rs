@@ -826,6 +826,8 @@ pub(crate) async fn serve_registry(
                 repository: registry.repository.clone(),
                 tasks: registry.task_handler(),
                 source: source.clone(),
+                keys: registry.held_keys.clone(),
+                own_document: registry.own_document.clone(),
                 #[cfg(feature = "tsp")]
                 relationships: Arc::new(crate::messaging::service::SharedRelationships::new(
                     Arc::new(config.didcomm_config.clone()),

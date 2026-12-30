@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use affinidi_did_common::posture::CryptoPosture;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -116,10 +117,12 @@ fn start_at(
     let signer = ReplySigner::for_config(&config).expect("a DID");
     let health = Arc::new(RegistryHealth::new(false));
     health.attach_reply_signer(signer.clone());
+    let held = HeldKeys::new(&config.didcomm_config.profile_config.secrets);
     Ok(Registry {
         follower: Follower::open(
             &config,
             signer,
+            held,
             Some(Arc::new(Script::default())),
             health.clone(),
             config.didcomm_config.is_enabled,
@@ -356,6 +359,63 @@ fn a_first_mediator_that_cannot_be_saved_is_on_health() {
     };
     registry.take(document).unwrap();
     assert_eq!(registry.health.to_json()["status"], "degraded");
+}
+
+/// Keys that change while the registry runs sign at once, chosen by the document
+/// it follows, and are no longer missing. One that is only staged does not sign.
+#[tokio::test(start_paused = true)]
+async fn keys_taken_up_while_running_are_used_as_the_document_says() {
+    use crate::held_keys::{HeldKey, KeyState};
+    let (a, b) = (ed25519(DID, "a", 1), ed25519(DID, "b", 2));
+    let mut registry = fresh(&[&a], None);
+    let document = published(2, "x", &[&b, &a], None);
+    let source = Arc::new(Script::default());
+    source.0.lock().unwrap().push_back(Ok(document));
+    registry.follower.source = source;
+    let (keys, signer) = (
+        registry.follower.keys.clone(),
+        registry.follower.signer.clone(),
+    );
+    let (own, health) = (registry.follower.own_document(), registry.health.clone());
+    let shutdown = CancellationToken::new();
+    let task = registry.follower.spawn(shutdown.clone());
+    let settle = || tokio::time::sleep(Duration::from_secs(1));
+    settle().await;
+    let followed = own.current();
+    assert_eq!(followed.missing_keys, std::slice::from_ref(&b.id));
+    let listed = followed.listed_keys().unwrap();
+    assert_eq!(signer.verification_method(), Some(a.id.clone()));
+
+    let hold = |state| {
+        let b = HeldKey::new(b.clone(), state);
+        move |held: &[HeldKey]| -> Vec<HeldKey> {
+            let others = held.iter().filter(|k| k.id() != b.id()).cloned();
+            others.chain([b.clone()]).collect()
+        }
+    };
+    keys.change(&listed, hold(KeyState::Staged)).await.unwrap();
+    settle().await;
+    assert!(own.current().missing_keys.is_empty());
+    assert_eq!(health.to_json()["didDocumentKeys"], "ok");
+    assert_eq!(signer.verification_method(), Some(a.id.clone()), "staged");
+
+    keys.change(&listed, hold(KeyState::Active)).await.unwrap();
+    settle().await;
+    assert_eq!(signer.verification_method(), Some(b.id.clone()));
+
+    // Refused while the document lists no other key: b stays.
+    let without = |id: &str| {
+        let id = id.to_string();
+        move |held: &[HeldKey]| -> Vec<HeldKey> {
+            held.iter().filter(|k| k.id() != id).cloned().collect()
+        }
+    };
+    keys.change(&listed, without(&a.id)).await.unwrap();
+    keys.change(&listed, without(&b.id)).await.unwrap_err();
+    settle().await;
+    assert_eq!(signer.verification_method(), Some(b.id.clone()));
+    shutdown.cancel();
+    task.await.unwrap();
 }
 
 /// A document of no proven version that lists a key again it had left out may be

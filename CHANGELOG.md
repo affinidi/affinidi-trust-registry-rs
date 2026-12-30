@@ -91,12 +91,20 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   last worked. See
   [Moving to another mediator](README.md#moving-to-another-mediator).
 
+- **A host can change the registry's private keys while it runs**, with
+  `TrustRegistry::held_keys` and the new module `held_keys`. The reply signer and
+  the mediator connections the registry opened use the change at once. A change
+  that would leave the registry without a key its DID document lists is refused.
+  The registry itself does not change its keys yet.
+
 ### Changed
 
 - **Breaking:** `messaging::service::start_managed_delivery` and `build_messaging`
   take the relationship store ready made, opened by the new
   `messaging::service::SharedRelationships`, which also runs its maintenance:
-  connections at several mediators share it.
+  connections at several mediators share it. They take the keys as
+  `held_keys::HeldKeys`, and `start_managed_delivery` also the registry's own
+  document.
 - A changed `MEDIATOR_DID` no longer gives up the mediator before at once: the
   registry receives there for 8 more days, if this release has run with it.
 - **Breaking:** `ServerConfig` has the field `own_document_state_path`;

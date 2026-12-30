@@ -7,10 +7,13 @@ use affinidi_tdk::{
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::error;
 use uuid::Uuid;
 
 use crate::didcomm::error::DIDCommError;
+use crate::held_keys::HeldKeys;
+use crate::own_did::OwnDocument;
 
 pub mod did_document;
 pub mod error;
@@ -45,12 +48,19 @@ pub(crate) async fn connect_profile(
     alias: &str,
     did: &str,
     mediator_did: &str,
-    secrets: Vec<Secret>,
+    keys: &HeldKeys,
     live_stream: bool,
 ) -> Result<(Arc<ATM>, Arc<ATMProfile>), DIDCommError> {
-    let tdk_profile = TDKProfile::new(alias, did, Some(mediator_did), secrets);
+    let tdk_profile = TDKProfile::new(alias, did, Some(mediator_did), Vec::new());
+    let resolver = keys
+        .resolver()
+        .await
+        .map_err(|e| DIDCommError::Messaging(format!("the registry's keys: {e}")))?;
     let tdk = TDK::new(
-        TDKConfig::builder().with_load_environment(false).build()?,
+        TDKConfig::builder()
+            .with_load_environment(false)
+            .with_secrets_resolver(resolver)
+            .build()?,
         None,
     )
     .await?;
@@ -66,6 +76,70 @@ pub(crate) async fn connect_profile(
     Ok((Arc::new(atm), profile))
 }
 
+/// Keeps a connection of the registry's own to what changes while it is open:
+/// the SDK reads the registry's DID document again when the registry follows a
+/// new one or holds other keys, and opens TSP messages sealed to a key the
+/// document does not list. The keys themselves are in the resolver the
+/// connections share.
+pub(crate) struct KeptCurrent {
+    pub(crate) atm: Arc<ATM>,
+    pub(crate) profile: Arc<ATMProfile>,
+    pub(crate) keys: HeldKeys,
+    pub(crate) own_document: Option<OwnDocument>,
+    /// Whether this connection receives TSP.
+    pub(crate) opens_tsp: bool,
+}
+
+impl KeptCurrent {
+    /// Name the unlisted keys now, and go on until the guard is dropped.
+    pub(crate) async fn start(self) -> DropGuard {
+        let mut keys = self.keys.subscribe();
+        let mut document = self.own_document.as_ref().map(OwnDocument::subscribe);
+        self.name_unlisted_keys().await;
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let changed = async {
+                    match &mut document {
+                        Some(document) => document.changed().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = stopped.cancelled() => return,
+                    Ok(()) = keys.changed() => self.name_unlisted_keys().await,
+                    Ok(()) = changed => {}
+                    else => return,
+                }
+                self.atm.profile_keys_changed(&self.profile).await;
+            }
+        });
+        stop.drop_guard()
+    }
+
+    async fn name_unlisted_keys(&self) {
+        #[cfg(feature = "tsp")]
+        if self.opens_tsp {
+            // Only keys of this DID, as the SDK demands.
+            let own = format!("{}#", self.profile.inner.did);
+            let mut ids = self.keys.unlisted_decryption_ids();
+            ids.retain(|id| id.starts_with(&own));
+            let named = self
+                .atm
+                .profile_set_tsp_decryption_kids(&self.profile, ids)
+                .await;
+            if let Err(e) = named {
+                error!(
+                    "TSP messages sealed to a key the DID document does not list stay closed: {e}"
+                );
+            }
+        }
+        #[cfg(not(feature = "tsp"))]
+        let _ = self.opens_tsp;
+    }
+}
+
 /// `connect_profile` for callers outside the crate (the integration tests
 /// act as DIDComm clients with it).
 pub async fn prepare_atm_and_profile(
@@ -75,7 +149,8 @@ pub async fn prepare_atm_and_profile(
     secrets: Vec<Secret>,
     live_stream: bool,
 ) -> Result<(Arc<ATM>, Arc<ATMProfile>), Box<dyn std::error::Error>> {
-    Ok(connect_profile(alias, service_did, mediator_did, secrets, live_stream).await?)
+    let keys = HeldKeys::new(&secrets);
+    Ok(connect_profile(alias, service_did, mediator_did, &keys, live_stream).await?)
 }
 
 #[cfg(test)]

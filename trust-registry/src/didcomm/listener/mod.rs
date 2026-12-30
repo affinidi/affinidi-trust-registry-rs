@@ -1,4 +1,7 @@
+use crate::didcomm::KeptCurrent;
 use crate::didcomm::error::DIDCommError;
+use crate::held_keys::HeldKeys;
+use crate::own_did::OwnDocument;
 use crate::storage::repository::TrustRecordAdminRepository;
 use std::sync::Arc;
 use std::time::Duration;
@@ -245,6 +248,8 @@ pub(crate) struct ListenerContext {
     pub(crate) repository: Arc<dyn TrustRecordAdminRepository>,
     pub(crate) tasks: crate::trust_tasks::TaskHandler,
     pub(crate) source: DidCommSource,
+    pub(crate) keys: HeldKeys,
+    pub(crate) own_document: Option<OwnDocument>,
     #[cfg(feature = "tsp")]
     pub(crate) relationships: Arc<crate::messaging::service::SharedRelationships>,
 }
@@ -261,6 +266,8 @@ async fn start_one_did_listener(
         repository,
         tasks,
         source,
+        keys,
+        own_document,
         ..
     } = context;
     let profile_config = config.profile_config.clone();
@@ -295,7 +302,9 @@ async fn start_one_did_listener(
             if config.transport_flags.tsp {
                 let relationships = context.relationships.get().await?;
                 return crate::messaging::service::start_managed_delivery(
-                    profile_config,
+                    &profile_config,
+                    keys,
+                    own_document,
                     config,
                     relationships,
                     Arc::new(handler),
@@ -307,7 +316,8 @@ async fn start_one_did_listener(
             }
 
             Listener::build_listener(
-                profile_config.clone(),
+                &profile_config,
+                &keys,
                 &config.mediator_did,
                 handler,
                 shutdown,
@@ -371,6 +381,18 @@ async fn start_one_did_listener(
     );
 
     let atm = listener.atm.clone();
+    let _current = if owns_connection {
+        let kept = KeptCurrent {
+            atm: atm.clone(),
+            profile: listener.profile.clone(),
+            keys,
+            own_document,
+            opens_tsp: false,
+        };
+        Some(kept.start().await)
+    } else {
+        None
+    };
     let result = Arc::new(listener.with_health(health))
         .start_listening(config)
         .await;

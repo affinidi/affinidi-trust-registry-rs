@@ -57,6 +57,7 @@ pub mod didcomm;
 pub mod domain;
 pub mod embed;
 pub mod health;
+pub mod held_keys;
 pub mod http;
 pub mod mediator_acl;
 pub mod own_did;
