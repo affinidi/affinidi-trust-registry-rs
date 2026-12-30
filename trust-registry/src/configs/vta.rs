@@ -59,8 +59,8 @@ use vta_sdk::client::{SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::DidSecretsBundle;
-use vta_sdk::integration::{
-    AllowedTransports, SecretCache, TransportPreference, VtaServiceConfig, startup,
+use vta_sdk::integration::{FallbackReason, 
+    AllowedTransports, SecretCache, TransportPreference, VtaServiceConfig, startup_with_reason,
 };
 use vta_sdk::protocol::matching::Protocol;
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
@@ -363,6 +363,19 @@ fn bundle_secrets(bundle: &DidSecretsBundle) -> Result<Vec<Secret>, String> {
         .collect()
 }
 
+/// Why the VTA gave no keys. Nothing the VTA sent is in it.
+fn no_new_keys(reason: Option<FallbackReason>) -> &'static str {
+    match reason {
+        Some(FallbackReason::AuthDenied) => {
+            "the VTA refused the registry's credential or its access to the context; check \
+             TR_VTA_CREDENTIAL and the registry's role at the VTA"
+        }
+        Some(FallbackReason::Timeout) => "the VTA did not answer in time",
+        // The SDK does not tell these apart.
+        _ => "the VTA was not reached, or answered with an error",
+    }
+}
+
 /// Authenticate to the configured VTA and pull the Trust Registry's identity.
 ///
 /// The keys are handed over as loaded, never through JSON: a hybrid TSP key
@@ -383,7 +396,8 @@ pub async fn startup_profile(
              unreachable: {e}"
         );
     }
-    let result = startup(&vta.service_config(), cache).await.map_err(|e| {
+    let started = startup_with_reason(&vta.service_config(), cache).await;
+    let (result, kept) = started.map_err(|e| {
         format!(
             "VTA startup failed (transports allowed by TR_VTA_TRANSPORTS: {}): {e}",
             vta.transports
@@ -395,7 +409,8 @@ pub async fn startup_profile(
         None => warn!(
             target: VTA_TRANSPORT_TARGET,
             allowed = %vta.transports,
-            "the VTA was not reached: the registry starts on the keys kept from an earlier start"
+            "{}: the registry starts on the keys kept from an earlier start",
+            no_new_keys(kept)
         ),
     }
 
@@ -425,6 +440,14 @@ mod tests {
         ] {
             unsafe { std::env::remove_var(k) };
         }
+    }
+
+    #[test]
+    fn a_refusal_is_not_logged_as_an_unreachable_vta() {
+        let refused = no_new_keys(Some(FallbackReason::AuthDenied));
+        assert!(refused.contains("refused") && !refused.contains("reached"));
+        assert!(no_new_keys(Some(FallbackReason::Unreachable)).contains("not reached"));
+        assert!(no_new_keys(Some(FallbackReason::Timeout)).contains("in time"));
     }
 
     #[test]
