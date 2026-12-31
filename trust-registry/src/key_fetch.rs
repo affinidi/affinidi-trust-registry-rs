@@ -297,7 +297,8 @@ impl KeyFetch {
             Err(FetchError::Withdrawn) => {
                 let withdrawal = Withdrawal::of(&self.kept, &*self.source).await;
                 if withdrawal.is_of_these_keys(&self.kept) {
-                    self.withdraw("the VTA has withdrawn them").await;
+                    let after = self.kept.withdraw();
+                    self.withdraw(after, "the VTA has withdrawn them").await;
                 } else {
                     self.health
                         .set_keys_refused(Some(KeysRefused::OfAnotherContext));
@@ -323,7 +324,7 @@ impl KeyFetch {
     }
 
     /// Give up every key.
-    async fn withdraw(&mut self, why: &str) {
+    async fn withdraw(&mut self, after: KeptKeys, why: &str) {
         self.signer.withdraw();
         self.keys.withdraw().await;
         // Older than the refusal.
@@ -335,7 +336,7 @@ impl KeyFetch {
             .iter()
             .map(|key| key.held().id().to_string())
             .collect();
-        self.kept = self.kept.withdraw();
+        self.kept = after;
         self.health.set_keys_refused(Some(KeysRefused::Withdrawn));
         error!(
             security_alert = true,
@@ -569,9 +570,8 @@ impl KeyFetch {
             return;
         }
         if after.active().is_empty() {
-            return self
-                .withdraw("its DID document marks them as revoked")
-                .await;
+            let why = "its DID document marks them as revoked";
+            return self.withdraw(after.withdraw(), why).await;
         }
         for key in self.kept.keys() {
             if listed.revokes(key.held().secret()) {

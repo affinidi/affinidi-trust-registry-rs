@@ -1206,6 +1206,11 @@ cache needs a configured backend** — or, for development only,
 these variables, and the registry cannot start while the VTA is unreachable.
 `TR_SECRETS_SEED` is read-only and cannot hold the cache.
 
+Releases before 0.32 kept the cache in the profile bundle's slot. It is emptied once the
+new one is written. A key there that the registry no longer uses is not destroyed, since
+the older cache does not say who gave it, but locked away under `lockedAway`, where no
+release reads it; the log names it. Erase it once you know that it is not needed.
+
 The registry's DID is a VTA-managed `did:webvh`; its keys can be rotated in place
 via the `registry/did/rotate` admin Trust Task (admin-DID + proof gated, by an
 admin that `ADMIN_AUTHORITIES` lists for the registry's own DID). A current VTA

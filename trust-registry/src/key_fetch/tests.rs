@@ -682,6 +682,10 @@ async fn an_incomplete_release_takes_nothing_away() {
             assert_eq!(fetch.kept.version_by(&by()), Some(3), "{kind}");
         }
 
+        // Nor does an older one, which has them all.
+        fetch.take_up(release(2, &all, &[])).await;
+        assert_eq!(registry.states(), held, "{kind}");
+
         // One that takes its place is used, and the missing one only decrypts.
         let new = make(kind, "new", 2);
         let mut both = all.clone();

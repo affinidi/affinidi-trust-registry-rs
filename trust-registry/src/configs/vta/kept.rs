@@ -61,6 +61,11 @@ impl KeptKey {
         &self.held
     }
 
+    /// As a cache keeps it.
+    pub(super) fn to_value(&self) -> Result<serde_json::Value, String> {
+        serde_json::to_value(&self.entry).map_err(|e| e.to_string())
+    }
+
     /// Whether it retires and its hold is over.
     pub(crate) fn expired(&self) -> bool {
         !self.state.keep_at(SystemTime::now())
@@ -115,6 +120,8 @@ pub(crate) struct KeptKeys {
     keys: Vec<KeptKey>,
     /// The public keys that were withdrawn, which are never used again.
     withdrawn: Vec<String>,
+    /// Those of them the DID's log marks as revoked.
+    revoked: Vec<String>,
 }
 
 /// The part of the file beside the [`DidSecretsBundle`].
@@ -127,6 +134,8 @@ struct Held {
     incomplete: Option<ReleasedBy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     withdrawn: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked: Vec<String>,
     keys: Vec<Waiting>,
 }
 
@@ -161,6 +170,7 @@ impl KeptKeys {
             incomplete: None,
             keys: Vec::new(),
             withdrawn: Vec::new(),
+            revoked: Vec::new(),
         }
     }
 
@@ -178,6 +188,7 @@ impl KeptKeys {
             incomplete: None,
             keys: keys.collect::<Result<_, _>>()?,
             withdrawn: Vec::new(),
+            revoked: Vec::new(),
         })
     }
 
@@ -189,6 +200,7 @@ impl KeptKeys {
             kept.version = held.bundle_version;
             kept.incomplete = held.incomplete;
             kept.withdrawn = held.withdrawn;
+            kept.revoked = held.revoked;
             for key in held.keys {
                 let state = match key.hold_until {
                     _ if key.replaced => ReleasedKeyState::Active,
@@ -222,6 +234,7 @@ impl KeptKeys {
                 bundle_version: self.version,
                 incomplete: self.incomplete.clone(),
                 withdrawn: self.withdrawn.clone(),
+                revoked: self.revoked.clone(),
                 keys: waiting
                     .iter()
                     .map(|key| Waiting {
@@ -262,15 +275,21 @@ impl KeptKeys {
             incomplete: None,
             keys: Vec::new(),
             withdrawn,
+            revoked: self.revoked.clone(),
         }
+    }
+
+    pub(super) fn is_revoked(&self, public: &str) -> bool {
+        self.revoked.iter().any(|key| key == public)
     }
 
     /// These without the keys `gone` names, which are never used again.
     pub(crate) fn revoked(&self, gone: impl Fn(&KeptKey) -> bool) -> Self {
         let mut kept = self.without(|key| gone(key));
-        let revoked = self.keys.iter().filter(|key| gone(key));
-        kept.withdrawn
-            .extend(revoked.map(|key| key.held.public().to_string()));
+        for key in self.keys.iter().filter(|key| gone(key)) {
+            kept.withdrawn.push(key.held.public().to_string());
+            kept.revoked.push(key.held.public().to_string());
+        }
         kept
     }
 
@@ -299,6 +318,7 @@ impl KeptKeys {
     pub(crate) fn not_withdrawn(mut self, before: &Self) -> Result<Self, String> {
         before.refuses(&self.keys)?;
         self.withdrawn = before.withdrawn.clone();
+        self.revoked = before.revoked.clone();
         Ok(self)
     }
 
@@ -315,6 +335,10 @@ impl KeptKeys {
 
     pub(crate) fn keys(&self) -> &[KeptKey] {
         &self.keys
+    }
+
+    pub(super) fn has(&self, public: &str) -> bool {
+        self.keys.iter().any(|key| key.held.public() == public)
     }
 
     pub(crate) fn held(&self) -> Vec<HeldKey> {
@@ -398,6 +422,7 @@ impl KeptKeys {
                 incomplete: None,
                 keys,
                 withdrawn: self.withdrawn.clone(),
+                revoked: self.revoked.clone(),
             },
             missing,
             destroyed,
