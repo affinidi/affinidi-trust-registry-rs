@@ -136,6 +136,9 @@ pub struct RegistryHealth {
     /// What signs the registry's replies. Unset for a registry without a DID,
     /// which has no replies to sign.
     reply_signer: OnceLock<ReplySigner>,
+    /// The keys the VTA gave, whose cache may not be writable.
+    #[cfg(feature = "vta")]
+    vta_keys: OnceLock<Arc<crate::configs::vta::VtaKeys>>,
     storage: StorageProbe,
 }
 
@@ -230,6 +233,18 @@ impl DidDocumentState {
 /// before that is reported as degraded.
 pub const DID_DOCUMENT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
+/// The `warning` while the VTA refuses the keys and the registry goes on with those it
+/// holds. The context is in the log: `/health` is open to anyone.
+const VTA_REFUSES_KEYS: &str = "the VTA gives the registry no keys. It goes on with those it \
+     holds, but does not hear of a change or a withdrawal of them. Check that TR_VTA_CONTEXT_ID \
+     names the context of the registry's DID, and then the rights of TR_VTA_CREDENTIAL at the VTA; \
+     see the registry's log";
+
+/// The `warning` while the VTA offline cache cannot be written.
+const CANNOT_RECORD_KEYS: &str = "the VTA offline cache cannot be written, so the registry cannot \
+     record a withdrawal of its keys, and a restart without the VTA would use them again. Make it \
+     writable before the next restart; see the registry's log";
+
 /// What the VTA's refusal of the registry's keys means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "vta"), allow(dead_code))]
@@ -252,6 +267,9 @@ struct DidDocument {
     cannot_decrypt: bool,
     unsaved: bool,
     keys_refused: Option<KeysRefused>,
+    /// Whether the VTA, when it last answered, refused the keys; `None` before its
+    /// first answer.
+    vta_refuses_keys: Option<bool>,
 }
 
 #[derive(Default)]
@@ -298,6 +316,8 @@ impl RegistryHealth {
             transports: RwLock::new(None),
             did_document: RwLock::default(),
             reply_signer: OnceLock::new(),
+            #[cfg(feature = "vta")]
+            vta_keys: OnceLock::new(),
             storage: StorageProbe::default(),
         }
     }
@@ -379,6 +399,22 @@ impl RegistryHealth {
     /// both directions. Only the first signer attached is used.
     pub(crate) fn attach_reply_signer(&self, signer: ReplySigner) {
         let _ = self.reply_signer.set(signer);
+    }
+
+    /// Report whether the cache of `keys` can be written, whenever `/health` asks.
+    #[cfg(feature = "vta")]
+    pub(crate) fn attach_vta_keys(&self, keys: Arc<crate::configs::vta::VtaKeys>) {
+        let _ = self.vta_keys.set(keys);
+    }
+
+    #[cfg(feature = "vta")]
+    fn cannot_record_keys(&self) -> bool {
+        self.vta_keys.get().is_some_and(|keys| keys.unwritable())
+    }
+
+    #[cfg(not(feature = "vta"))]
+    fn cannot_record_keys(&self) -> bool {
+        false
     }
 
     /// Whether replies are signed; `None` when nothing is attached.
@@ -507,6 +543,13 @@ impl RegistryHealth {
     #[cfg(feature = "vta")]
     pub(crate) fn set_keys_refused(&self, refused: Option<KeysRefused>) {
         write(&self.did_document).keys_refused = refused;
+    }
+
+    /// Record whether the VTA refuses the registry the keys of its context, which is
+    /// no fault while the registry goes on with those it holds.
+    #[cfg(feature = "vta")]
+    pub(crate) fn set_vta_refuses_keys(&self, refuses: bool) {
+        write(&self.did_document).vta_refuses_keys = Some(refuses);
     }
 
     /// Current write-path status, as `/health` reports it.
@@ -646,7 +689,9 @@ impl RegistryHealth {
             );
         }
 
-        if replies_signed == Some(false) {
+        let did_document = *read(&self.did_document);
+        // Without keys it may use, why that is says more.
+        if replies_signed == Some(false) && did_document.keys_refused.is_none() {
             details.push(
                 "the registry does not hold the signing keys its DID document asks for, so \
                  its replies go out unsigned; see the registry's log"
@@ -654,7 +699,6 @@ impl RegistryHealth {
             );
         }
 
-        let did_document = *read(&self.did_document);
         let did_document_fault = did_document_fault(&did_document);
         details.extend(did_document_fault.map(str::to_string));
 
@@ -690,6 +734,20 @@ impl RegistryHealth {
         if let Some(signed) = replies_signed {
             body["replySigning"] = (if signed { "ok" } else { "unavailable" }).into();
         }
+        if let Some(refuses) = did_document.vta_refuses_keys {
+            body["vtaKeys"] = (if refuses { "refused" } else { "ok" }).into();
+        }
+        let mut warnings = Vec::new();
+        // What a withdrawal means is in `detail`.
+        if did_document.vta_refuses_keys == Some(true) && did_document.keys_refused.is_none() {
+            warnings.push(VTA_REFUSES_KEYS);
+        }
+        if self.cannot_record_keys() {
+            warnings.push(CANNOT_RECORD_KEYS);
+        }
+        if !warnings.is_empty() {
+            body["warning"] = warnings.join("; ").into();
+        }
         if let Some(full) = tsp_full {
             body["tspRelationships"] = (if full { "full" } else { "ok" }).into();
         }
@@ -718,10 +776,10 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
         }
         Some(KeysRefused::OfAnotherContext) => {
             return Some(
-                "the VTA refuses keys for the context the registry asks, which is not the one of \
-                 its DID: the registry does not use its keys until the VTA releases them. Correct \
-                 TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL and restart, or record the DID on the \
-                 context at the VTA",
+                "TR_VTA_CONTEXT_ID names a context that is not the one of the registry's DID. The \
+                 registry keeps its own keys, and does not use them until the VTA releases them. \
+                 Correct TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL and restart, or record the DID on \
+                 the context at the VTA",
             );
         }
         Some(KeysRefused::Undecided) => {

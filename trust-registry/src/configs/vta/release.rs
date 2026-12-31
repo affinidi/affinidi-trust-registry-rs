@@ -11,6 +11,7 @@
 //! nothing of 2.0: a plain `permissionDenied` while the registry runs, which a VTA
 //! without 2.0 can give before it looks at the request.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -231,6 +232,8 @@ pub struct VtaKeys {
     now: Mutex<KeptKeys>,
     /// Whether the VTA gave them at this start; else they are from the cache.
     fresh: bool,
+    /// Whether the cache could not be written when that was last tried.
+    unwritable: AtomicBool,
 }
 
 impl std::fmt::Debug for VtaKeys {
@@ -243,11 +246,17 @@ impl std::fmt::Debug for VtaKeys {
 }
 
 impl VtaKeys {
-    pub(super) fn new(cache: VtaSecretCache, start: KeptKeys, fresh: bool) -> Self {
+    pub(super) fn new(
+        cache: VtaSecretCache,
+        start: KeptKeys,
+        fresh: bool,
+        unwritable: bool,
+    ) -> Self {
         Self {
             cache,
             now: Mutex::new(start),
             fresh,
+            unwritable: AtomicBool::new(unwritable),
         }
     }
 
@@ -266,6 +275,15 @@ impl VtaKeys {
         *self.now.lock().unwrap_or_else(PoisonError::into_inner) = keys.clone();
     }
 
+    /// Whether a change of the keys cannot be recorded for the next start.
+    pub(crate) fn unwritable(&self) -> bool {
+        if self.unwritable.load(Ordering::Relaxed) && matches!(self.cache.writable(), Some(Ok(())))
+        {
+            self.unwritable.store(false, Ordering::Relaxed);
+        }
+        self.unwritable.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn fresh(&self) -> bool {
         self.fresh
     }
@@ -281,7 +299,9 @@ impl KeyStore for VtaKeys {
         // Without a cache, which was warned about at the start, the next start
         // asks the VTA again.
         if self.cache.check().is_ok() {
-            self.cache.save(keys).await?;
+            let saved = self.cache.save(keys).await;
+            self.unwritable.store(saved.is_err(), Ordering::Relaxed);
+            saved?;
         }
         self.set(keys);
         Ok(())

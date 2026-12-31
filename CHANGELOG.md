@@ -113,6 +113,18 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   older than the last is not used. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
 
+- **`/health` shows when the VTA refuses the registry's keys.** `vtaKeys` is
+  `refused` and `warning` says what to check, `TR_VTA_CONTEXT_ID` first, while
+  `status` stays `OK`: the registry goes on with the keys it holds. The log names
+  the context that was asked and, when it is another, the one the keys came from.
+  Before, a wrong context showed only as a missing right in the log.
+  When the registry keeps its keys without using them, because the context is not that
+  of its DID, `detail` says so and no longer that its keys are withdrawn.
+- **`/health` warns when the VTA offline cache cannot be written**, also at a start
+  that has nothing to write (for a cloud secret store only once a write has failed).
+  A withdrawal of the keys could then not be recorded. Make the cache writable before
+  the next restart.
+
 ### Changed
 
 - **The registry gives up its keys when the VTA withdraws them** (`vta` feature). On the

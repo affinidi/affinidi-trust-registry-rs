@@ -714,6 +714,12 @@ impl TrustRegistryBuilder {
         }
         let held_keys = held_keys(&self.config.didcomm_config);
         #[cfg(feature = "vta")]
+        if self.config.didcomm_config.fetches_keys()
+            && let Some(keys) = &self.config.didcomm_config.vta_keys
+        {
+            health.attach_vta_keys(keys.clone());
+        }
+        #[cfg(feature = "vta")]
         if held_keys.withdrawn()
             && let Some(signer) = &signer
         {

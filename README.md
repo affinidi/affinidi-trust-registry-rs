@@ -392,7 +392,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 
 ### Health
 
-`GET /health` answers `200` while the process is serving reads, even when a dependency is failing: restarting rarely fixes an unreachable mediator, and reads still work. What is wrong is in the body. `status` is `"OK"`, or `"degraded"` when one of the fields below reports a failure, and `detail` then says which, without the underlying error (that is in the log). Every field other than `status` and `writes` may be absent, and a monitor should ignore fields it does not know.
+`GET /health` answers `200` while the process is serving reads, even when a dependency is failing: restarting rarely fixes an unreachable mediator, and reads still work. What is wrong is in the body. `status` is `"OK"`, or `"degraded"` when one of the fields below reports a failure, and `detail` then says which, without the underlying error (that is in the log). `warning` names something to look into that is no failure yet; it does not change `status`. Every field other than `status` and `writes` may be absent, and a monitor should ignore fields it does not know.
 
 | Field | Values | Meaning |
 |---|---|---|
@@ -404,6 +404,8 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `didDocumentKeys` | `ok`, `missing` | Whether the registry holds every key its followed DID document lists for signing and key agreement; the log names those it lacks. Degraded when one is for key agreement, since messages sealed to it cannot be opened. Absent until a document with a proven version was read. |
 | `mediators` | a list | Only while the registry receives at more than one mediator ([Moving to another mediator](#moving-to-another-mediator)): the `did` of each, its `role` (`current`, `next` or `leaving`), its own `writes`, and `until` for one it is leaving. `writes` at the top level is then that of the `current` ones. |
 | `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are fetched from the VTA, or, without one, loaded at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
+| `vtaKeys` | `ok`, `refused` | Only with a VTA, once it has answered the running registry: whether it gives the registry the keys of `TR_VTA_CONTEXT_ID`. `refused` is not degraded while the registry goes on with the keys it holds, but it then does not hear of a change or a withdrawal of them; `warning` says what to check, the context first. An unreachable VTA changes nothing here. |
+| `warning` | text | Something to correct that does not disturb the service now: the VTA refuses the registry's keys (`vtaKeys`), or the VTA offline cache cannot be written, so that a withdrawal of the keys could not be recorded. `status` stays `OK`. The start finds such a cache out for the plaintext file; with any other secret store the warning comes only after a write has failed. |
 | `tspRelationships` | `ok`, `full` | See `TR_TSP_MAX_RELATIONSHIPS`. |
 | `givenUpMessages` | number | Messages the DIDComm listener deleted from the mediator after they failed to be handled five times over at least ten minutes, since start. Present while the pickup listener runs. |
 
@@ -1299,6 +1301,11 @@ restart asks at once. The VTA gives the same answer when the DID was only taken 
 context. Put it back, and the registry takes the same keys again when the VTA releases
 them and the DID document lists them. When the registry has seen the DID on the context
 both before such an answer and after it, the old keys stay out for good. A DID other than a `did:webvh` or `did:scid` needs the restart.
+
+The registry records that in its offline cache. When it cannot, because the cache is not
+writable, it does not use the keys either, logs a `security_alert` at each try, and
+`/health` has a `warning`. **Do not restart it before the cache can be written again:** a
+start while the VTA cannot be reached would find the withdrawn keys there and use them.
 
 A key that the DID document marks as `revoked` is destroyed as soon as the registry
 follows that version, and is never used again, whatever the VTA releases and under

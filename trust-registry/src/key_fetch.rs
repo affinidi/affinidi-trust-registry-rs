@@ -62,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vta_sdk::client::ContextSecretsRelease;
 
-use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy};
+use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy, refused_keys};
 use crate::health::{KeysRefused, RegistryHealth};
 use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
 use crate::own_did::{Followed, OwnDocument, proves_versions};
@@ -333,6 +333,7 @@ impl KeyFetch {
         match fetched {
             Ok(release) => {
                 self.had_the_did = false;
+                self.health.set_vta_refuses_keys(false);
                 if self.document.current().document.is_some() {
                     self.take_up(release).await;
                 } else if !release.is_empty() && !self.kept.is_stopped() {
@@ -365,10 +366,25 @@ impl KeyFetch {
                         warn!("that the VTA refused the keys could not be saved: {e}");
                     }
                 }
-                self.gave_none(&e);
+                self.refused_them(&e);
             }
-            Err(FetchError::Refused(e) | FetchError::Failed(e)) => self.gave_none(&e),
+            Err(FetchError::Refused(e)) => self.refused_them(&e),
+            Err(FetchError::Failed(e)) => self.gave_none(&e),
         }
+    }
+
+    /// The VTA was reached and refuses. That says nothing of the keys held, but the
+    /// registry would not hear of a change or a withdrawal of them either.
+    fn refused_them(&self, e: &str) {
+        self.health.set_vta_refuses_keys(true);
+        let e = refused_keys(&self.source.released_by(), Some(&self.kept), e);
+        if self.kept.is_stopped() || !self.document.current().missing_keys.is_empty() {
+            return self.gave_none(&e);
+        }
+        warn!(
+            "the registry goes on with its keys, which the VTA does not confirm; the VTA is asked \
+             again: {e}"
+        );
     }
 
     fn gave_none(&self, e: &str) {
