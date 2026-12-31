@@ -218,6 +218,16 @@ async fn keys_change_under_an_open_tsp_connection() {
     keys_change_under_an_open_connection(true, true).await;
 }
 
+async fn until(server: &trust_registry::server::ServerHandle, status: WriteStatus) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while server.health().write_status() != status {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the status never became {status:?}"));
+}
+
 /// With its keys withdrawn the registry leaves the mediator, whatever its document
 /// lists, and comes back when it is given keys.
 async fn a_registry_without_keys_leaves_the_mediator(tsp: bool) {
@@ -231,11 +241,12 @@ async fn a_registry_without_keys_leaves_the_mediator(tsp: bool) {
 
     keys.withdraw().await;
     assert!(keys.current().is_empty() && keys.withdrawn());
-    // Every connection and the signer are done with them.
+    // Every connection and the signer are done with them. The connections are closed
+    // after that.
     tokio::time::timeout(Duration::from_secs(15), keys.taken_up())
         .await
-        .expect("the connections are closed");
-    assert_eq!(server.health().write_status(), WriteStatus::Unavailable);
+        .expect("the connections have let go of the keys");
+    until(&server, WriteStatus::Unavailable).await;
     let unanswered = ask(&env, &client, &identity.did, false);
     tokio::time::timeout(Duration::from_secs(4), unanswered)
         .await
@@ -246,13 +257,7 @@ async fn a_registry_without_keys_leaves_the_mediator(tsp: bool) {
     let listed = Original(identity.secrets.clone());
     keys.change(&listed, |_| given).await.unwrap();
     assert!(!keys.withdrawn());
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while server.health().write_status() != WriteStatus::Ok {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("it connects again");
+    until(&server, WriteStatus::Ok).await;
     ask(&env, &client, &identity.did, false).await;
 
     server.shutdown().await;
