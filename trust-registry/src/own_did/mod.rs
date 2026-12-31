@@ -26,10 +26,8 @@
 //! # Keys the registry does not hold
 //!
 //! They never sign: [`ReplySigner::adopt`] chooses among the keys held. They
-//! are named in the log and on `/health`. A part that fetches keys while the
-//! registry runs waits on [`OwnDocument::subscribe`] for
-//! [`Followed::missing_keys`], takes up the keys, and has the document read
-//! again ([`OwnDocument::refresh`]).
+//! are named in the log and on `/health`. When the [`HeldKeys`] change while the
+//! registry runs, the choice is made again at once.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,7 +36,6 @@ use std::time::Duration;
 
 use affinidi_did_common::scid::same_reference;
 use affinidi_tdk::did_common::Document;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -51,7 +48,8 @@ mod record;
 use crate::configs::TrustRegistryConfig;
 use crate::didcomm::transport_capability::AdvertisedCheck;
 use crate::health::{DidDocumentState, RegistryHealth};
-use crate::trust_tasks::own_document::{key_agreement_methods, operational_methods};
+use crate::held_keys::{HeldKeys, Listed, User};
+use crate::trust_tasks::own_document::{ListedKeys, key_agreement_methods, operational_methods};
 use crate::trust_tasks::reply::{OwnPosture, ReplySigner};
 use mediators::{MediatorInUse, named_in};
 use read::{DocumentSource, DocumentVersion, PublishedDocument, ReadError};
@@ -75,6 +73,15 @@ pub struct Followed {
     /// The keys it lists for operational messages or key agreement that the
     /// registry does not hold.
     pub missing_keys: Vec<String>,
+}
+
+impl Followed {
+    /// What [`HeldKeys::change`] checks the keys against; `None` until a
+    /// document of a proven version was read.
+    pub fn listed_keys(&self) -> Option<impl Listed + use<>> {
+        let document = parse(self.document.as_deref()?).ok()?;
+        Some(ListedKeys::of(&document))
+    }
 }
 
 /// A handle on the registry's own DID document. Clones share it.
@@ -108,8 +115,12 @@ pub(crate) struct Follower {
     own: OwnDocument,
     source: Arc<dyn DocumentSource>,
     signer: ReplySigner,
-    /// The keys held, for naming those that are not.
-    secrets: Vec<Secret>,
+    keys: HeldKeys,
+    /// For [`run`](Self::run), from the beginning: a host can change the keys
+    /// before the task first runs.
+    user: Option<User>,
+    /// The last good document, to choose among other keys by.
+    document: Option<Document>,
     health: Arc<RegistryHealth>,
     advertised: AdvertisedCheck,
     record: Record,
@@ -126,8 +137,8 @@ pub(crate) struct Follower {
 }
 
 impl Follower {
-    /// Start from the document last read, of the registry whose keys `signer`
-    /// chooses. `connects`: the registry opens its mediator connection itself,
+    /// Start from the document last read, of the registry whose `keys` `signer`
+    /// chooses among. `connects`: the registry opens its mediator connection itself,
     /// so the document and the configuration say which.
     ///
     /// # Errors
@@ -135,12 +146,16 @@ impl Follower {
     pub(crate) fn open(
         config: &TrustRegistryConfig,
         signer: ReplySigner,
+        keys: HeldKeys,
         source: Option<Arc<dyn DocumentSource>>,
         health: Arc<RegistryHealth>,
         connects: bool,
     ) -> Result<Self, String> {
         let path = config.server_config.own_document_state_path();
         let record = Record::load(&path, signer.did())?;
+        // `signer` was made with the keys there are now.
+        let user = keys.user();
+        user.has_taken_up();
         let mut follower = Self {
             own: OwnDocument {
                 current: Arc::new(watch::Sender::default()),
@@ -148,7 +163,9 @@ impl Follower {
             },
             source: source.unwrap_or_else(|| Arc::new(read::Network::default())),
             signer,
-            secrets: config.didcomm_config.profile_config.secrets.clone(),
+            keys,
+            user: Some(user),
+            document: None,
             health,
             advertised: AdvertisedCheck::new(&config.didcomm_config),
             record,
@@ -177,6 +194,7 @@ impl Follower {
         if let Some(newest) = follower.record.newest.clone() {
             let document = parse(&newest.document)?;
             follower.signer.adopt(&document)?;
+            follower.document = Some(document.clone());
             follower.publish(&newest, &document);
             follower.health.expect_did_document();
             info!(
@@ -211,10 +229,19 @@ impl Follower {
         let mut save_retry = RETRY_INITIAL;
         // Kept over the reads, so that none of them puts it off.
         let mut next_save = None;
+        let Some(mut keys) = self.user.take() else {
+            return;
+        };
         loop {
-            let read = tokio::select! {
-                _ = shutdown.cancelled() => return,
-                read = self.read() => read,
+            let read = loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    true = keys.changed() => {}
+                    read = self.read() => break read,
+                }
+                self.take_up_keys().await;
+                keys.has_taken_up();
             };
             let delay = match read.and_then(|published| self.take(published)) {
                 Ok(()) => {
@@ -242,6 +269,10 @@ impl Follower {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = self.own.wake.notified() => break,
+                    true = keys.changed() => {
+                        self.take_up_keys().await;
+                        keys.has_taken_up();
+                    }
                     _ = tokio::time::sleep_until(next_read) => break,
                     _ = tokio::time::sleep_until(save_at), if self.unsaved => {
                         self.save();
@@ -403,8 +434,27 @@ impl Follower {
         Ok(())
     }
 
+    /// Sign with the keys held now, and say which are missing. When it returns, no
+    /// reply is signed with another key any more.
+    async fn take_up_keys(&mut self) {
+        match self
+            .signer
+            .hold(&self.keys.active(), self.document.as_ref())
+        {
+            Ok(true) => self.signer.log_keys(),
+            Ok(false) => {}
+            // The document was adopted before.
+            Err(e) => error!("the registry's signing keys could not be chosen: {e}"),
+        }
+        if let (Some(proven), Some(document)) = (self.record.newest.clone(), self.document.clone())
+        {
+            self.publish(&proven, &document);
+        }
+        self.signer.settled().await;
+    }
+
     /// Let the document choose the signing keys and the posture.
-    fn adopt(&self, document: &Document) -> Result<(), ReadError> {
+    fn adopt(&mut self, document: &Document) -> Result<(), ReadError> {
         let changed = self
             .signer
             .adopt(document)
@@ -412,6 +462,7 @@ impl Follower {
         if changed && self.signer.holds_keys() {
             self.signer.log_keys();
         }
+        self.document = Some(document.clone());
         Ok(())
     }
 
@@ -421,7 +472,7 @@ impl Follower {
     /// the start.
     fn notice_returning_keys(&mut self, document: &Document) {
         let methods = operational_methods(document);
-        for key in &self.secrets {
+        for key in &self.keys.active() {
             let now = methods.iter().any(|method| method.is(key));
             match self.listed.get_mut(&key.id) {
                 Some(listed) => {
@@ -449,16 +500,17 @@ impl Follower {
     /// Tell the rest of the registry of a proven document.
     fn publish(&mut self, proven: &Proven, document: &Document) {
         self.advertised.check(Some(&proven.document), &self.health);
+        let held = self.keys.current();
         let not_held = |methods: Vec<crate::trust_tasks::own_document::ListedMethod>| {
             methods
                 .into_iter()
-                .filter(|method| !self.secrets.iter().any(|held| method.is(held)))
+                .filter(|method| !held.iter().any(|held| method.is(held.secret())))
                 .map(|method| method.id().to_string())
                 .collect::<Vec<_>>()
         };
         // A registry that holds no keys at all, such as one that only answers
         // over HTTP, misses none.
-        let (missing_keys, cannot_decrypt) = if self.secrets.is_empty() {
+        let (missing_keys, cannot_decrypt) = if held.is_empty() {
             (Vec::new(), false)
         } else {
             let decrypts = not_held(key_agreement_methods(document));

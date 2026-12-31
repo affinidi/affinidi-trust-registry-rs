@@ -56,8 +56,6 @@ use affinidi_tdk::messaging::config::ATMConfig;
 use affinidi_tdk::messaging::messages::compat::UnpackMetadata;
 use affinidi_tdk::messaging::profiles::ATMProfile;
 use affinidi_tdk::messaging::{ATM, DidCommTransport};
-use affinidi_tdk::secrets_resolver::SecretsResolver;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -65,6 +63,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::configs::{DidcommConfig, ProfileConfig};
+use crate::didcomm::KeptCurrent;
 use crate::didcomm::error::DIDCommError;
 use crate::didcomm::listener::MessageHandler;
 use crate::didcomm::listener::delivery::{
@@ -76,11 +75,13 @@ use crate::didcomm::listener::mediator_functions::{
     set_mediator_acl_mode,
 };
 use crate::health::RegistryHealth;
+use crate::held_keys::HeldKeys;
 use crate::messaging::kv::MessagingStore;
 use crate::messaging::relationship_store::{
     FjallRelationshipKv, RegistryRelationshipStore, mark_active,
 };
 use crate::messaging::tsp_inbound::{ControlDecision, decide_control};
+use crate::own_did::OwnDocument;
 use crate::trust_tasks::TaskHandler;
 use affinidi_messaging_sdk::RelationshipStore as _;
 use affinidi_messaging_sdk::protocols::tsp::RelationshipState;
@@ -188,12 +189,18 @@ impl SharedRelationships {
 /// that keeps its TSP relationships in `relationships`, apply the mediator ACL
 /// mode, and receive from `config.mediator_did` until `shutdown`.
 ///
+/// The connection uses `keys`, as they change, and not the secrets in
+/// `profile_config`.
+///
 /// Returns `Ok(())` after `shutdown`, and `Err` when the inbound stream ended
 /// on its own (the profile's websocket is gone), so `/health` reports why.
 /// Either way it waits for running handlers and shuts the ATM down (releasing
 /// the mediator's one-socket-per-DID slot) before returning.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_managed_delivery<H: MessageHandler>(
-    profile_config: ProfileConfig,
+    profile_config: &ProfileConfig,
+    keys: HeldKeys,
+    own_document: Option<OwnDocument>,
     config: Arc<DidcommConfig>,
     relationships: Arc<RegistryRelationshipStore>,
     handler: Arc<H>,
@@ -202,7 +209,7 @@ pub async fn start_managed_delivery<H: MessageHandler>(
     shutdown: CancellationToken,
 ) -> Result<(), DIDCommError> {
     let messaging = build_messaging(
-        profile_config.secrets,
+        &keys,
         &profile_config.did,
         &profile_config.alias,
         &config.mediator_did,
@@ -226,6 +233,15 @@ pub async fn start_managed_delivery<H: MessageHandler>(
         "[profile = {}] TSP relationship management active; receiving through the delivery layer",
         &profile_config.alias
     );
+    let _current = KeptCurrent {
+        atm: messaging.atm.clone(),
+        profile: messaging.profile.clone(),
+        keys,
+        own_document,
+        opens_tsp: true,
+    }
+    .start()
+    .await;
     let sink = Arc::new(RegistryInbound {
         atm: messaging.atm.clone(),
         profile: messaging.profile.clone(),
@@ -347,23 +363,25 @@ pub struct RegistryMessaging {
 /// holding the mediator's one-socket-per-DID slot. So must the caller, when it
 /// is done with the returned [`RegistryMessaging`].
 pub async fn build_messaging(
-    secrets: Vec<Secret>,
+    keys: &HeldKeys,
     did: &str,
     alias: &str,
     mediator_did: &str,
     relationship_store: Arc<RegistryRelationshipStore>,
 ) -> Result<RegistryMessaging, String> {
+    let resolver = keys
+        .resolver()
+        .await
+        .map_err(|e| format!("the registry's keys: {e}"))?;
     let tdk_config = TDKConfig::builder()
         .with_load_environment(false)
+        .with_secrets_resolver(resolver)
         .build()
         .map_err(|e| format!("build TDK config: {e}"))?;
 
     let tdk = TDKSharedState::new(tdk_config)
         .await
         .map_err(|e| format!("create TDK shared state: {e}"))?;
-    for secret in secrets {
-        tdk.secrets_resolver().insert(secret).await;
-    }
 
     // Persist TSP relationship state so it survives a restart. Without it, a
     // restarted registry forgets every peer and — by Rev 3 §7.2.2 — silently

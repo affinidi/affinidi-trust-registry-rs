@@ -1782,6 +1782,10 @@ Keys the document lists and the registry does not hold never sign. The log names
 them and `/health` reports `"didDocumentKeys": "missing"`. Restart the registry
 once its key store holds them.
 
+Give a new key an id of its own. A mediator connection finds a key by its id alone,
+over DIDComm and TSP, so of two keys with one id only one opens messages, and those
+still on their way to the other are lost. The log warns of it.
+
 #### Moving to another mediator
 
 The registry can receive at its old and its new mediator at the same time, so it

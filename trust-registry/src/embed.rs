@@ -69,6 +69,7 @@ use crate::configs::TrustRegistryConfig;
 use crate::dedup::{MemoryMessageIdStore, MessageIdStore};
 use crate::didcomm::listener::DidCommSource;
 use crate::health::{RegistryHealth, WriteStatus};
+use crate::held_keys::HeldKeys;
 use crate::http::application_routes;
 use crate::http::query_auth::QueryGate;
 use crate::own_did::mediators::MediatorInUse;
@@ -105,6 +106,8 @@ pub struct TrustRegistry {
     /// Who may ask the HTTP query routes; shared by every
     /// [`router`](Self::router), with its bearer-token key cache.
     pub(crate) query_gate: Arc<QueryGate>,
+    /// The registry's private keys, which every connection of its own uses.
+    pub(crate) held_keys: HeldKeys,
     /// The registry's DID document as published. `None` without a DID.
     pub(crate) own_document: Option<OwnDocument>,
     /// The mediators to receive at, for a registry that connects itself.
@@ -308,6 +311,14 @@ impl TrustRegistry {
     /// have read again. `None` for a registry without a DID.
     pub fn own_document(&self) -> Option<&OwnDocument> {
         self.own_document.as_ref()
+    }
+
+    /// The registry's private keys. The reply signer and the mediator connections
+    /// the registry opened take up a change of them ([`HeldKeys::change`]) a
+    /// moment later; [`HeldKeys::taken_up`] waits for that. The keys of a connection the host lends are the host's to
+    /// change.
+    pub fn held_keys(&self) -> &HeldKeys {
+        &self.held_keys
     }
 
     /// The shutdown token every background task observes.
@@ -701,6 +712,7 @@ impl TrustRegistryBuilder {
         if let Some(signer) = &signer {
             health.attach_reply_signer(signer.clone());
         }
+        let held_keys = HeldKeys::new(&self.config.didcomm_config.profile_config.secrets);
         // Before the verifier, which holds callers to the document's posture.
         let follower = signer
             .clone()
@@ -708,6 +720,7 @@ impl TrustRegistryBuilder {
                 Follower::open(
                     &self.config,
                     signer,
+                    held_keys.clone(),
                     self.own_document_source,
                     health.clone(),
                     self.config.didcomm_config.is_enabled
@@ -841,6 +854,7 @@ impl TrustRegistryBuilder {
             tasks,
             query_tasks,
             query_gate,
+            held_keys,
             own_document,
             mediators,
         })
