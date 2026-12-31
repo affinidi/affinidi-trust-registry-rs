@@ -95,7 +95,10 @@ impl KeptCurrent {
     pub(crate) async fn start(self) -> DropGuard {
         let mut keys = self.keys.user();
         let mut document = self.own_document.as_ref().map(OwnDocument::subscribe);
-        if self.name_keys().await {
+        let named = self.name_keys().await;
+        // The document can have changed since the SDK read it to connect.
+        self.atm.profile_keys_changed(&self.profile).await;
+        if named {
             keys.has_taken_up();
         }
         let stop = CancellationToken::new();
@@ -127,10 +130,15 @@ impl KeptCurrent {
     async fn name_keys(&self) -> bool {
         #[cfg(feature = "tsp")]
         if self.opens_tsp {
-            // Only keys of this DID, as the SDK demands.
-            let own = format!("{}#", self.profile.inner.did);
-            let mut ids = self.keys.decryption_ids();
-            ids.retain(|id| id.starts_with(&own));
+            let did = &self.profile.inner.did;
+            let KeysToName {
+                ids,
+                unnamed,
+                foreign,
+            } = keys_to_name(did, self.keys.decryption_ids());
+            if !foreign.is_empty() {
+                tracing::warn!(did, keys = ?foreign, "keys of another DID are not used for TSP");
+            }
             let named = self
                 .atm
                 .profile_set_tsp_decryption_kids(&self.profile, ids)
@@ -141,11 +149,48 @@ impl KeptCurrent {
                 );
                 return false;
             }
+            if !unnamed.is_empty() {
+                tracing::warn!(
+                    did,
+                    keys = ?unnamed,
+                    "these keys open TSP messages only while the DID document lists them: their \
+                     ids write the registry's DID without, or with another, `?src=`. Write it \
+                     the same way in the profile and in the ids of its keys"
+                );
+                return false;
+            }
         }
         #[cfg(not(feature = "tsp"))]
         let _ = self.opens_tsp;
         true
     }
+}
+
+/// The ids of the held keys, by what the SDK does with them. It takes only those
+/// that begin with the DID exactly as the profile writes it.
+#[cfg(feature = "tsp")]
+#[derive(Debug, Default, PartialEq)]
+struct KeysToName {
+    ids: Vec<String>,
+    /// Of this DID, a `did:scid`, written with another `?src=` or without.
+    unnamed: Vec<String>,
+    foreign: Vec<String>,
+}
+
+#[cfg(feature = "tsp")]
+fn keys_to_name(did: &str, held: Vec<String>) -> KeysToName {
+    let mut keys = KeysToName::default();
+    for id in held {
+        let of = id.split_once('#').map_or(id.as_str(), |(of, _)| of);
+        if of == did {
+            keys.ids.push(id);
+        } else if affinidi_did_common::scid::same_reference(of, did) {
+            keys.unnamed.push(id);
+        } else {
+            keys.foreign.push(id);
+        }
+    }
+    keys
 }
 
 /// `connect_profile` for callers outside the crate (the integration tests
@@ -164,6 +209,24 @@ pub async fn prepare_atm_and_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SDK is told of the keys it accepts, and the others are known.
+    #[cfg(feature = "tsp")]
+    #[test]
+    fn a_key_of_another_did_is_not_named() {
+        let did = "did:scid:vh:1:QmA?src=registry.example";
+        let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| id.to_string()).collect() };
+        let (own, bare) = (format!("{did}#a"), "did:scid:vh:1:QmA#b");
+        let other = "did:scid:vh:1:QmB?src=registry.example#c";
+        assert_eq!(
+            keys_to_name(did, ids(&[&own, bare, other])),
+            KeysToName {
+                ids: ids(&[&own]),
+                unnamed: ids(&[bare]),
+                foreign: ids(&[other]),
+            }
+        );
+    }
     #[test]
     fn test_get_thread_id() {
         let msg = Message::build(new_message_id(), "test".to_string(), serde_json::json!({}))
