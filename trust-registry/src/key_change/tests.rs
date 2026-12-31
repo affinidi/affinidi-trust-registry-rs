@@ -106,7 +106,7 @@ async fn read_it(document: Value, followed: Option<&Change>) -> Result<Notice, I
     read(document, expected, followed, &verifier(), now()).await
 }
 
-async fn follow(document: Value) -> Change {
+pub(crate) async fn follow(document: Value) -> Change {
     match read_it(document, None).await {
         Ok(Notice::Follow(change)) => *change,
         other => panic!("{other:?}"),
@@ -334,4 +334,77 @@ async fn a_switch_replaces_the_keys_in_use_when_it_came() {
     assert!(retire.replaces(&retiring, &in_use));
     retire.settle();
     assert!(!retire.replaces(&retiring, &in_use));
+}
+
+/// A switch may be heard when the new key is in use already. The keys that it carries
+/// on stay, and do not make it unclear which one goes.
+#[tokio::test]
+async fn a_switch_replaces_neither_the_new_key_nor_a_carried_one() {
+    let key = |name: &str, seed: u8, state: KeyState| {
+        let secret = Secret::generate_ed25519(Some(&format!("{DID}#{name}")), Some(&[seed; 32]));
+        HeldKey::new(secret, state)
+    };
+    let (old, new) = (key("old", 1, Active), key("new", 2, Active));
+    let carried = key("carried", 3, Active);
+    let with = json!({ "phase": "switch", "switch": [new.id()] });
+    for state in [Staged, Active] {
+        let mut change = follow(notice(DID, now(), with.clone()).await).await;
+        // The schema of this release does not know it yet.
+        change.carried = Some(vec![carried.id().to_string()]);
+        change.note_replaced(&[old.clone(), carried.clone(), key("new", 2, state)]);
+        assert!(change.replaces(&old, &new), "{state:?}");
+        assert!(!change.replaces(&carried, &new), "{state:?}");
+    }
+}
+
+/// A key takes the place of a signing key of its own type only.
+#[tokio::test]
+async fn only_a_signing_key_of_the_same_type_is_replaced() {
+    let id = |name: &str| format!("{DID}#{name}");
+    let change = follow(notice(DID, now(), retire()).await).await;
+    let ed25519 = |name: &str, seed| Secret::generate_ed25519(Some(&id(name)), Some(&[seed; 32]));
+    let x25519 =
+        |name: &str, seed| Secret::generate_x25519(Some(&id(name)), Some(&[seed; 32])).unwrap();
+    let ml_dsa = Secret::generate_ml_dsa_65(Some(&id("new")), Some(&[2; 32]));
+    for (old, new, replaces) in [
+        (ed25519("old", 1), ed25519("new", 2), true),
+        (ed25519("old", 1), ml_dsa, false),
+        (x25519("old", 1), x25519("new", 2), false),
+    ] {
+        let (old, new) = (HeldKey::new(old, Retiring), HeldKey::new(new, Active));
+        assert_eq!(change.replaces(&old, &new), replaces, "{new:?}");
+    }
+}
+
+/// An answer is owed for a week after the date the VTA set, and not for ever.
+#[tokio::test]
+async fn an_answer_is_not_owed_for_ever() {
+    let now = now();
+    let mut change = follow(notice(DID, now, retire()).await).await;
+    let adopt_before = now + 3600;
+    assert!(change.owes_answer(adopt_before + LATE));
+    assert!(!change.owes_answer(adopt_before + LATE + 1));
+    change.settle();
+    assert!(!change.owes_answer(now));
+}
+
+/// When the new key has the id of the one in use, it is the new one that is proved.
+#[tokio::test]
+async fn of_two_keys_with_one_id_the_new_one_is_proved() {
+    let id = format!("{DID}#key");
+    let key = |seed: u8| Secret::generate_ed25519(Some(&id), Some(&[seed; 32]));
+    let (old, new) = (key(1), key(2));
+    let asked = challenge(CHANGE, &new);
+    let with = json!({ "phase": "deliver", "add": [id], "challenges": [asked] });
+    let change = follow(notice(DID, now(), with).await).await;
+    let held = [HeldKey::new(old, Active), HeldKey::new(new.clone(), Staged)];
+    let answer = change.answer(DID, "digest", &held).await.unwrap();
+    let public = new.get_public_multikey().unwrap();
+    let kind = VtaKeyType::from_public_multibase(&public).unwrap();
+    let nonce = asked["nonce"].as_str().unwrap();
+    let message = possession::signing_input(CHANGE, DID, &id, nonce).unwrap();
+    let signature = answer["proofs"][0]["signature"].as_str().unwrap();
+    assert!(possession::signature_verifies(
+        &kind, &public, &message, signature
+    ));
 }

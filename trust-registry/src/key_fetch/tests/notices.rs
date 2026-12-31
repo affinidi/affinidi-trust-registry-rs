@@ -1,7 +1,9 @@
 //! The VTA changes the registry's keys, and hears of it only what is true.
 
 use super::*;
-use crate::key_change::tests::{CHANGE, challenge, notice, now as seconds_now, verifier, written};
+use crate::key_change::tests::{
+    CHANGE, challenge, follow as followed, notice, now as seconds_now, verifier, written,
+};
 use affinidi_tdk::did_common::Document;
 
 const SOON: Duration = Duration::from_secs(5);
@@ -255,16 +257,21 @@ async fn revoked_keys_go_at_once() {
             let file = registry.store.saved.lock().unwrap().last().unwrap().clone();
             assert!(!file.contains(&old.get_private_keymultibase().unwrap()));
 
-            // Repeated, it leaves the replacement alone; and a VTA that gave the old
-            // one again would not bring it back.
+            // Repeated, it leaves the replacement alone, which the VTA need not give
+            // again; and a VTA that gave the old one again would not bring it back.
+            *vta.lock().unwrap() = Err(FetchError::Failed("down".to_string()));
             registry.is_told(revoke).await;
             assert_eq!(registry.state_of(&new), Some(Active), "{kind} {same_id}");
             stop.cancel();
             let (registry, mut fetch) = restarted(&registry);
             if !same_id {
+                // Nor once another change is followed.
+                let other = notice(DID, seconds_now(), switch(&new)).await;
+                fetch.kept = fetch.kept.following(followed(other).await);
                 registry.lists(3, &now);
-                let retiring = [(old.clone(), Some(in_an_hour()))];
-                fetch.take_up(release(5, &now, &retiring)).await;
+                fetch
+                    .take_up(release(5, &now, &[(old.clone(), None)]))
+                    .await;
                 assert_eq!(registry.state_of(&old), None, "{kind}");
             }
         }
@@ -438,6 +445,12 @@ async fn a_late_revocation_leaves_a_newer_key_alone() {
             .await;
         sleep(HOUR).await;
         assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
+        let kept = registry.store.last();
+        assert_eq!(
+            kept.change().unwrap().id(),
+            CHANGE,
+            "{kind}: still followed"
+        );
         // Of the same second, it counts.
         let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [new.id] });
         let revoke = notice(DID, issued_at, revoke).await;
@@ -528,4 +541,163 @@ async fn listening_goes_on_soon_after_a_good_connection() {
         assert_eq!(listened > 20, often, "{ends_after}: {listened}");
         stop.cancel();
     }
+}
+
+/// A revocation goes before what its change said earlier, also when the VTA had just
+/// given the key.
+#[tokio::test(start_paused = true)]
+async fn a_change_can_end_in_a_revocation_of_its_own_key() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let new = make(kind, "new", 2);
+        let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        registry.is_told(deliver(&new)).await;
+        assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
+        registry.answers();
+        *vta.lock().unwrap() = Err(FetchError::Failed("down".to_string()));
+        registry
+            .is_told(json!({ "phase": "revoke", "revoke": [new.id] }))
+            .await;
+        assert_eq!(registry.state_of(&new), None, "{kind}");
+        *vta.lock().unwrap() = Ok(release(4, &all, &[]));
+        sleep(HOUR).await;
+        assert_eq!(registry.answers(), ["revoked"], "{kind}");
+        stop.cancel();
+    }
+}
+
+/// `revoked` is not said while the file still has the key, or a connection may have it,
+/// though the release that follows changes nothing any more.
+#[tokio::test(start_paused = true)]
+async fn revoked_is_not_said_while_a_copy_is_left() {
+    for (id, full) in [("second", true), ("cannot-go", false)] {
+        let mut all = one_of_each();
+        let gone = make("agreement", id, 7);
+        all.push(gone.clone());
+        let left = one_of_each();
+        let (_vta, answer) = given(Ok(release(2, &left, &[])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let _connection = registry.keys.resolver().await.unwrap();
+        let stop = registry.hearing(fetch).await;
+        registry.publishes(2, &left);
+        registry.store.full.store(full, Ordering::SeqCst);
+        let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [gone.id] });
+        registry.is_told(revoke).await;
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&gone), None, "{id}");
+        assert_eq!(registry.answers(), [""; 0], "{id}");
+        registry.store.full.store(false, Ordering::SeqCst);
+        sleep(HOUR * 3).await;
+        // Only a restart is sure to end what a connection has.
+        assert_eq!(registry.answers().is_empty(), !full, "{id}");
+        stop.cancel();
+    }
+}
+
+/// `switched` is said when the registry uses the new key, not when it may.
+#[tokio::test(start_paused = true)]
+async fn a_new_key_beside_the_one_in_use_is_not_switched_to() {
+    for kind in ["signing", "agreement"] {
+        let all = one_of_each();
+        let new = make(kind, "new", 2);
+        // The old one first.
+        let both: Vec<Secret> = all.iter().cloned().chain([new.clone()]).collect();
+        let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        registry.is_told(deliver(&new)).await;
+        registry.publishes(2, &both);
+        *vta.lock().unwrap() = Ok(release(4, &both, &[]));
+        registry.is_told(switch(&new)).await;
+        assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
+        assert_eq!(registry.answers(), ["loaded"], "{kind}");
+        stop.cancel();
+    }
+}
+
+/// `retired` is not said while the VTA still gives the old key for use. A retiring key
+/// is held until the later of the dates that the notice and the release give.
+#[tokio::test(start_paused = true)]
+async fn a_key_retires_as_the_vta_releases_it() {
+    for (kind, decrypts, ..) in KINDS {
+        let all = one_of_each();
+        let (old, new) = (make(kind, kind, 1), make(kind, "new", 2));
+        let now = replaced(&all, kind, &new);
+        let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
+        let (vta, answer) = given(Ok(release(3, &both, &[])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        registry.publishes(2, &both);
+        let hold = in_an_hour() + HOUR * 5;
+        registry.is_told(retire(&new, &old, hold)).await;
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&old), Some(Active), "{kind}");
+        assert_eq!(registry.answers(), [""; 0], "{kind}");
+
+        registry.publishes(3, &now);
+        let soon = Some(in_an_hour());
+        *vta.lock().unwrap() = Ok(release(4, &now, &[(old.clone(), soon)]));
+        sleep(HOUR * 3).await;
+        assert_eq!(registry.answers(), ["retired"], "{kind}");
+        let kept = registry.store.last();
+        let mut held = kept.keys().iter();
+        let held = held.find(|key| key.held().public() == public(&old));
+        assert_eq!(held.is_some(), decrypts, "{kind}");
+        if let Some(until) = held.and_then(KeptKey::hold_until) {
+            assert!(until > in_an_hour(), "{kind}");
+        }
+        stop.cancel();
+    }
+}
+
+/// The same document heard twice is one notice.
+#[tokio::test(start_paused = true)]
+async fn a_notice_heard_twice_is_answered_once() {
+    let all = one_of_each();
+    let new = make("signing", "new", 2);
+    let (_vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+    let (registry, fetch) = Registry::new(&all, true, answer);
+    let stop = registry.hearing(fetch).await;
+    let sent = notice(DID, seconds_now(), deliver(&new)).await;
+    registry.is_sent(sent.clone()).await;
+    registry.is_sent(sent).await;
+    assert_eq!(registry.answers(), ["loaded"]);
+    stop.cancel();
+}
+
+/// A release from before a notice, which could not be taken up yet, does not stand in
+/// for the one that the notice is about.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_release_does_not_hold_up_a_notice() {
+    let all = one_of_each();
+    let new = make("signing", "new", 2);
+    let (vta, answer) = given(Ok(release(3, &all, &[])));
+    let (registry, fetch) = Registry::new(&all, false, answer);
+    *registry.published.lock().unwrap() = Some(None);
+    let stop = registry.hearing(fetch).await;
+    sleep(HOUR / 2).await;
+    assert_eq!(registry.asked(), 1, "it waits for the document");
+    *registry.published.lock().unwrap() = None;
+    *vta.lock().unwrap() = Ok(release(4, &all, &[(new.clone(), None)]));
+    registry.is_told(deliver(&new)).await;
+    assert_eq!(registry.answers(), ["loaded"]);
+    stop.cancel();
+}
+
+/// A notice that this release cannot follow still has the keys fetched at once.
+#[tokio::test(start_paused = true)]
+async fn a_notice_that_cannot_be_read_brings_the_keys() {
+    let all = one_of_each();
+    let new = make("signing", "new", 2);
+    let (_vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+    let (registry, fetch) = Registry::new(&all, true, answer);
+    let stop = registry.hearing(fetch).await;
+    let mut unknown = deliver(&new);
+    unknown["somethingNew"] = json!(1);
+    registry.is_told(unknown).await;
+    assert_eq!(registry.state_of(&new), Some(Staged));
+    assert_eq!(registry.answers(), [""; 0]);
+    stop.cancel();
 }
