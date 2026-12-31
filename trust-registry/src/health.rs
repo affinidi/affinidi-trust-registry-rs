@@ -719,15 +719,16 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
         Some(KeysRefused::OfAnotherContext) => {
             return Some(
                 "the VTA refuses keys for the context the registry asks, which is not the one of \
-                 its DID: the registry holds its keys and does not use them until the VTA \
-                 releases them; see the registry's log",
+                 its DID: the registry does not use its keys until the VTA releases them. Correct \
+                 TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL and restart, or record the DID on the \
+                 context at the VTA",
             );
         }
         Some(KeysRefused::Undecided) => {
             return Some(
                 "the VTA refuses the registry's keys, and it is not known yet whether they are \
-                 withdrawn: the registry holds them and does not use them until it is; see the \
-                 registry's log",
+                 withdrawn: the registry does not use them until the VTA releases them. Check at \
+                 the VTA that TR_VTA_CONTEXT_ID names the context of the registry's DID",
             );
         }
         None => {}
