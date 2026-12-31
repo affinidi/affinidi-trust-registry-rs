@@ -1093,6 +1093,42 @@ fn next_of_each() -> Vec<Secret> {
     next.collect()
 }
 
+/// A revocation is not kept waiting by the requests before it, whose pace is down to one
+/// an hour; and with no key in use, the VTA is asked every five minutes.
+#[tokio::test(start_paused = true)]
+async fn a_revocation_does_not_wait_for_its_turn() {
+    let (old, next) = (one_of_each(), next_of_each());
+    let (registry, mut fetch) =
+        Registry::new(&old, true, || Err(FetchError::Failed("down".into())));
+    let ahead: Vec<_> = next.iter().map(|key| (key.clone(), None)).collect();
+    fetch.take_up(release(3, &old, &ahead)).await;
+    let running = fetch.spawn(CancellationToken::new());
+    let another = make("signing", "another", 3);
+    registry.lists(2, &[old.clone(), vec![another]].concat());
+    sleep(HOUR * 10).await;
+    // The next turn is almost an hour away.
+    let before = registry.asked();
+    while registry.asked() == before {
+        sleep(Duration::from_secs(1)).await;
+    }
+    let asked = registry.asked();
+    // Sooner than any other rule would have it ask.
+    sleep(ASK_AGAIN_URGENT / 5).await;
+    assert_eq!(registry.asked(), asked);
+
+    registry.revokes(3, &next, &old);
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(registry.asked(), asked + 1);
+    assert!(registry.keys.withdrawn());
+    sleep(HOUR).await;
+    assert!(
+        registry.asked() >= asked + 12,
+        "{}",
+        registry.asked() - asked
+    );
+    running.abort();
+}
+
 /// What the registry keeps for a restart, started again on it.
 fn restarted(registry: &Registry) -> (Registry, KeyFetch) {
     let kept = registry.store.last();
