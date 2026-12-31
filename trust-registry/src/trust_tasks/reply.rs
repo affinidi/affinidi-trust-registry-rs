@@ -24,6 +24,7 @@
 //! classical key and one by its ML-DSA-65 key. The operator can set a minimum
 //! posture (`TR_MIN_CRYPTO_POSTURE`) that no document lowers.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use affinidi_did_common::posture::{CryptoPosture, crypto_posture};
@@ -87,6 +88,9 @@ pub struct ReplySigner {
     minimum: CryptoPosture,
     /// Read while a reply is being signed.
     signing: Arc<tokio::sync::RwLock<()>>,
+    /// The keys were withdrawn. Beside the state, so that one who still has the
+    /// keys there were before cannot bring them back.
+    withdrawn: Arc<AtomicBool>,
 }
 
 /// The posture the registry acts on.
@@ -380,6 +384,7 @@ impl ReplySigner {
             }))),
             minimum: CryptoPosture::Classical,
             signing: Arc::default(),
+            withdrawn: Arc::default(),
         })
     }
 
@@ -397,6 +402,7 @@ impl ReplySigner {
             }))),
             minimum: CryptoPosture::Classical,
             signing: Arc::default(),
+            withdrawn: Arc::default(),
         }
     }
 
@@ -461,7 +467,7 @@ impl ReplySigner {
         if profile.did.is_empty() {
             return None;
         }
-        let signer = Self::from_profile(&profile.did, &profile.secrets)
+        let signer = Self::from_profile(&profile.did, &didcomm.keys_in_use())
             .unwrap_or_else(|| Self::without_keys(&profile.did))
             .with_minimum_posture(
                 config
@@ -628,10 +634,35 @@ impl ReplySigner {
         !self.state().held.is_empty()
     }
 
+    /// Sign nothing from now on, until [`given_keys`](Self::given_keys): the owner of
+    /// the registry's DID withdrew its keys.
+    #[cfg(any(feature = "vta", test))]
+    pub(crate) fn withdraw(&self) {
+        self.withdrawn.store(true, Ordering::SeqCst);
+        let before = self.state();
+        self.replace(State {
+            held: Vec::new().into(),
+            document: before.document,
+            posture: before.posture,
+            choice: Choice::Nothing("the registry's keys are withdrawn".to_string()),
+        });
+    }
+
+    /// Sign again. Only once the keys there were before are no longer held.
+    #[cfg(any(feature = "vta", test))]
+    pub(crate) fn given_keys(&self) {
+        self.withdrawn.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the registry may not act as its DID, since its keys are withdrawn.
+    pub fn withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::SeqCst)
+    }
+
     /// Whether replies can be signed as the registry's posture asks. `false`
     /// while they go out unsigned.
     pub fn can_sign(&self) -> bool {
-        !matches!(self.state().choice, Choice::Nothing(_))
+        !self.withdrawn() && !matches!(self.state().choice, Choice::Nothing(_))
     }
 
     /// The verification method that answers requests not signed with ML-DSA;
@@ -696,6 +727,9 @@ impl ReplySigner {
     /// chooses which of the registry's own keys signs, and a requester that
     /// claims an ML-DSA suite it cannot verify refuses only its own reply.
     fn keys_answering(&self, request_cryptosuite: Option<&str>) -> Result<Vec<SigningKey>, String> {
+        if self.withdrawn() {
+            return Err("the registry's keys are withdrawn".to_string());
+        }
         match &self.state().choice {
             Choice::All(keys) => Ok(keys.clone()),
             Choice::Nothing(reason) => Err(reason.clone()),

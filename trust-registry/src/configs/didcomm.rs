@@ -329,8 +329,10 @@ pub struct DidcommConfig {
     #[cfg(feature = "vta")]
     pub vta: Option<std::sync::Arc<super::vta::VtaConfig>>,
     /// The keys the VTA gave at startup. With them, and with
-    /// [`vta`](Self::vta), the registry fetches a key its DID document lists and
-    /// it does not hold. `None`: it does not.
+    /// [`vta`](Self::vta), the registry works with these and not with the
+    /// profile's, fetches a key its DID document lists and it does not hold, and
+    /// destroys them when the VTA says that they are withdrawn. `None`: it does
+    /// none of this.
     #[cfg(feature = "vta")]
     pub vta_keys: Option<std::sync::Arc<super::vta::VtaKeys>>,
 }
@@ -481,12 +483,24 @@ pub fn transport_flags_from_env() -> Result<TransportFlags, String> {
 }
 
 impl DidcommConfig {
+    /// The secrets the registry works with: those the VTA gave, else those of the
+    /// profile.
+    pub(crate) fn keys_in_use(&self) -> Vec<Secret> {
+        #[cfg(feature = "vta")]
+        if self.fetches_keys()
+            && let Some(keys) = &self.vta_keys
+        {
+            return keys.secrets();
+        }
+        self.profile_config.secrets.clone()
+    }
+
     /// Whether the registry asks its VTA for keys while it runs: it has one, and
     /// started on that one's keys.
     #[cfg(feature = "vta")]
     pub(crate) fn fetches_keys(&self) -> bool {
         let own = |keys: &std::sync::Arc<super::vta::VtaKeys>| {
-            keys.at_start().did() == self.profile_config.did
+            keys.now().did() == self.profile_config.did
         };
         self.vta.is_some() && self.vta_keys.as_ref().is_some_and(own)
     }
@@ -566,13 +580,20 @@ impl Configs for DidcommConfig {
             );
         }
 
+        #[cfg(feature = "vta")]
+        let secrets = match &loaded.vta_keys {
+            Some(keys) => &keys.secrets(),
+            None => &profile_config.secrets,
+        };
+        #[cfg(not(feature = "vta"))]
+        let secrets = &profile_config.secrets;
         let did_document = if let Some(doc) = non_empty_env("DID_DOCUMENT") {
             let content = load_setting("DID_DOCUMENT", &doc).await?;
             check_did_document(&content)?
         } else {
             build_did_document_value(
                 &profile_config.did,
-                &profile_config.secrets,
+                secrets,
                 &mediator_did,
                 public_url.as_deref(),
                 transport_flags,

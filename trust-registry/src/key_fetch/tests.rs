@@ -112,12 +112,18 @@ fn release(
 struct Vta {
     asked: Mutex<Vec<Instant>>,
     answer: Box<dyn Fn() -> Result<ContextSecretsRelease, FetchError> + Send + Sync>,
+    by: Mutex<ReleasedBy>,
+    context_did: Mutex<Result<Option<String>, FetchError>>,
 }
 
 #[async_trait]
 impl KeySource for Vta {
     fn released_by(&self) -> ReleasedBy {
-        by()
+        self.by.lock().unwrap().clone()
+    }
+
+    async fn context_did(&self) -> Result<Option<String>, FetchError> {
+        self.context_did.lock().unwrap().clone()
     }
 
     async fn fetch(&self, did: &str) -> Result<ContextSecretsRelease, FetchError> {
@@ -166,6 +172,7 @@ struct Registry {
     store: Arc<Store>,
     vta: Arc<Vta>,
     health: Arc<RegistryHealth>,
+    signer: ReplySigner,
 }
 
 impl Registry {
@@ -183,20 +190,33 @@ impl Registry {
             vta: Arc::new(Vta {
                 asked: Mutex::default(),
                 answer: Box::new(answer),
+                by: Mutex::new(by()),
+                context_did: Mutex::new(Ok(Some("not asked for".to_string()))),
             }),
             health: Arc::new(RegistryHealth::new(true)),
+            signer: ReplySigner::from_profile(DID, active).unwrap(),
         };
         registry.lists(1, active);
-        let fetch = KeyFetch::new(
-            registry.keys.clone(),
-            registry.document.clone(),
-            registry.vta.clone(),
-            registry.store.clone(),
-            registry.health.clone(),
+        let fetch = registry.fetch(kept, fresh);
+        (registry, fetch)
+    }
+
+    fn fetch(&self, kept: KeptKeys, fresh: bool) -> KeyFetch {
+        KeyFetch::new(
+            self.keys.clone(),
+            self.signer.clone(),
+            self.document.clone(),
+            self.vta.clone(),
+            self.store.clone(),
+            self.health.clone(),
             kept,
             fresh,
-        );
-        (registry, fetch)
+        )
+    }
+
+    /// Whether `/health` says so.
+    fn reported(&self, what: &str) -> bool {
+        self.health.to_json().to_string().contains(what)
     }
 
     /// As the registry's follower does, tell of each change of the keys which are
@@ -280,7 +300,7 @@ async fn a_missing_key_is_fetched_saved_and_used() {
         assert_eq!(registry.asked(), 0, "{kind}: none is missing");
 
         registry.follow(2, &now);
-        sleep(HOUR * 3).await;
+        sleep(HOUR * 3 / 4).await;
         assert_eq!(registry.asked(), 1, "{kind}");
         assert_eq!(registry.state_of(&new), Some(Active));
         assert_eq!(registry.state_of(&retired), Some(Retiring));
@@ -311,13 +331,16 @@ async fn a_start_on_kept_keys_asks_until_there_is_an_answer() {
     let before = registry.asked();
     assert!(before > 3);
     up.store(true, Ordering::SeqCst);
+    sleep(HOUR).await;
+    let settled = registry.asked();
     sleep(HOUR * 10).await;
-    assert_eq!(registry.asked(), before + 1);
+    assert_eq!(registry.asked(), settled + 10, "once an hour");
     running.abort();
 }
 
 /// However often the document changes, and whatever it lists, the VTA is asked
-/// after a minute, two, four and so on, and then once an hour.
+/// after a minute, two, four and so on, and then once an hour. The regular
+/// requests are among these.
 #[tokio::test(start_paused = true)]
 async fn a_changing_document_does_not_drive_the_requests() {
     let all = one_of_each();
@@ -443,22 +466,14 @@ async fn a_listed_key_a_release_leaves_out_is_kept() {
         running.abort();
 
         // The start after it still asks, without a missing key.
-        let after = KeyFetch::new(
-            registry.keys.clone(),
-            registry.document.clone(),
-            registry.vta.clone(),
-            registry.store.clone(),
-            registry.health.clone(),
-            saved,
-            true,
-        );
+        let after = registry.fetch(saved, true);
         follower.abort();
         registry.follow(3, &now);
         let running = after.spawn(CancellationToken::new());
         sleep(Duration::from_secs(20)).await;
         assert_eq!(registry.state_of(&first), None, "{kind}");
         let asked = registry.asked();
-        sleep(HOUR * 5).await;
+        sleep(HOUR * 3 / 4).await;
         assert_eq!(registry.asked(), asked, "{kind}: it is settled");
         running.abort();
     }
@@ -479,7 +494,7 @@ async fn a_release_that_cannot_be_saved_waits() {
     registry.follow(2, &now);
     let before = registry.states();
     let running = fetch.spawn(CancellationToken::new());
-    sleep(HOUR).await;
+    sleep(HOUR / 2).await;
     assert_eq!(registry.states(), before);
     registry.store.full.store(false, Ordering::SeqCst);
     sleep(APPLY_AGAIN_MAX * 2).await;
@@ -549,25 +564,159 @@ async fn a_staged_key_is_held_before_the_document_lists_it() {
     assert_eq!(registry.state_of(&new), Some(Active));
 }
 
-/// A withdrawal is reported and, until the registry can act on it, changes
-/// nothing. Every other refusal is no withdrawal.
+/// On a withdrawal every key goes, whatever its state and though the document
+/// lists it: from memory, from the signer and from the file, which remembers which
+/// they were. No other refusal does any of it.
 #[tokio::test]
-async fn a_withdrawal_is_reported_and_other_refusals_are_none() {
-    let (registry, mut fetch) = Registry::new(&one_of_each(), true, || unreachable!());
+async fn a_withdrawal_destroys_every_key() {
+    let all = one_of_each();
+    let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+    let waiting = [
+        (make("agreement", "old", 5), Some(in_an_hour())),
+        (make("signing", "next", 6), None),
+    ];
+    fetch.take_up(release(3, &all, &waiting)).await;
     let before = registry.states();
-    let reported = || registry.health.to_json().to_string().contains("withdrawn");
-    for other in [
-        FetchError::Refused("no".to_string()),
-        FetchError::Failed("no".to_string()),
-    ] {
-        fetch.answered(Err(other)).await;
-        assert!(!reported());
+    assert_eq!(before.len(), all.len() + 2);
+    for other in ["no", "withdrawn", "failedPrecondition"] {
+        let other = other.to_string();
+        fetch
+            .answered(Err(FetchError::Refused(other.clone())))
+            .await;
+        fetch.answered(Err(FetchError::Failed(other))).await;
+        assert_eq!(registry.states(), before);
+        assert!(!registry.signer.withdrawn());
     }
+
+    let user = registry.keys.user();
+    fetch.pending = Some((release(4, &all, &[]), Instant::now()));
+    drop(user);
     fetch.answered(Err(FetchError::Withdrawn)).await;
-    assert!(reported());
-    assert_eq!(registry.states(), before);
-    fetch.answered(Ok(release(2, &one_of_each(), &[]))).await;
-    assert!(!reported());
+    assert!(registry.states().is_empty() && registry.keys.withdrawn());
+    assert!(registry.signer.withdrawn() && !registry.signer.can_sign());
+    assert!(fetch.pending.is_none() && fetch.refresh);
+    assert!(registry.reported("keys are withdrawn"));
+
+    let file = registry.store.saved.lock().unwrap().last().unwrap().clone();
+    let gone = all.iter().chain(waiting.iter().map(|(key, _)| key));
+    for key in gone {
+        assert!(!file.contains(&key.get_private_keymultibase().unwrap()));
+        assert!(file.contains(&public(key)));
+    }
+    // One who read the keys before cannot bring them back to the signer.
+    registry.signer.hold(&all, None).unwrap();
+    assert!(!registry.signer.can_sign());
+}
+
+/// A context that did not give the keys is asked for its DID. It speaks for the
+/// registry's keys only when that is the registry's.
+#[tokio::test]
+async fn the_word_of_another_context_counts_only_for_its_own_did() {
+    let cases = [
+        (Ok(Some(DID.to_string())), true),
+        (Ok(Some("did:webvh:QmB:other.example".to_string())), false),
+        (Ok(None), false),
+        (Err(FetchError::Failed("down".to_string())), false),
+        (Err(FetchError::Withdrawn), false),
+    ];
+    for (context_did, withdrawn) in cases {
+        let all = one_of_each();
+        let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+        let mut other = by();
+        other.context = "another".to_string();
+        *registry.vta.by.lock().unwrap() = other;
+        *registry.vta.context_did.lock().unwrap() = context_did.clone();
+        let before = registry.states();
+        fetch.answered(Err(FetchError::Withdrawn)).await;
+        assert_eq!(registry.signer.withdrawn(), withdrawn, "{context_did:?}");
+        assert!(fetch.refresh, "it is asked again");
+        if withdrawn {
+            assert!(registry.states().is_empty());
+        } else {
+            assert_eq!(registry.states(), before, "{context_did:?}");
+            assert!(registry.store.saved.lock().unwrap().is_empty());
+            assert!(registry.reported("may not be the one of its DID"));
+        }
+    }
+}
+
+/// A withdrawal that cannot be written down counts all the same, and is written
+/// down as soon as it can be.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_does_not_wait_for_the_file() {
+    let (registry, fetch) = Registry::new(&one_of_each(), true, || Err(FetchError::Withdrawn));
+    registry.store.full.store(true, Ordering::SeqCst);
+    let running = fetch.spawn(CancellationToken::new());
+    // Nothing is missing: the regular request is what finds it out.
+    sleep(HOUR + Duration::from_secs(20)).await;
+    assert!(registry.states().is_empty());
+    assert!(registry.store.saved.lock().unwrap().is_empty());
+    registry.store.full.store(false, Ordering::SeqCst);
+    sleep(APPLY_AGAIN_MAX * 2).await;
+    assert!(registry.store.last().is_withdrawn());
+    running.abort();
+}
+
+/// The way back is new keys, which the document lists. None of the old ones is
+/// taken again, in this process or after a restart.
+#[tokio::test(start_paused = true)]
+async fn new_keys_bring_the_registry_back_and_old_ones_do_not() {
+    let old = one_of_each();
+    for (kind, ..) in KINDS {
+        let mut new: Vec<Secret> = KINDS.iter().map(|k| make(k.0, "new", 2)).collect();
+        for (key, k) in new.iter_mut().zip(KINDS) {
+            key.id = format!("{DID}#new-{}", k.0);
+        }
+        // One of the old ones among them, under another id.
+        let mut mixed = new.clone();
+        let mut again = make(kind, kind, 1);
+        again.id = format!("{DID}#again");
+        mixed.push(again);
+        let given = Arc::new(Mutex::new(Err(FetchError::Withdrawn)));
+        let answer = {
+            let given = given.clone();
+            move || match &*given.lock().unwrap() {
+                Ok((version, keys)) => {
+                    let keys: &Vec<Secret> = keys;
+                    Ok(release(*version, keys, &[]))
+                }
+                Err(e) => Err(FetchError::clone(e)),
+            }
+        };
+        let (registry, mut fetch) = Registry::new(&old, true, answer.clone());
+        fetch.answered(Err(FetchError::Withdrawn)).await;
+        let saved = registry.store.last();
+        assert!(saved.is_withdrawn());
+        drop(fetch);
+
+        // After a restart.
+        let registry = Registry {
+            keys: HeldKeys::none_after_withdrawal(),
+            ..registry
+        };
+        let fetch = registry.fetch(saved, false);
+        registry.lists(3, &mixed);
+        *given.lock().unwrap() = Ok((3, mixed.clone()));
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR * 2).await;
+        assert!(registry.states().is_empty(), "{kind}");
+        assert!(registry.signer.withdrawn(), "{kind}");
+
+        registry.lists(4, &new);
+        *given.lock().unwrap() = Ok((4, new.clone()));
+        sleep(HOUR + Duration::from_secs(60)).await;
+        assert_eq!(registry.states().len(), new.len(), "{kind}");
+        assert!(!registry.signer.withdrawn() && !registry.keys.withdrawn());
+        assert!(!registry.reported("withdrawn"));
+        let saved = registry.store.last();
+        assert!(!saved.is_withdrawn());
+        // Not forgotten when there are new ones.
+        let one = replaced(&new, "none", &new[0]);
+        let mut mixed = one;
+        mixed.push(make(kind, kind, 1));
+        assert!(saved.after(&release(5, &mixed, &[]), &by()).is_err());
+        running.abort();
+    }
 }
 
 /// A `did:scid` release can name its keys with the place the log is read from.

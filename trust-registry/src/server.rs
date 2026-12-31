@@ -427,7 +427,8 @@ fn build_router(registry: &crate::TrustRegistry) -> Result<Router, BoxError> {
 }
 
 /// Run the DIDComm listeners: on a host's connection one, and on the registry's
-/// own one for each of `mediators`, as they change.
+/// own one for each of `mediators`, as they change. Its own are closed while its
+/// keys are withdrawn, and opened again when it is given new ones.
 async fn start_didcomm_server(
     context: ListenerContext,
     mediators: Option<watch::Receiver<Vec<MediatorInUse>>>,
@@ -438,13 +439,38 @@ async fn start_didcomm_server(
     let listen = |mediator, health: Arc<RegistryHealth>, stop: CancellationToken, restart| {
         listen_at(context.clone(), mediator, health, stop, restart)
     };
-    let result = match mediators {
+    let run = async |stop: CancellationToken| match &mediators {
         Some(mediators) => {
             let listen =
                 |mediator, health, stop, restart| listen(Some(mediator), health, stop, restart);
-            keep_mediators(mediators, listen, &health, &shutdown, restart).await
+            keep_mediators(mediators.clone(), listen, &health, &stop, restart).await
         }
-        None => listen(None, health, shutdown, restart).await,
+        None => listen(None, health.clone(), stop, restart).await,
+    };
+    let own = matches!(context.source, DidCommSource::Managed);
+    let keys = context.keys.clone();
+    let result = loop {
+        if own && keys.withdrawn() {
+            health.set_links(Vec::new());
+            health.mark_writes_unavailable(
+                "the registry's keys are withdrawn, so it receives no messages",
+            );
+            tokio::select! {
+                _ = shutdown.cancelled() => break Ok(()),
+                _ = keys.until_withdrawn_is(false) => info!(
+                    "the registry has keys again and connects to its mediators"
+                ),
+            }
+        }
+        let stop = shutdown.child_token();
+        let mut running = std::pin::pin!(run(stop.clone()));
+        tokio::select! {
+            ended = &mut running => break ended,
+            _ = keys.until_withdrawn_is(true), if own => stop.cancel(),
+        }
+        if let Err(e) = running.await {
+            warn!("closing the connections of a registry whose keys were withdrawn: {e}");
+        }
     };
     // Last, after every connection that uses it.
     #[cfg(feature = "tsp")]

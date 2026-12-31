@@ -9,8 +9,10 @@
 //! after any answer to 2.0, a refusal included, the same keys must not be asked
 //! for with less protection (2.0, producer item 2).
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
 use tokio::sync::OwnedMutexGuard;
 use tracing::{info, warn};
@@ -101,6 +103,23 @@ impl KeySource for VtaConfig {
         })
         .await
     }
+
+    async fn context_did(&self) -> Result<Option<String>, FetchError> {
+        self.clone().ask_context_did().await
+    }
+}
+
+impl VtaConfig {
+    /// The DID the context has, in the VTA's own signed answer.
+    async fn ask_context_did(self) -> Result<Option<String>, FetchError> {
+        finish(async move {
+            let connection = Connection::open(&self, CONNECT_WITHIN).await?;
+            let context = connection.client.get_context(&self.context_id).await;
+            connection.close().await;
+            Ok(context.map_err(failed)?.did)
+        })
+        .await
+    }
 }
 
 /// What the VTA gives at the start.
@@ -152,10 +171,12 @@ async fn ask_at_start(
     bundle.map(Given::Bundle)
 }
 
-/// The keys the registry started with, and where it keeps them.
+/// The registry's keys, and where it keeps them. The only place besides the
+/// running registry that has them: a key that goes is not left in the
+/// configuration.
 pub struct VtaKeys {
     cache: VtaSecretCache,
-    start: KeptKeys,
+    now: Mutex<KeptKeys>,
     /// Whether the VTA gave them at this start; else they are from the cache.
     fresh: bool,
 }
@@ -163,7 +184,7 @@ pub struct VtaKeys {
 impl std::fmt::Debug for VtaKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VtaKeys")
-            .field("start", &self.start)
+            .field("now", &self.now())
             .field("fresh", &self.fresh)
             .finish_non_exhaustive()
     }
@@ -173,13 +194,24 @@ impl VtaKeys {
     pub(super) fn new(cache: VtaSecretCache, start: KeptKeys, fresh: bool) -> Self {
         Self {
             cache,
-            start,
+            now: Mutex::new(start),
             fresh,
         }
     }
 
-    pub(crate) fn at_start(&self) -> &KeptKeys {
-        &self.start
+    /// The secrets of the keys in use now. Those of the profile that
+    /// [`startup_profile`](super::startup_profile) returns are here, and not in it.
+    pub fn secrets(&self) -> Vec<Secret> {
+        self.now().active()
+    }
+
+    pub(crate) fn now(&self) -> KeptKeys {
+        let now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        now.clone()
+    }
+
+    fn set(&self, keys: &KeptKeys) {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = keys.clone();
     }
 
     pub(crate) fn fresh(&self) -> bool {
@@ -190,11 +222,17 @@ impl VtaKeys {
 #[async_trait]
 impl KeyStore for VtaKeys {
     async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
-        // Warned about at the start: the next start asks the VTA again.
-        if self.cache.check().is_err() {
-            return Ok(());
+        if keys.is_withdrawn() {
+            // Gone, also when it cannot be written down.
+            self.set(keys);
         }
-        self.cache.save(keys).await
+        // Without a cache, which was warned about at the start, the next start
+        // asks the VTA again.
+        if self.cache.check().is_ok() {
+            self.cache.save(keys).await?;
+        }
+        self.set(keys);
+        Ok(())
     }
 }
 

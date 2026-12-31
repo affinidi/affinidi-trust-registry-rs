@@ -165,6 +165,8 @@ pub struct HeldKeys {
 #[derive(Clone)]
 struct Numbered {
     change: u64,
+    /// See [`HeldKeys::withdraw`].
+    withdrawn: bool,
     keys: Arc<[HeldKey]>,
 }
 
@@ -232,11 +234,31 @@ impl HeldKeys {
         Self {
             current: Arc::new(watch::Sender::new(Numbered {
                 change: 1,
+                withdrawn: false,
                 keys: keys.into(),
             })),
             users: Arc::default(),
             resolver: Arc::default(),
         }
+    }
+
+    /// Hold none, since their owner withdrew them before a restart.
+    pub fn none_after_withdrawal() -> Self {
+        let keys = Self::with_states(Vec::new());
+        keys.current.send_modify(|current| current.withdrawn = true);
+        keys
+    }
+
+    /// Whether the keys were [withdrawn](Self::withdraw), and none given since.
+    pub fn withdrawn(&self) -> bool {
+        self.current.borrow().withdrawn
+    }
+
+    /// Wait until [`withdrawn`](Self::withdrawn) is `withdrawn`.
+    pub(crate) async fn until_withdrawn_is(&self, withdrawn: bool) {
+        let mut current = self.current.subscribe();
+        // Fails only without a sender, and `self` has one.
+        let _ = current.wait_for(|now| now.withdrawn == withdrawn).await;
     }
 
     pub fn current(&self) -> Arc<[HeldKey]> {
@@ -378,6 +400,7 @@ impl HeldKeys {
             }
             current.send_modify(|current| {
                 current.change += 1;
+                current.withdrawn &= after.is_empty();
                 current.keys = after.into();
             });
             Ok(())
@@ -385,6 +408,37 @@ impl HeldKeys {
         changing
             .await
             .unwrap_or_else(|e| Err(ChangeError::Failed(e.to_string())))
+    }
+
+    /// Hold no key any more, whatever the document lists: their owner has said,
+    /// provably, that they may not be used. [`change`](Self::change) is for
+    /// everything else, and refuses to leave the identity without a key it needs.
+    ///
+    /// The registry closes the mediator connections it opened itself, until it is
+    /// given new keys.
+    pub async fn withdraw(&self) {
+        let mut resolver = self.resolver.clone().lock_owned().await;
+        let before = self.current();
+        self.current.send_modify(|current| {
+            current.change += 1;
+            current.withdrawn = true;
+            current.keys = Arc::default();
+        });
+        // To its end, also when the caller stops waiting.
+        let removing = tokio::spawn(async move {
+            if let Some(connected) = &*resolver
+                && let Err(e) = load(connected, &before, &[]).await
+            {
+                error!(
+                    "the withdrawn keys could not be taken from the mediator connections, which \
+                     are closed: {e}"
+                );
+                *resolver = None;
+            }
+        });
+        if let Err(e) = removing.await {
+            error!("taking the withdrawn keys from the mediator connections failed: {e}");
+        }
     }
 }
 
