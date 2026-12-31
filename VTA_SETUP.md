@@ -198,6 +198,16 @@ pnm did-mgmt key-changes rotate --did <registry DID> operational
 pnm did-mgmt key-changes list
 ```
 
+A credential with `context-secrets-release` cannot be moved to another context with
+`pnm acl update --contexts`. If it was granted for the wrong one, delete its entry and
+grant it anew for the right context:
+
+```bash
+pnm acl delete <admin DID>
+pnm acl create --did <admin DID> --role admin --contexts <ctx> \
+  --capabilities memory-read,context-secrets-release
+```
+
 - **Step 1** comes first because the VTA refuses to change keys that the registry last
   loaded with the wider right (`vta/dids:heldElsewhere`), until it has loaded them again.
   `<admin DID>` is the `admin_did` that `setup` printed. Use step 3 from
