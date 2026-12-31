@@ -14,6 +14,7 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use affinidi_did_common::scid::same_reference;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -127,10 +128,15 @@ impl KeySource for VtaConfig {
             let connection = Connection::open(&vta, CONNECT_WITHIN).await?;
             let answer = connection
                 .client
-                .fetch_context_secrets_sealed(&vta.context_id, Some(&did))
+                .fetch_context_secrets_sealed(&vta.context_id, None)
                 .await;
             connection.close().await;
-            answer.map_err(no_keys)
+            let release = answer.map_err(no_keys)?;
+            if !same_reference(release.did(), &did) {
+                let theirs = release.did();
+                return Err(FetchError::other_did(theirs, &did, &vta.context_id));
+            }
+            Ok(release)
         })
         .await
     }
@@ -277,6 +283,11 @@ impl KeyStore for VtaKeys {
         if keys.stops_some_of(&self.now()) {
             // What may not be used is not, also when that cannot be written down.
             self.set(keys);
+        }
+        if keys.is_awaited() {
+            // The cache has another DID's keys, until there are some to replace them.
+            self.set(keys);
+            return Ok(());
         }
         // Without a cache, which was warned about at the start, the next start
         // asks the VTA again.

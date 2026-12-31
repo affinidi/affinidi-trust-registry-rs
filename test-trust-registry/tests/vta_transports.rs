@@ -484,6 +484,7 @@ async fn setup_with(
     let config = VtaConfig {
         credential: serde_json::from_value(credential(&env, seed, &vta.did, &url).await).unwrap(),
         context_id: "trust-registry".to_string(),
+        did: None,
         url_override: Some(url),
         transports: transports.parse().expect("transports"),
         alias: "Trust Registry".to_string(),
