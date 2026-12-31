@@ -109,7 +109,7 @@ impl OwnDocument {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vta"))]
 impl OwnDocument {
     /// One that nothing but [`follow`](Self::follow) changes.
     pub(crate) fn fixed(followed: Followed) -> Self {
