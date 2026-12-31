@@ -693,6 +693,45 @@ async fn an_incomplete_release_takes_nothing_away() {
     }
 }
 
+/// A staged or retiring key an incomplete release lacks keeps its state, and its
+/// date, over a restart too, and whatever the next incomplete release has.
+#[tokio::test]
+async fn a_key_that_does_not_sign_never_becomes_active_by_its_absence() {
+    for (kind, ..) in KINDS {
+        for date in [None, Some(in_an_hour())] {
+            let all = one_of_each();
+            let waits = make(kind, "waits", 6);
+            let mut listed = all.clone();
+            listed.push(waits.clone());
+            let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+            fetch
+                .take_up(release(3, &all, &[(waits.clone(), date)]))
+                .await;
+            registry.lists(2, &listed);
+            let held = registry.states();
+
+            // Of the holder of record, with another active key of the type.
+            let hold = make("agreement", "hold", 7);
+            let holds = [(hold, Some(in_an_hour()))];
+            fetch.take_up(release(4, &all, &holds)).await;
+            assert!(fetch.kept.incomplete(), "{kind}");
+            assert_eq!(registry.states(), held, "{kind}");
+            let read = KeptKeys::from_json(&fetch.kept.to_json().unwrap()).unwrap();
+            assert!(states_of(&read) == states_of(&fetch.kept), "{kind}");
+            let dates =
+                |kept: &KeptKeys| kept.keys().iter().filter_map(KeptKey::hold_until).count();
+            assert_eq!(dates(&read), usize::from(date.is_some()), "{kind}");
+
+            // And without one.
+            fetch.kept = read;
+            let mut fewer = all.clone();
+            fewer.retain(|key| key.id != make(kind, kind, 1).id);
+            fetch.take_up(release(5, &fewer, &holds)).await;
+            assert_eq!(registry.states(), held, "{kind}");
+        }
+    }
+}
+
 /// No key goes, by a release or by its date, on a document read earlier: it is read
 /// again, and what cannot be read says nothing.
 #[tokio::test]
