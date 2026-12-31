@@ -132,6 +132,11 @@ pub trait Listed: Sync {
     fn lists_for_any_use(&self, key: &Secret) -> bool {
         self.may_list(key)
     }
+    /// Whether it marks `key` as revoked, whichever id it has there. An id alone, or a
+    /// key that cannot be read, is no proof.
+    fn revokes(&self, _key: &Secret) -> bool {
+        false
+    }
 }
 
 /// Why the keys did not change.
@@ -170,6 +175,8 @@ pub struct HeldKeys {
 #[derive(Clone)]
 struct Numbered {
     change: u64,
+    /// See [`HeldKeys::withdrawn`].
+    withdrawn: bool,
     keys: Arc<[HeldKey]>,
 }
 
@@ -237,11 +244,33 @@ impl HeldKeys {
         Self {
             current: Arc::new(watch::Sender::new(Numbered {
                 change: 1,
+                withdrawn: false,
                 keys: keys.into(),
             })),
             users: Arc::default(),
             resolver: Arc::default(),
         }
+    }
+
+    /// Hold `keys`, none of them in use, since those in use were
+    /// [given up](Self::give_up) before a restart.
+    pub fn after_withdrawal(keys: Vec<HeldKey>) -> Self {
+        let keys = Self::with_states(keys);
+        keys.current.send_modify(|current| current.withdrawn = true);
+        keys
+    }
+
+    /// Whether the keys in use were [given up](Self::give_up), and none has come into
+    /// use since.
+    pub fn withdrawn(&self) -> bool {
+        self.current.borrow().withdrawn
+    }
+
+    /// Wait until [`withdrawn`](Self::withdrawn) is `withdrawn`.
+    pub(crate) async fn until_withdrawn_is(&self, withdrawn: bool) {
+        let mut current = self.current.subscribe();
+        // Fails only without a sender, and `self` has one.
+        let _ = current.wait_for(|now| now.withdrawn == withdrawn).await;
     }
 
     pub fn current(&self) -> Arc<[HeldKey]> {
@@ -383,6 +412,7 @@ impl HeldKeys {
             }
             current.send_modify(|current| {
                 current.change += 1;
+                current.withdrawn &= !any_in_use(&after);
                 current.keys = after.into();
             });
             Ok(())
@@ -391,6 +421,46 @@ impl HeldKeys {
             .await
             .unwrap_or_else(|e| Err(ChangeError::Failed(e.to_string())))
     }
+
+    /// Hold no key any more: see [`give_up`](Self::give_up).
+    pub async fn withdraw(&self) {
+        self.give_up(Vec::new()).await;
+    }
+
+    /// Hold only `after`, whatever the document lists: the owner of the keys has said,
+    /// provably, that those which go, or are no longer in use, may not be used.
+    /// [`change`](Self::change) is for everything else, and refuses to leave the
+    /// identity without a key it needs.
+    ///
+    /// When none is left in use, the registry closes the mediator connections it opened
+    /// itself, until one is.
+    pub async fn give_up(&self, after: Vec<HeldKey>) {
+        let mut resolver = self.resolver.clone().lock_owned().await;
+        let before = self.current();
+        let after: Arc<[HeldKey]> = after.into();
+        let left = after.clone();
+        self.current.send_modify(|current| {
+            current.change += 1;
+            current.withdrawn = !any_in_use(&left);
+            current.keys = left;
+        });
+        // To its end, also when the caller stops waiting.
+        let removing = tokio::spawn(async move {
+            if let Some(connected) = &*resolver
+                && let Err(e) = load(connected, &before, &after).await
+            {
+                error!("the keys given up could not be taken from the mediator connections: {e}");
+                *resolver = None;
+            }
+        });
+        if let Err(e) = removing.await {
+            error!("taking the keys given up from the mediator connections failed: {e}");
+        }
+    }
+}
+
+fn any_in_use(keys: &[HeldKey]) -> bool {
+    keys.iter().any(|key| key.state == KeyState::Active)
 }
 
 /// The ids that more than one active key has.

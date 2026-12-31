@@ -54,6 +54,7 @@
 // router allows this lint for the same reason.
 #![allow(clippy::result_large_err)]
 
+use affinidi_did_common::posture::CryptoPosture;
 use affinidi_did_common::scid::{same_reference, strip_scid_src};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,7 +79,7 @@ use crate::trust_tasks::descriptor::{
     is_reserved,
 };
 use crate::trust_tasks::proof::{WRITE_PROOF_PURPOSE, refuse_proof, verify_proof};
-use crate::trust_tasks::reply::{ReplySigner, requested_suite};
+use crate::trust_tasks::reply::{OwnPosture, ReplySigner, requested_suite};
 use crate::trust_tasks::router::new_id;
 use crate::trust_tasks::{RegistryDispatcher, handle_document};
 
@@ -1015,11 +1016,31 @@ impl TaskHandler {
         };
         match signer.sign_answering(&reply, request_cryptosuite).await {
             Ok(signed) => signed,
+            // Said once, and on `/health`.
+            Err(_) if signer.withdrawn() => reply,
             Err(e) => {
                 tracing::error!("could not sign the reply {} {e}", reply.id);
                 reply
             }
         }
+    }
+
+    /// Whether the registry may not act as its DID, since its keys were withdrawn.
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.reply_signer
+            .as_ref()
+            .is_some_and(ReplySigner::withdrawn)
+    }
+
+    /// Whether a read goes unanswered. Of a registry whose keys were withdrawn only
+    /// one over HTTP is answered, without a proof, and only where a classical
+    /// posture never promised its callers more. An answer to a message would be one
+    /// of its DID.
+    fn may_not_answer(&self, sender_did: Option<&str>) -> bool {
+        let classical = OwnPosture::Known(CryptoPosture::Classical);
+        self.reply_signer.as_ref().is_some_and(|signer| {
+            signer.withdrawn() && (sender_did.is_some() || signer.posture() != classical)
+        })
     }
 
     async fn handle_unsealed(
@@ -1055,6 +1076,9 @@ impl TaskHandler {
         sender_did: Option<&str>,
         served: bool,
     ) -> Result<TrustTask<Value>, ErrorResponse> {
+        if self.may_not_answer(sender_did) {
+            return Err(doc.reject_with(new_id(), RejectReason::Unavailable { retry_after: None }));
+        }
         if let Err(consistency) = Self::resolve_issuer(&doc, sender_did) {
             return Err(doc.reject_with_recipient(
                 new_id(),
@@ -1084,6 +1108,9 @@ impl TaskHandler {
         sender_did: Option<&str>,
         progress: &mut WriteProgress,
     ) -> Result<TrustTask<Value>, ErrorResponse> {
+        if self.withdrawn() {
+            return Err(doc.reject_with(new_id(), RejectReason::Unavailable { retry_after: None }));
+        }
         // §4.8.1: the in-band issuer must be the authenticated sender. The
         // error addresses the authenticated sender, never the contested issuer.
         if let Err(consistency) = Self::resolve_issuer(&doc, sender_did) {
@@ -3497,6 +3524,67 @@ mod tests {
         read.recipient = Some(registry.to_string());
         let answer = handler.handle(read, None).await.expect("a read");
         assert_eq!(suites(&answer.proof), both);
+    }
+
+    /// With its keys withdrawn a registry does nothing in its DID's name. It still
+    /// answers a read over HTTP, without a proof, unless it holds itself to more
+    /// than classical proofs.
+    #[tokio::test]
+    async fn a_registry_whose_keys_are_withdrawn_only_answers_reads_unsigned() {
+        let (key, did) = did_key(1);
+        for minimum in [CryptoPosture::Classical, CryptoPosture::Hybrid] {
+            let (registry_key, registry) = did_key(9);
+            let f = fixture(vec![did.clone()]).await;
+            let signer = ReplySigner::new(registry_key)
+                .expect("an Ed25519 key signs")
+                .with_minimum_posture(minimum);
+            let handler =
+                TaskHandler::new(
+                    f.capabilities.dispatcher(),
+                    registry.clone(),
+                    vec![did.clone()],
+                    trust_tasks_rs::erase_verifier(
+                        trust_tasks_proof::affinidi::Verifier::for_did_key(),
+                    ),
+                )
+                .with_dedup(Arc::new(MemoryMessageIdStore::default()))
+                .with_capabilities(f.capabilities.clone())
+                .with_reply_signer(signer.clone());
+            let mut write = unsigned(Some(&did), put_payload(&did));
+            write.recipient = Some(registry.clone());
+            let write = signed(write, &key).await;
+            let mut read = read_doc();
+            read.recipient = Some(registry.clone());
+
+            signer.withdraw();
+            let refused = handler
+                .handle(write.clone(), Some(&did))
+                .await
+                .expect_err("a write");
+            assert_eq!(code(&refused), "unavailable");
+            assert!(refused.proof.is_none());
+            let refused = handler
+                .handle(read.clone(), Some(&did))
+                .await
+                .expect_err("a read by message");
+            assert_eq!(code(&refused), "unavailable");
+            let answer = handler.handle(read.clone(), None).await;
+            if minimum == CryptoPosture::Classical {
+                assert!(answer.expect("a read over HTTP").proof.is_none());
+            } else {
+                assert_eq!(
+                    code(&answer.expect_err("not without a proof")),
+                    "unavailable"
+                );
+                continue;
+            }
+
+            signer.given_keys();
+            handler
+                .handle(write, Some(&did))
+                .await
+                .expect("the write that was refused is not a repetition");
+        }
     }
 
     /// A reply follows the family of the request's proof: an ML-DSA-signed

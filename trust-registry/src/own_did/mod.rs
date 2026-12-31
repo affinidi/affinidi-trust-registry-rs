@@ -79,6 +79,10 @@ impl Followed {
     /// What [`HeldKeys::change`] checks the keys against; `None` until a
     /// document of a proven version was read.
     pub fn listed_keys(&self) -> Option<impl Listed + use<>> {
+        self.listed()
+    }
+
+    pub(crate) fn listed(&self) -> Option<ListedKeys> {
         let document = parse(self.document.as_deref()?).ok()?;
         Some(ListedKeys::of(&document))
     }

@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use super::*;
@@ -76,6 +76,24 @@ fn document(keys: &[Secret]) -> Value {
     })
 }
 
+/// The same, with `revoked` marked as that; those not among `keys` are no longer
+/// named by a relationship.
+fn document_revoking(keys: &[Secret], revoked: &[Secret]) -> Value {
+    let mut document = document(keys);
+    let methods = document["verificationMethod"].as_array_mut().unwrap();
+    for key in revoked {
+        methods.retain(|method| method["id"] != json!(key.id));
+        methods.push(json!({
+            "id": key.id,
+            "type": "Multikey",
+            "controller": DID,
+            "publicKeyMultibase": public(key),
+            "revoked": "2026-01-01T00:00:00Z",
+        }));
+    }
+    document
+}
+
 /// What a VTA releases: `active` and `waiting`, with the date of those that
 /// retire.
 fn release(
@@ -112,12 +130,18 @@ fn release(
 struct Vta {
     asked: Mutex<Vec<Instant>>,
     answer: Box<dyn Fn() -> Result<ContextSecretsRelease, FetchError> + Send + Sync>,
+    by: Mutex<ReleasedBy>,
+    context_did: Mutex<Result<Option<String>, FetchError>>,
 }
 
 #[async_trait]
 impl KeySource for Vta {
     fn released_by(&self) -> ReleasedBy {
-        by()
+        self.by.lock().unwrap().clone()
+    }
+
+    async fn context_did(&self) -> Result<Option<String>, FetchError> {
+        self.context_did.lock().unwrap().clone()
     }
 
     async fn fetch(&self, did: &str) -> Result<ContextSecretsRelease, FetchError> {
@@ -168,6 +192,7 @@ struct Registry {
     store: Arc<Store>,
     vta: Arc<Vta>,
     health: Arc<RegistryHealth>,
+    signer: ReplySigner,
 }
 
 /// A version and its keys; `None`: it cannot be read.
@@ -190,8 +215,11 @@ impl Registry {
             vta: Arc::new(Vta {
                 asked: Mutex::default(),
                 answer: Box::new(answer),
+                by: Mutex::new(by()),
+                context_did: Mutex::new(Ok(Some("not asked for".to_string()))),
             }),
             health: Arc::new(RegistryHealth::new(true)),
+            signer: ReplySigner::from_profile(DID, active).unwrap(),
         };
         registry.lists(1, active);
         let reader = registry.clone();
@@ -204,16 +232,26 @@ impl Registry {
             }
             Ok(())
         });
-        let fetch = KeyFetch::new(
-            registry.keys.clone(),
-            registry.document.clone(),
-            registry.vta.clone(),
-            registry.store.clone(),
-            registry.health.clone(),
+        let fetch = registry.fetch(kept, fresh);
+        (registry, fetch)
+    }
+
+    fn fetch(&self, kept: KeptKeys, fresh: bool) -> KeyFetch {
+        KeyFetch::new(
+            self.keys.clone(),
+            self.signer.clone(),
+            self.document.clone(),
+            self.vta.clone(),
+            self.store.clone(),
+            self.health.clone(),
             kept,
             fresh,
-        );
-        (registry, fetch)
+        )
+    }
+
+    /// Whether `/health` says so.
+    fn reported(&self, what: &str) -> bool {
+        self.health.to_json().to_string().contains(what)
     }
 
     /// As the registry's follower does, tell of each change of the keys which are
@@ -233,13 +271,19 @@ impl Registry {
 
     /// Follow a document that lists `keys`.
     fn lists(&self, version: u32, keys: &[Secret]) {
+        self.revokes(version, keys, &[]);
+    }
+
+    /// Follow a document that lists `keys`, and has `revoked` marked as that.
+    fn revokes(&self, version: u32, keys: &[Secret], revoked: &[Secret]) {
         let held = self.states();
-        let missing = keys.iter().filter(|key| {
+        let is_revoked = |key: &Secret| revoked.iter().any(|r| r.id == key.id);
+        let missing = keys.iter().filter(|key| !is_revoked(key)).filter(|key| {
             let public = public(key);
             !held.iter().any(|(held, _)| *held == public)
         });
         self.document.follow(Followed {
-            document: Some(Arc::new(document(keys))),
+            document: Some(Arc::new(document_revoking(keys, revoked))),
             version: Some(DocumentVersion {
                 number: version,
                 id: format!("{version}-Qm"),
@@ -299,7 +343,7 @@ async fn a_missing_key_is_fetched_saved_and_used() {
         assert_eq!(registry.asked(), 0, "{kind}: none is missing");
 
         registry.follow(2, &now);
-        sleep(HOUR * 3).await;
+        sleep(HOUR * 3 / 4).await;
         assert_eq!(registry.asked(), 1, "{kind}");
         assert_eq!(registry.state_of(&new), Some(Active));
         assert_eq!(registry.state_of(&retired), Some(Retiring));
@@ -330,13 +374,16 @@ async fn a_start_on_kept_keys_asks_until_there_is_an_answer() {
     let before = registry.asked();
     assert!(before > 3);
     up.store(true, Ordering::SeqCst);
+    sleep(HOUR).await;
+    let settled = registry.asked();
     sleep(HOUR * 10).await;
-    assert_eq!(registry.asked(), before + 1);
+    assert_eq!(registry.asked(), settled + 10, "once an hour");
     running.abort();
 }
 
 /// However often the document changes, and whatever it lists, the VTA is asked
-/// after a minute, two, four and so on, and then once an hour.
+/// after a minute, two, four and so on, and then once an hour. The regular
+/// requests are among these.
 #[tokio::test(start_paused = true)]
 async fn a_changing_document_does_not_drive_the_requests() {
     let all = one_of_each();
@@ -465,22 +512,14 @@ async fn a_listed_key_a_release_leaves_out_is_kept() {
         running.abort();
 
         // The start after it still asks, without a missing key.
-        let after = KeyFetch::new(
-            registry.keys.clone(),
-            registry.document.clone(),
-            registry.vta.clone(),
-            registry.store.clone(),
-            registry.health.clone(),
-            saved,
-            true,
-        );
+        let after = registry.fetch(saved, true);
         follower.abort();
         registry.follow(3, &now);
         let running = after.spawn(CancellationToken::new());
         sleep(Duration::from_secs(20)).await;
         assert_eq!(registry.state_of(&first), None, "{kind}");
         let asked = registry.asked();
-        sleep(HOUR * 5).await;
+        sleep(HOUR * 3 / 4).await;
         assert_eq!(registry.asked(), asked, "{kind}: it is settled");
         running.abort();
     }
@@ -556,6 +595,11 @@ async fn a_retiring_key_goes_when_its_time_is_over() {
         fetch.drop_expired().await;
         assert_eq!(registry.state_of(&old), None, "{kind}");
         assert_eq!(states_of(&registry.store.last()), registry.states());
+        // A VTA that has it still does not bring it back.
+        fetch
+            .take_up(release(3, &now, &[(old.clone(), Some(soon))]))
+            .await;
+        assert_eq!(registry.state_of(&old), None, "{kind}: again");
     }
 }
 
@@ -583,7 +627,7 @@ async fn a_key_released_ahead_of_a_change_comes_into_use() {
     for (kind, ..) in KINDS {
         // The clock is real, and waiting for it takes time: one is enough.
         let hold = if kind == "agreement" {
-            Duration::from_secs(3)
+            Duration::from_secs(10)
         } else {
             HOUR
         };
@@ -594,11 +638,13 @@ async fn a_key_released_ahead_of_a_change_comes_into_use() {
         let released = {
             let (old, now, first) = (old.clone(), now.clone(), first.clone());
             let (new, switched) = (new.clone(), switched.clone());
+            // It names one date, however often it is asked.
+            let ends = std::sync::OnceLock::new();
             move || {
                 Ok(match switched.load(Ordering::SeqCst) {
                     false => release(3, &old, &[(new.clone(), None)]),
                     true => {
-                        let ends = SystemTime::now() + hold;
+                        let ends = *ends.get_or_init(|| SystemTime::now() + hold);
                         release(4, &now, &[(first.clone(), Some(ends))])
                     }
                 })
@@ -616,19 +662,24 @@ async fn a_key_released_ahead_of_a_change_comes_into_use() {
         assert_eq!(registry.state_of(&new), Some(Staged), "{kind}: not yet");
         // Without another key of its kind it does not wait an hour for the next.
         switched.store(true, Ordering::SeqCst);
-        sleep(ASK_AGAIN_URGENT).await;
+        let step = Duration::from_secs(5);
+        let until = tokio::time::Instant::now() + ASK_AGAIN_URGENT;
+        while registry.state_of(&new) != Some(Active) && tokio::time::Instant::now() < until {
+            sleep(step).await;
+        }
         assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
         assert_eq!(registry.state_of(&first), Some(Retiring), "{kind}");
         assert_eq!(states_of(&registry.store.last()), registry.states());
-        let asked = registry.asked();
 
         if hold < HOUR {
             std::thread::sleep(hold + Duration::from_secs(1));
             sleep(HOUR * 2).await;
             assert_eq!(registry.state_of(&first), None, "{kind}");
         }
+        let asked = registry.asked();
         sleep(HOUR * 2).await;
-        assert_eq!(registry.asked(), asked, "{kind}: it is settled");
+        let regular = asked + 2;
+        assert_eq!(registry.asked(), regular, "{kind}: it is settled");
         running.abort();
     }
 }
@@ -823,51 +874,528 @@ async fn a_key_listed_for_another_use_stays() {
     assert_eq!(registry.state_of(&attests), None);
 }
 
-/// A withdrawal is reported and, until the registry can act on it, changes
-/// nothing. Every other refusal is no withdrawal.
+/// On a withdrawal every key goes, whatever its state and though the document
+/// lists it: from memory, from the signer and from the file, which remembers which
+/// they were. No other refusal does any of it.
 #[tokio::test]
-async fn a_withdrawal_is_reported_and_other_refusals_are_none() {
-    let (registry, mut fetch) = Registry::new(&one_of_each(), true, || unreachable!());
+async fn a_withdrawal_destroys_every_key() {
+    let all = one_of_each();
+    let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+    let waiting = [
+        (make("agreement", "old", 5), Some(in_an_hour())),
+        (make("signing", "next", 6), None),
+    ];
+    fetch.take_up(release(3, &all, &waiting)).await;
     let before = registry.states();
-    let reported = || registry.health.to_json().to_string().contains("withdrawn");
-    for other in [
-        FetchError::Refused("no".to_string()),
-        FetchError::Failed("no".to_string()),
-    ] {
-        fetch.answered(Err(other)).await;
-        assert!(!reported());
+    assert_eq!(before.len(), all.len() + 2);
+    for other in ["no", "withdrawn", "failedPrecondition"] {
+        let other = other.to_string();
+        fetch
+            .answered(Err(FetchError::Refused(other.clone())))
+            .await;
+        fetch.answered(Err(FetchError::Failed(other))).await;
+        assert_eq!(registry.states(), before);
+        assert!(!registry.signer.withdrawn());
     }
+
+    let user = registry.keys.user();
+    fetch.pending = Some((release(4, &all, &[]), Instant::now()));
+    drop(user);
     fetch.answered(Err(FetchError::Withdrawn)).await;
-    assert!(reported());
-    assert_eq!(registry.states(), before);
-    // Neither an outage nor a release that is not used takes it back.
-    fetch
-        .answered(Err(FetchError::Failed("down".to_string())))
-        .await;
-    fetch.answered(Ok(release(2, &[], &[]))).await;
-    fetch.answered(Ok(release(1, &one_of_each(), &[]))).await;
-    assert!(reported());
-    fetch.answered(Ok(release(2, &one_of_each(), &[]))).await;
-    assert!(!reported());
+    assert!(registry.states().is_empty() && registry.keys.withdrawn());
+    assert!(registry.signer.withdrawn() && !registry.signer.can_sign());
+    assert!(fetch.pending.is_none() && fetch.refresh);
+    assert!(registry.reported("keys are withdrawn"));
+
+    let file = registry.store.saved.lock().unwrap().last().unwrap().clone();
+    let gone = all.iter().chain(waiting.iter().map(|(key, _)| key));
+    for key in gone {
+        assert!(!file.contains(&key.get_private_keymultibase().unwrap()));
+        assert!(file.contains(&public(key)));
+    }
+    // One who read the keys before cannot bring them back to the signer.
+    registry.signer.hold(&all, None).unwrap();
+    assert!(!registry.signer.can_sign());
 }
 
-/// A `did:scid` release can name its keys with the place the log is read from.
-#[test]
-fn a_document_is_read_under_the_name_the_vta_uses() {
-    let did = "did:scid:vh:1:QmA";
-    let with_src = format!("{did}?src=registry.example");
-    let document = json!({
-        "id": did,
-        "keyAgreement": [format!("{did}#a"), "#b"],
-        "other": format!("{did}x"),
-    });
-    let renamed = under(&document, &with_src).into_owned();
-    assert_eq!(renamed["id"], json!(with_src));
-    assert_eq!(
-        renamed["keyAgreement"],
-        json!([format!("{with_src}#a"), "#b"])
+/// A key the document marks as revoked goes, whatever the VTA releases, and is not
+/// taken again. When all are, the registry stops.
+#[tokio::test(start_paused = true)]
+async fn a_key_the_document_revokes_is_destroyed() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let key = make(kind, kind, 1);
+        let given = all.clone();
+        let (registry, fetch) = Registry::new(&all, true, move || Ok(release(3, &given, &[])));
+        let running = fetch.spawn(CancellationToken::new());
+        registry.revokes(2, &all, std::slice::from_ref(&key));
+        // The regular request brings the key again.
+        sleep(HOUR * 3).await;
+        assert!(registry.asked() > 0);
+        assert_eq!(registry.state_of(&key), None, "{kind}");
+        assert_eq!(registry.states().len(), all.len() - 1, "{kind}");
+        assert!(!registry.signer.withdrawn());
+        let file = registry.store.last().to_json().unwrap();
+        assert!(!file.contains(&key.get_private_keymultibase().unwrap()));
+
+        registry.revokes(3, &all, &all);
+        sleep(HOUR).await;
+        assert!(registry.states().is_empty() && registry.signer.withdrawn());
+        assert!(registry.store.last().is_stopped());
+        running.abort();
+    }
+}
+
+/// The refusal of a context that did not give the keys stops the registry at once. Only
+/// when it has the registry's DID are the keys destroyed. Else they are held, unused,
+/// also after a restart, until the VTA releases them.
+#[tokio::test(start_paused = true)]
+async fn the_refusal_of_another_context_stops_and_keeps_the_keys() {
+    let down = || FetchError::Failed("down".to_string());
+    let cases = [
+        (Ok(Some(DID.to_string())), None),
+        (
+            Ok(Some("did:webvh:QmB:other.example".to_string())),
+            Some("not the one of its DID"),
+        ),
+        (Ok(None), Some("not the one of its DID")),
+        (Err(down()), Some("not known yet")),
+        (Err(FetchError::Withdrawn), Some("not known yet")),
+        (Err(FetchError::Refused("no".into())), Some("not known yet")),
+    ];
+    for (context_did, waits) in cases {
+        let all = one_of_each();
+        let (vta, answer) = given(Err(FetchError::Withdrawn));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        registry.vta.by.lock().unwrap().context = "another".to_string();
+        *registry.vta.context_did.lock().unwrap() = context_did.clone();
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR + Duration::from_secs(5)).await;
+        assert!(registry.signer.withdrawn() && registry.keys.withdrawn());
+        assert!(registry.keys.active().is_empty(), "{context_did:?}");
+        let held = registry.states().len();
+        let Some(says) = waits else {
+            assert_eq!(held, 0);
+            running.abort();
+            continue;
+        };
+        assert_eq!(held, all.len(), "{context_did:?}");
+        assert!(registry.reported(says), "{context_did:?}");
+        assert!(
+            registry.reported("TR_VTA_CONTEXT_ID"),
+            "it names the setting"
+        );
+        *vta.lock().unwrap() = Err(down());
+        sleep(ASK_AGAIN_URGENT * 3).await;
+        assert!(registry.reported(says), "an outage takes nothing back");
+        running.abort();
+
+        let (registry, fetch) = restarted(&registry);
+        assert_eq!(registry.states().len(), all.len());
+        assert!(registry.store.last().is_halted());
+        let running = fetch.spawn(CancellationToken::new());
+        // One that lacks a key says nothing of it: only the others are used.
+        *vta.lock().unwrap() = Ok(release(3, &all[1..], &[]));
+        sleep(HOUR).await;
+        assert_eq!(registry.keys.active().len(), all.len() - 1);
+        *vta.lock().unwrap() = Ok(release(4, &all, &[]));
+        sleep(HOUR).await;
+        assert_eq!(registry.keys.active().len(), all.len(), "{context_did:?}");
+        assert!(!registry.signer.withdrawn() && !registry.keys.withdrawn());
+        assert!(!registry.reported(says));
+        running.abort();
+    }
+}
+
+/// While it waits to know whose keys are refused, the answer that the context has the
+/// registry's DID destroys them.
+#[tokio::test]
+async fn held_keys_are_destroyed_once_they_are_known_to_be_withdrawn() {
+    let (registry, mut fetch) = Registry::new(&one_of_each(), true, || unreachable!());
+    registry.vta.by.lock().unwrap().context = "another".to_string();
+    *registry.vta.context_did.lock().unwrap() = Err(FetchError::Failed("down".to_string()));
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(!registry.states().is_empty());
+    *registry.vta.context_did.lock().unwrap() = Ok(Some(DID.to_string()));
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(registry.states().is_empty());
+    assert!(registry.store.last().keys().is_empty());
+}
+
+/// A VTA that ever answered the sealed request, also with a refusal, is not asked for
+/// the keys with less protection at a start.
+#[tokio::test]
+async fn a_refusal_is_an_answer_to_the_sealed_request() {
+    for (says, answered) in [
+        (FetchError::Withdrawn, true),
+        (FetchError::Denied("no".to_string()), true),
+        (FetchError::Refused("no".to_string()), false),
+        (FetchError::Failed("no".to_string()), false),
+    ] {
+        let all = one_of_each();
+        let (registry, _) = Registry::new(&all, true, || unreachable!());
+        // As version 1.0 gave them.
+        let entry = json!({
+            "key_id": all[0].id,
+            "key_type": "ed25519",
+            "private_key_multibase": all[0].get_private_keymultibase().unwrap(),
+        });
+        let bundle = json!({ "did": DID, "secrets": [entry] });
+        let bundle = serde_json::from_value(bundle).unwrap();
+        let kept = KeptKeys::of_bundle(&bundle, Some(by())).unwrap();
+        assert!(!kept.sealed_by(&by()));
+        registry.store.save(&kept).await.unwrap();
+        let mut fetch = registry.fetch(kept, true);
+        fetch.answered(Err(says.clone())).await;
+        assert_eq!(registry.store.last().sealed_by(&by()), answered, "{says:?}");
+    }
+}
+
+/// A withdrawal that cannot be written down counts all the same, and is written
+/// down as soon as it can be.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_does_not_wait_for_the_file() {
+    let (registry, fetch) = Registry::new(&one_of_each(), true, || Err(FetchError::Withdrawn));
+    registry.store.full.store(true, Ordering::SeqCst);
+    let running = fetch.spawn(CancellationToken::new());
+    // Nothing is missing: the regular request is what finds it out.
+    sleep(HOUR + Duration::from_secs(20)).await;
+    assert!(registry.states().is_empty());
+    assert!(registry.store.saved.lock().unwrap().is_empty());
+    registry.store.full.store(false, Ordering::SeqCst);
+    sleep(APPLY_AGAIN_MAX * 2).await;
+    assert!(registry.store.last().is_stopped());
+    running.abort();
+}
+
+/// The answer of a VTA, which a test changes.
+type Given = Arc<Mutex<Result<ContextSecretsRelease, FetchError>>>;
+
+fn given(first: Result<ContextSecretsRelease, FetchError>) -> (Given, impl Fn() -> GivenNow) {
+    let given = Arc::new(Mutex::new(first));
+    let answer = given.clone();
+    (given, move || match &*answer.lock().unwrap() {
+        Ok(release) => Ok(again(release)),
+        Err(e) => Err(e.clone()),
+    })
+}
+
+type GivenNow = Result<ContextSecretsRelease, FetchError>;
+
+/// The same release once more: it has no `Clone`.
+fn again(release: &ContextSecretsRelease) -> ContextSecretsRelease {
+    ContextSecretsRelease::from_cleartext_for_tests(release.bundle().clone()).unwrap()
+}
+
+/// One of each kind under new ids.
+fn next_of_each() -> Vec<Secret> {
+    let next = KINDS.iter().map(|k| make(k.0, &format!("next-{}", k.0), 2));
+    next.collect()
+}
+
+/// A revocation is not kept waiting by the requests before it, whose pace is down to one
+/// an hour; and with no key in use, the VTA is asked every five minutes.
+#[tokio::test(start_paused = true)]
+async fn a_revocation_does_not_wait_for_its_turn() {
+    let (old, next) = (one_of_each(), next_of_each());
+    let (registry, mut fetch) =
+        Registry::new(&old, true, || Err(FetchError::Failed("down".into())));
+    let ahead: Vec<_> = next.iter().map(|key| (key.clone(), None)).collect();
+    fetch.take_up(release(3, &old, &ahead)).await;
+    let running = fetch.spawn(CancellationToken::new());
+    let another = make("signing", "another", 3);
+    registry.lists(2, &[old.clone(), vec![another]].concat());
+    sleep(HOUR * 10).await;
+    // The next turn is almost an hour away.
+    let before = registry.asked();
+    while registry.asked() == before {
+        sleep(Duration::from_secs(1)).await;
+    }
+    let asked = registry.asked();
+    // Sooner than any other rule would have it ask.
+    sleep(ASK_AGAIN_URGENT / 5).await;
+    assert_eq!(registry.asked(), asked);
+
+    registry.revokes(3, &next, &old);
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(registry.asked(), asked + 1);
+    assert!(registry.keys.withdrawn());
+    sleep(HOUR).await;
+    assert!(
+        registry.asked() >= asked + 12,
+        "{}",
+        registry.asked() - asked
     );
-    assert_eq!(renamed["other"], document["other"]);
-    let another = under(&document, "did:scid:vh:1:QmB");
-    assert_eq!(*another, document);
+    running.abort();
+}
+
+/// What the registry keeps for a restart, started again on it.
+fn restarted(registry: &Registry) -> (Registry, KeyFetch) {
+    let kept = registry.store.last();
+    let keys = match kept.is_stopped() {
+        true => HeldKeys::after_withdrawal(kept.held()),
+        false => HeldKeys::with_states(kept.held()),
+    };
+    let signer = ReplySigner::from_profile(DID, &one_of_each()).unwrap();
+    if keys.withdrawn() {
+        signer.withdraw();
+    }
+    let registry = Registry {
+        keys,
+        signer,
+        ..registry.clone()
+    };
+    let fetch = registry.fetch(kept, false);
+    (registry, fetch)
+}
+
+/// The emergency change: the new keys were handed over ahead, and the document then
+/// revokes the old ones and lists the new. Only the old ones go, for good. The new
+/// ones come into use with the VTA's next release, though it still has an old one.
+#[tokio::test(start_paused = true)]
+async fn keys_handed_over_ahead_replace_revoked_ones() {
+    let kinds = KINDS.iter().map(|k| vec![k.0]);
+    let every: Vec<&str> = KINDS.iter().map(|k| k.0).collect();
+    for revoked in kinds.chain([every]) {
+        for restart in [false, true] {
+            let old = one_of_each();
+            let next = next_of_each();
+            let goes = |key: &&Secret| {
+                let name = key.id.split_once('#').unwrap().1;
+                revoked.contains(&name.trim_start_matches("next-"))
+            };
+            let (old_go, next_come): (Vec<Secret>, Vec<Secret>) = (
+                old.iter().filter(goes).cloned().collect(),
+                next.iter().filter(goes).cloned().collect(),
+            );
+            let stay: Vec<Secret> = old.iter().filter(|key| !goes(key)).cloned().collect();
+            let now: Vec<Secret> = stay.iter().chain(&next_come).cloned().collect();
+            let (vta, answer) = given(Err(FetchError::Failed("down".to_string())));
+            let (registry, mut fetch) = Registry::new(&old, true, answer);
+            let ahead: Vec<_> = next.iter().map(|key| (key.clone(), None)).collect();
+            fetch.take_up(release(3, &old, &ahead)).await;
+            assert_eq!(registry.states().len(), old.len() + next.len());
+
+            let mut running = fetch.spawn(CancellationToken::new());
+            registry.revokes(2, &now, &old_go);
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(registry.asked(), 1, "it is asked at once: {revoked:?}");
+            let mut registry = registry;
+            if restart {
+                running.abort();
+                let (again, fetch) = restarted(&registry);
+                registry = again;
+                running = fetch.spawn(CancellationToken::new());
+                sleep(Duration::from_secs(5)).await;
+            }
+            for key in &old_go {
+                assert_eq!(registry.state_of(key), None);
+            }
+            for key in &next {
+                assert_eq!(registry.state_of(key), Some(Staged), "{revoked:?}");
+            }
+            let none_in_use = stay.is_empty();
+            assert_eq!(registry.keys.withdrawn(), none_in_use);
+            assert_eq!(registry.signer.withdrawn(), none_in_use);
+            assert_eq!(registry.reported("withdrawn or revoked"), none_in_use);
+
+            // The VTA has not heard of the revocation of one of them.
+            let left = [(old_go[0].clone(), Some(in_an_hour() + HOUR * 100))];
+            *vta.lock().unwrap() = Ok(release(4, &now, &left));
+            sleep(ASK_AGAIN_URGENT + Duration::from_secs(5)).await;
+            for key in &now {
+                assert_eq!(registry.state_of(key), Some(Active), "{revoked:?}");
+            }
+            for key in &old_go {
+                assert_eq!(registry.state_of(key), None);
+            }
+            assert!(!registry.keys.withdrawn() && !registry.signer.withdrawn());
+            assert!(!registry.reported("withdrawn or revoked"));
+            let file = registry.store.saved.lock().unwrap().last().unwrap().clone();
+            for key in &old_go {
+                assert!(!file.contains(&key.get_private_keymultibase().unwrap()));
+            }
+            running.abort();
+        }
+    }
+}
+
+/// A revoked key in a release is left out, and the others are used. It stays out when
+/// the document no longer has it, or lists it again.
+#[tokio::test]
+async fn a_revoked_key_in_a_release_does_not_keep_the_others_out() {
+    for (kind, ..) in KINDS {
+        let old = one_of_each();
+        let bad = make(kind, kind, 1);
+        let new = make(kind, "new", 2);
+        let now = replaced(&old, kind, &new);
+        let mut both = now.clone();
+        both.push(bad.clone());
+        // Held before or not.
+        for held in [true, false] {
+            let (registry, mut fetch) = match held {
+                true => Registry::new(&old, true, || unreachable!()),
+                false => Registry::new(
+                    &replaced(&old, kind, &make(kind, kind, 9)),
+                    true,
+                    || unreachable!(),
+                ),
+            };
+            registry.revokes(2, &now, std::slice::from_ref(&bad));
+            fetch.take_up(release(3, &both, &[])).await;
+            assert_eq!(registry.state_of(&new), Some(Active), "{kind} {held}");
+            assert_eq!(registry.state_of(&bad), None, "{kind} {held}");
+            for (version, listed) in [(3, &now), (4, &both)] {
+                registry.lists(version, listed);
+                fetch.take_up(release(version.into(), &both, &[])).await;
+                assert_eq!(registry.state_of(&new), Some(Active));
+                assert_eq!(registry.state_of(&bad), None, "{kind} {held} {version}");
+            }
+            let (registry, mut fetch) = restarted(&registry);
+            fetch.take_up(release(5, &both, &[])).await;
+            assert_eq!(registry.state_of(&bad), None, "{kind} {held}");
+        }
+    }
+}
+
+/// A revoked key goes at once, also when that cannot be written down, which is tried
+/// again soon.
+#[tokio::test(start_paused = true)]
+async fn a_revocation_does_not_wait_for_the_file() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let bad = make(kind, kind, 1);
+        let given = all.clone();
+        let (registry, fetch) = Registry::new(&all, true, move || Ok(release(3, &given, &[])));
+        registry.store.full.store(true, Ordering::SeqCst);
+        let running = fetch.spawn(CancellationToken::new());
+        registry.revokes(2, &all, std::slice::from_ref(&bad));
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(registry.state_of(&bad), None, "{kind}");
+        assert_eq!(registry.states().len(), all.len() - 1);
+        assert!(registry.store.saved.lock().unwrap().is_empty());
+        registry.store.full.store(false, Ordering::SeqCst);
+        sleep(Duration::from_secs(30)).await;
+        let saved = registry.store.last();
+        assert_eq!(states_of(&saved), registry.states());
+        running.abort();
+    }
+}
+
+/// Keys the VTA withdrew are taken again when it releases them later, but only those
+/// that the document lists and does not revoke; also after a restart.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_keys_come_back_when_released_and_listed() {
+    let old = one_of_each();
+    let lost = [
+        Ok(None),
+        Ok(Some("did:webvh:QmB:other.example".to_string())),
+        Err(FetchError::Failed("down".to_string())),
+    ];
+    for ((kind, ..), context_did) in KINDS.iter().zip(lost.iter().cycle()) {
+        let one = make(kind, kind, 1);
+        let new = make(kind, "new", 2);
+        let (vta, answer) = given(Err(FetchError::Withdrawn));
+        let (registry, mut fetch) = Registry::new(&old, true, answer);
+        *registry.vta.context_did.lock().unwrap() = context_did.clone();
+        // Of before the refusal.
+        fetch.pending = Some((release(2, &old, &[]), Instant::now()));
+        fetch.answered(Err(FetchError::Withdrawn)).await;
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR * 5).await;
+        assert!(registry.states().is_empty() && registry.keys.withdrawn());
+        running.abort();
+
+        let (registry, fetch) = restarted(&registry);
+        let running = fetch.spawn(CancellationToken::new());
+        // The same version: nothing had changed but the DID of the context.
+        *vta.lock().unwrap() = Ok(release(2, &old, &[]));
+        registry.lists(2, &replaced(&old, kind, &new));
+        sleep(HOUR * 2).await;
+        assert_eq!(registry.state_of(&one), None, "{kind} is not listed");
+        assert_eq!(registry.states().len(), old.len() - 1, "{kind}");
+        registry.lists(3, &old);
+        sleep(HOUR * 2).await;
+        assert_eq!(registry.state_of(&one), Some(Active), "{kind}");
+        assert!(!registry.keys.withdrawn() && !registry.signer.withdrawn());
+        assert!(!registry.reported("withdrawn"));
+        assert!(!registry.store.last().may_come_back());
+        running.abort();
+
+        // The next withdrawal is one again, and what is then revoked is gone for good.
+        let (registry, mut fetch) = restarted(&registry);
+        fetch.answered(Err(FetchError::Withdrawn)).await;
+        assert!(registry.states().is_empty());
+        registry.revokes(4, &old, std::slice::from_ref(&one));
+        fetch.take_up(release(4, &old, &[])).await;
+        registry.lists(5, &old);
+        fetch.take_up(release(5, &old, &[])).await;
+        assert_eq!(registry.state_of(&one), None, "{kind}");
+        assert_eq!(registry.states().len(), old.len() - 1, "{kind}");
+    }
+}
+
+/// When the context still had the DID, the keys themselves were withdrawn. New ones
+/// bring the registry back, and none of the old is taken again: not under another id,
+/// and not after a restart.
+#[tokio::test(start_paused = true)]
+async fn keys_withdrawn_from_a_context_with_the_did_stay_away() {
+    let old = one_of_each();
+    for (kind, ..) in KINDS {
+        let new = next_of_each();
+        // One of the old ones among them, under another id.
+        let mut mixed = new.clone();
+        mixed.push(make(kind, "again", 1));
+        let (vta, answer) = given(Err(FetchError::Withdrawn));
+        let (registry, fetch) = Registry::new(&old, true, answer);
+        *registry.vta.context_did.lock().unwrap() = Ok(Some(DID.to_string()));
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR * 2).await;
+        assert!(!registry.store.last().may_come_back());
+        running.abort();
+
+        let (registry, fetch) = restarted(&registry);
+        registry.lists(3, &mixed);
+        *vta.lock().unwrap() = Ok(release(3, &mixed, &[]));
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR * 2).await;
+        assert_eq!(registry.state_of(&make(kind, "again", 1)), None, "{kind}");
+        for key in &new {
+            assert_eq!(registry.state_of(key), Some(Active), "{kind}");
+        }
+        assert!(!registry.signer.withdrawn() && !registry.keys.withdrawn());
+        // Not forgotten when there are new ones.
+        let (registry, mut fetch) = restarted(&registry);
+        fetch.take_up(release(5, &mixed, &[])).await;
+        assert_eq!(registry.states().len(), new.len(), "{kind}");
+        running.abort();
+    }
+}
+
+/// A withdrawal is final only when the context had the DID both before a refusal and
+/// after it: it can lose it at any time.
+#[tokio::test]
+async fn a_withdrawal_is_final_only_when_the_did_stayed() {
+    let (registry, mut fetch) = Registry::new(&one_of_each(), true, || unreachable!());
+    let context_has = |did: Option<&str>| {
+        *registry.vta.context_did.lock().unwrap() = Ok(did.map(str::to_string));
+    };
+    context_has(Some(DID));
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(registry.store.last().may_come_back());
+    // It lost it while the VTA was out of reach.
+    let down = FetchError::Failed("down".to_string());
+    fetch.answered(Err(down)).await;
+    context_has(None);
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    context_has(Some(DID));
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(registry.store.last().may_come_back());
+    // Any release says that the refusal is over.
+    fetch.answered(Ok(release(3, &[], &[]))).await;
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(registry.store.last().may_come_back());
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(!registry.store.last().may_come_back());
 }

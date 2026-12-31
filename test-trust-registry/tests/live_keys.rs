@@ -217,3 +217,61 @@ async fn keys_change_for_didcomm_with_tsp_on() {
 async fn keys_change_under_an_open_tsp_connection() {
     keys_change_under_an_open_connection(true, true).await;
 }
+
+async fn until(server: &trust_registry::server::ServerHandle, status: WriteStatus) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while server.health().write_status() != status {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the status never became {status:?}"));
+}
+
+/// With its keys withdrawn the registry leaves the mediator, whatever its document
+/// lists, and comes back when it is given keys.
+async fn a_registry_without_keys_leaves_the_mediator(tsp: bool) {
+    let env = TestEnvironment::spawn_with_direct_delivery().await.unwrap();
+    let identity = Identity::new(&env).await;
+    let client = env.add_user("client").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (keys, server) = start(&env, &identity, tsp, dir.path()).await;
+    ask(&env, &client, &identity.did, false).await;
+    assert_eq!(server.health().write_status(), WriteStatus::Ok);
+
+    keys.withdraw().await;
+    assert!(keys.current().is_empty() && keys.withdrawn());
+    // Every connection and the signer are done with them. The connections are closed
+    // after that.
+    tokio::time::timeout(Duration::from_secs(15), keys.taken_up())
+        .await
+        .expect("the connections have let go of the keys");
+    until(&server, WriteStatus::Unavailable).await;
+    let unanswered = ask(&env, &client, &identity.did, false);
+    tokio::time::timeout(Duration::from_secs(4), unanswered)
+        .await
+        .expect_err("nobody receives");
+
+    let given = identity.secrets.iter().cloned();
+    let given: Vec<HeldKey> = given.map(|k| HeldKey::new(k, KeyState::Active)).collect();
+    let listed = Original(identity.secrets.clone());
+    keys.change(&listed, |_| given).await.unwrap();
+    assert!(!keys.withdrawn());
+    until(&server, WriteStatus::Ok).await;
+    ask(&env, &client, &identity.did, false).await;
+
+    server.shutdown().await;
+    env.shutdown().await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trips through the mediator; run with --ignored"]
+async fn a_registry_without_keys_leaves_the_mediator_over_didcomm() {
+    a_registry_without_keys_leaves_the_mediator(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trips through the mediator; run with --ignored"]
+async fn a_registry_without_keys_leaves_the_mediator_with_tsp_on() {
+    a_registry_without_keys_leaves_the_mediator(true).await;
+}

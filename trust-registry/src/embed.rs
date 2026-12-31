@@ -713,6 +713,19 @@ impl TrustRegistryBuilder {
             health.attach_reply_signer(signer.clone());
         }
         let held_keys = held_keys(&self.config.didcomm_config);
+        #[cfg(feature = "vta")]
+        if held_keys.withdrawn()
+            && let Some(signer) = &signer
+        {
+            signer.withdraw();
+            use crate::health::KeysRefused;
+            let keys = self.config.didcomm_config.vta_keys.as_ref();
+            let halted = keys.is_some_and(|keys| keys.now().is_halted());
+            health.set_keys_refused(Some(match halted {
+                true => KeysRefused::Undecided,
+                false => KeysRefused::Withdrawn,
+            }));
+        }
         // Before the verifier, which holds callers to the document's posture.
         let follower = signer
             .clone()
@@ -829,21 +842,20 @@ impl TrustRegistryBuilder {
         #[cfg(feature = "vta")]
         if let Some(own_document) = &own_document
             && self.config.didcomm_config.fetches_keys()
-            && let (Some(vta), Some(vta_keys)) = (
+            && let (Some(signer), Some(vta), Some(vta_keys)) = (
+                &signer,
                 &self.config.didcomm_config.vta,
                 &self.config.didcomm_config.vta_keys,
             )
         {
-            if vta_keys.withdrawn() {
-                health.set_keys_withdrawn(true);
-            }
             crate::key_fetch::KeyFetch::new(
                 held_keys.clone(),
+                signer.clone(),
                 own_document.clone(),
                 vta.clone(),
                 vta_keys.clone(),
                 health.clone(),
-                vta_keys.at_start().clone(),
+                vta_keys.now(),
                 vta_keys.fresh(),
             )
             .spawn(shutdown.clone());
@@ -892,7 +904,14 @@ fn held_keys(config: &crate::configs::DidcommConfig) -> HeldKeys {
     if config.fetches_keys()
         && let Some(keys) = &config.vta_keys
     {
-        return HeldKeys::with_states(keys.at_start().held());
+        if !config.profile_config.secrets.is_empty() {
+            warn!("the profile has private keys besides those the VTA gave; they are not used");
+        }
+        let keys = keys.now();
+        if keys.is_stopped() {
+            return HeldKeys::after_withdrawal(keys.held());
+        }
+        return HeldKeys::with_states(keys.held());
     }
     HeldKeys::new(&config.profile_config.secrets)
 }

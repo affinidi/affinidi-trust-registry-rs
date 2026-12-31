@@ -230,6 +230,18 @@ impl DidDocumentState {
 /// before that is reported as degraded.
 pub const DID_DOCUMENT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
+/// What the VTA's refusal of the registry's keys means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "vta"), allow(dead_code))]
+pub(crate) enum KeysRefused {
+    /// They are withdrawn, and the registry has given them up.
+    Withdrawn,
+    /// The context it asks is not the one of its DID, and did not give the keys.
+    OfAnotherContext,
+    /// It is not known yet which of the two it is.
+    Undecided,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DidDocument {
     state: Option<DidDocumentState>,
@@ -239,7 +251,7 @@ struct DidDocument {
     holds_keys: Option<bool>,
     cannot_decrypt: bool,
     unsaved: bool,
-    keys_withdrawn: bool,
+    keys_refused: Option<KeysRefused>,
 }
 
 #[derive(Default)]
@@ -493,8 +505,8 @@ impl RegistryHealth {
 
     /// Record whether the VTA says that the registry's keys may no longer be used.
     #[cfg(feature = "vta")]
-    pub(crate) fn set_keys_withdrawn(&self, withdrawn: bool) {
-        write(&self.did_document).keys_withdrawn = withdrawn;
+    pub(crate) fn set_keys_refused(&self, refused: Option<KeysRefused>) {
+        write(&self.did_document).keys_refused = refused;
     }
 
     /// Current write-path status, as `/health` reports it.
@@ -697,8 +709,29 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
     let stale = document
         .read_at
         .is_some_and(|at| at.elapsed() > DID_DOCUMENT_STALE_AFTER);
-    if document.keys_withdrawn {
-        return Some("the VTA says the registry's keys are withdrawn; see the registry's log");
+    match document.keys_refused {
+        Some(KeysRefused::Withdrawn) => {
+            return Some(
+                "the registry's keys are withdrawn or revoked: it does not act as its DID until \
+                 the VTA releases keys that the DID document lists; see the registry's log",
+            );
+        }
+        Some(KeysRefused::OfAnotherContext) => {
+            return Some(
+                "the VTA refuses keys for the context the registry asks, which is not the one of \
+                 its DID: the registry does not use its keys until the VTA releases them. Correct \
+                 TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL and restart, or record the DID on the \
+                 context at the VTA",
+            );
+        }
+        Some(KeysRefused::Undecided) => {
+            return Some(
+                "the VTA refuses the registry's keys, and it is not known yet whether they are \
+                 withdrawn: the registry does not use them until the VTA releases them. Check at \
+                 the VTA that TR_VTA_CONTEXT_ID names the context of the registry's DID",
+            );
+        }
+        None => {}
     }
     match document.state? {
         DidDocumentState::Refused => Some(

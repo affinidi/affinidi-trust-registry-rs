@@ -89,7 +89,7 @@ use super::loaders::{environment::non_empty_env, load_setting};
 use super::secret_store;
 
 use crate::held_keys::Listed;
-use crate::key_fetch::{FetchError, KeySource as _};
+use crate::key_fetch::{FetchError, KeySource as _, Withdrawal};
 use crate::own_did::{listed_now, proves_versions};
 use crate::trust_tasks::own_document::ListedKeys;
 
@@ -349,18 +349,36 @@ impl VtaSecretCache {
 
     /// Keep `keys`, and only these: a cache in the older place would bring back a
     /// key that went.
+    ///
+    /// # Errors
+    /// They could not be written, or withdrawn ones are still in the older place.
     async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
         if self.read_only() {
             return Err("the TR_SECRETS_SEED store is read-only; no VTA cache written".into());
         }
         let (cfg, dir) = self.slot();
         secret_store::write_profile(&cfg, &dir, &keys.to_json()?).await?;
+        if keys.is_stopped()
+            && let Err(e) = secret_store::read_profile(&self.store, &self.data_dir).await
+        {
+            error!(
+                security_alert = true,
+                did = keys.did(),
+                "the keys were withdrawn, and whether the profile bundle's slot of the secret \
+                 store has some of them, from a release before 0.32, could not be read: {e}"
+            );
+        }
         // The keys are kept all the same, and the next time tries it again.
         if let Err(e) = self.empty_older_place(keys).await {
             error!(
+                security_alert = keys.is_stopped(),
                 "an older VTA cache in the profile bundle's slot could not be emptied, so keys \
                  that are no longer in use can still be there: {e}"
             );
+            // Not only until the next time: those are the withdrawn keys.
+            if keys.is_stopped() {
+                return Err(format!("the older cache could not be locked away: {e}"));
+            }
         }
         Ok(())
     }
@@ -370,7 +388,8 @@ impl VtaSecretCache {
     ///
     /// The older place does not say who gave its keys. So one that is not among
     /// `keys` is not destroyed, which nobody could undo, but locked away: it stays
-    /// there, under a name no release reads.
+    /// there, under a name no release reads. Only what the DID's own log marks as
+    /// revoked goes for good.
     async fn empty_older_place(&self, keys: &KeptKeys) -> Result<(), String> {
         let Some((json, older)) = self.in_older_place().await else {
             return Ok(());
@@ -379,6 +398,7 @@ impl VtaSecretCache {
             .keys()
             .iter()
             .filter(|key| !keys.has(key.held().public()))
+            .filter(|key| !keys.is_revoked(key.held().public()))
             .collect();
         let mut locked = json[LOCKED_AWAY].as_array().cloned().unwrap_or_default();
         for key in &extra {
@@ -410,7 +430,7 @@ fn no_new_keys(why: &FetchError) -> String {
         FetchError::Withdrawn => "the VTA says that the registry's keys are withdrawn: its \
              context has no DID whose keys may be used"
             .to_string(),
-        FetchError::Refused(e) => format!(
+        FetchError::Refused(e) | FetchError::Denied(e) => format!(
             "the VTA refused the registry's credential or its access to the context; check \
              TR_VTA_CREDENTIAL and the registry's rights at the VTA ({e})"
         ),
@@ -420,8 +440,42 @@ fn no_new_keys(why: &FetchError) -> String {
     }
 }
 
+/// The VTA refuses the keys at the start, with its proof: destroy the `kept` ones
+/// when they are withdrawn, and hold them without using them when that is not known.
+/// `sealed`: in answer to a request with `vta/contexts/secrets/2.0`.
+async fn refused_at_start(
+    kept: &mut KeptKeys,
+    vta: &VtaConfig,
+    cache: &VtaSecretCache,
+    sealed: bool,
+) {
+    if Withdrawal::of(kept, vta).await.is_of_these_keys(kept) {
+        let ids: Vec<&str> = kept.keys().iter().map(|key| key.held().id()).collect();
+        error!(
+            security_alert = true,
+            did = kept.did(),
+            keys = ?ids,
+            "the VTA has withdrawn the registry's keys. They are destroyed, except in an older \
+             cache that does not say who gave them"
+        );
+        *kept = kept.withdraw();
+    } else {
+        *kept = kept.halted();
+    }
+    if sealed {
+        *kept = kept.clone().refused_by(&vta.released_by());
+    }
+    if let Err(e) = cache.save(kept).await {
+        error!(
+            security_alert = true,
+            "that the VTA refuses the registry's keys could not be written to the VTA offline \
+             cache: {e}"
+        );
+    }
+}
+
 /// What the DID document lists, at the start, when `release` lacks a key held
-/// `before`. Only for a DID the registry will not follow: any other's is compared
+/// `before`, or has perhaps one that was withdrawn. Only for a DID the registry will not follow: any other's is compared
 /// once it does, with a proven version of its document.
 async fn document_at_start(
     release: &ContextSecretsRelease,
@@ -432,7 +486,7 @@ async fn document_at_start(
     let lacks = |after: kept::After| !after.missing.is_empty();
     if proves_versions(did)
         || before.did() != did
-        || !before.after(release, by, None).is_ok_and(lacks)
+        || !(before.may_come_back() || before.after(release, by, None).is_ok_and(lacks))
     {
         return None;
     }
@@ -440,6 +494,7 @@ async fn document_at_start(
         .await
         .inspect_err(|e| warn!(did, "the registry's DID document could not be read: {e}"))
         .ok()
+        .map(ListedKeys::revoking_none)
 }
 
 /// What a release makes of the kept keys, at the start.
@@ -484,13 +539,21 @@ fn starting_with(
     document: Option<&dyn Listed>,
 ) -> Result<KeptKeys, FetchError> {
     let start = match given {
-        release::Given::Bundle(bundle) => KeptKeys::of_bundle(&bundle, Some(by.clone())),
+        release::Given::Bundle(bundle) => {
+            KeptKeys::of_bundle(&bundle, Some(by.clone())).map(|start| match before {
+                Some(before) => start.knowing(before, document),
+                None => start,
+            })
+        }
         release::Given::Release(release) => {
-            let before = before
-                .filter(|before| before.did() == release.did())
-                .cloned();
-            let before = before.unwrap_or_else(|| KeptKeys::none(release.did(), by.clone()));
-            before.after(&release, by, document).and_then(at_the_start)
+            let held = match before {
+                Some(before) if before.did() == release.did() => before.clone(),
+                other => {
+                    let none = KeptKeys::none(release.did(), by.clone());
+                    other.map_or(none.clone(), |before| none.knowing(before, None))
+                }
+            };
+            held.after(&release, by, document).and_then(at_the_start)
         }
     }
     .map_err(FetchError::Failed)?;
@@ -533,7 +596,9 @@ fn starting_with(
 /// live fetch nor the offline cache yields keys — the caller must not
 /// silently fall back to a different identity.
 ///
-/// The [`VtaKeys`] go into
+/// The profile has no secrets: they are in the [`VtaKeys`]
+/// ([`VtaKeys::secrets`]). When the keys were withdrawn, there are none, and the
+/// registry starts without. The [`VtaKeys`] go into
 /// [`DidcommConfig::vta_keys`](super::didcomm::DidcommConfig::vta_keys), so that
 /// the registry takes up new keys while it runs.
 pub async fn startup_profile(
@@ -551,7 +616,8 @@ pub async fn startup_profile(
     let before = cache.load().await;
     let sealed_before = before.as_ref().is_some_and(|b| b.sealed_by(&by));
     let given = release::at_start(vta, sealed_before).await;
-    let withdrawn = matches!(given, Err(FetchError::Withdrawn));
+    let sealed = given.as_ref().is_err_and(|e| e.sealed);
+    let given = given.map_err(|e| e.why);
     let document = match (&given, &before) {
         (Ok(release::Given::Release(release)), Some(before)) => {
             document_at_start(release, before, &by).await
@@ -570,30 +636,57 @@ pub async fn startup_profile(
             (start, true)
         }
         Err(e) => {
+            let mut before = before;
+            if let Some(kept) = &mut before {
+                match e {
+                    FetchError::Withdrawn if !kept.keys().is_empty() => {
+                        refused_at_start(kept, vta, &cache, sealed).await;
+                    }
+                    FetchError::Withdrawn | FetchError::Denied(_) | FetchError::Refused(_)
+                        if sealed && !kept.sealed_by(&by) =>
+                    {
+                        *kept = kept.clone().refused_by(&by);
+                        if let Err(e) = cache.save(kept).await {
+                            warn!("that the VTA refused the keys could not be saved: {e}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let e = no_new_keys(&e);
-            let Some(before) = before.filter(|before| !before.active().is_empty()) else {
+            let usable = |kept: &KeptKeys| !kept.active().is_empty() || kept.is_stopped();
+            let Some(before) = before.filter(usable) else {
                 return Err(format!(
                     "VTA startup failed (transports allowed by TR_VTA_TRANSPORTS: {}): {e}",
                     vta.transports
                 ));
             };
-            if withdrawn {
-                error!(security_alert = true, did = before.did(), "{e}");
+            if before.is_stopped() {
+                error!(
+                    security_alert = true,
+                    did = before.did(),
+                    held = before.keys().len(),
+                    "{e}: the registry's keys were withdrawn or revoked, or the VTA refuses \
+                     them, so it starts with none in use and does not act as its DID until the \
+                     VTA releases keys that the DID document lists; the registry asks for them"
+                );
+            } else {
+                warn!(
+                    target: VTA_TRANSPORT_TARGET,
+                    allowed = %vta.transports,
+                    "{e}: the registry starts on the keys kept from an earlier start"
+                );
             }
-            warn!(
-                target: VTA_TRANSPORT_TARGET,
-                allowed = %vta.transports,
-                "{e}: the registry starts on the keys kept from an earlier start"
-            );
             (before, false)
         }
     };
     let profile = ProfileConfig {
-        secrets: start.active(),
+        // In the `VtaKeys`, from where they can go again.
+        secrets: Vec::new(),
         alias: vta.alias.clone(),
         did: start.did().to_string(),
     };
-    Ok((profile, VtaKeys::new(cache, start, fresh, withdrawn)))
+    Ok((profile, VtaKeys::new(cache, start, fresh)))
 }
 
 #[cfg(test)]
@@ -823,6 +916,119 @@ mod tests {
         let err = rotate(vta.clone()).await;
         assert!(err.transient, "{err}");
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    /// Keys in the profile bundle's slot have no recorded source. A withdrawal locks
+    /// them away: they are still there, and no start finds them. Those the registry
+    /// kept itself are gone.
+    #[tokio::test]
+    async fn keys_without_a_source_are_locked_away() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+        let private = |seed| exported(&Secret::generate_ed25519(None, Some(&[seed; 32])));
+        let older = bundle_of(vec![entry("key-0", "ed25519", private(1))]);
+        let own = bundle_of(vec![entry("key-1", "ed25519", private(2))]);
+        let write = |bundle: &DidSecretsBundle| serde_json::to_string(bundle).expect("json");
+        secret_store::write_profile(&cache.store, &cache.data_dir, &write(&older))
+            .await
+            .expect("written");
+        let kept = KeptKeys::of_bundle(&own, None).expect("keys");
+        cache.save(&kept.withdraw()).await.expect("saved");
+        // Again, as after a failure, and with new keys: still there.
+        cache.save(&kept.withdraw()).await.expect("saved");
+        cache.save(&kept).await.expect("saved");
+        cache.save(&kept.withdraw()).await.expect("saved");
+
+        let (cfg, slot) = cache.slot();
+        let read = async |cfg, dir| {
+            let read = secret_store::read_profile(cfg, dir).await;
+            read.expect("read").expect("something")
+        };
+        assert!(!read(&cfg, &slot).await.contains(&private(2)));
+        let place = read(&cache.store, &cache.data_dir).await;
+        let place: serde_json::Value = serde_json::from_str(&place).expect("json");
+        assert_eq!(place[LOCKED_AWAY][0]["private_key_multibase"], private(1));
+        assert!(cache.in_older_place().await.is_none());
+        // One that the DID's log marks as revoked goes from there too.
+        let revoked = KeptKeys::of_bundle(&older, None).expect("keys");
+        secret_store::write_profile(&cache.store, &cache.data_dir, &write(&older))
+            .await
+            .expect("written");
+        cache
+            .save(&revoked.without_revoked(&Lists(true)))
+            .await
+            .expect("saved");
+        let place = read(&cache.store, &cache.data_dir).await;
+        assert!(!place.contains(&private(1)));
+        // Also when the own slot is lost.
+        secret_store::write_profile(&cfg, &slot, "not json")
+            .await
+            .expect("written");
+        assert!(cache.load().await.is_none());
+    }
+
+    /// With the VTA out of reach a registry whose keys were withdrawn starts without
+    /// keys, and takes one of the old ones only when the document lists it.
+    #[tokio::test]
+    async fn a_withdrawal_outlives_a_restart() {
+        let (did, key) = did_key(1);
+        let (vta_did, _) = did_key(2);
+        let vta = VtaConfig {
+            credential: CredentialBundle::new(did, key, vta_did),
+            context_id: "ctx-1".to_string(),
+            url_override: None,
+            transports: "didcomm".parse().expect("transports"),
+            alias: DEFAULT_ALIAS.to_string(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = || VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+        let old = Secret::generate_ed25519(None, Some(&[1; 32]));
+        let bundle = bundle_of(vec![entry("key-0", "ed25519", exported(&old))]);
+        let kept = KeptKeys::of_bundle(&bundle, Some(vta.released_by())).expect("keys");
+        cache().save(&kept).await.expect("saved");
+        let (_, keys) = startup_profile(&vta, cache()).await.expect("kept keys");
+        assert_eq!(keys.secrets().len(), 1);
+
+        crate::key_fetch::KeyStore::save(&keys, &kept.withdraw())
+            .await
+            .expect("saved");
+        assert!(keys.secrets().is_empty(), "not in the configuration either");
+        let (profile, keys) = startup_profile(&vta, cache()).await.expect("it starts");
+        assert_eq!(profile.did, bundle.did);
+        assert!(profile.secrets.is_empty() && keys.secrets().is_empty());
+        let now = keys.now();
+        assert!(now.is_stopped());
+
+        let given = release::Given::Bundle(bundle.clone());
+        let again = starting_with(given, Some(&now), &vta.released_by(), None);
+        assert!(matches!(again, Err(FetchError::Failed(e)) if e.contains("no key in use")));
+        // Not a key the document revokes, but one it lists.
+        for revokes in [true, false] {
+            let given = release::Given::Bundle(bundle.clone());
+            let lists = Lists(revokes);
+            let again = starting_with(given, Some(&now), &vta.released_by(), Some(&lists));
+            assert_eq!(again.is_ok(), !revokes);
+        }
+        let new = Secret::generate_ed25519(None, Some(&[2; 32]));
+        let given = bundle_of(vec![entry("key-1", "ed25519", exported(&new))]);
+        let given = release::Given::Bundle(given);
+        let back = starting_with(given, Some(&now), &vta.released_by(), None).expect("new keys");
+        assert!(!back.is_stopped());
+    }
+
+    /// A document that lists every key, or revokes every one.
+    struct Lists(bool);
+
+    impl Listed for Lists {
+        fn lists(&self, _: &Secret) -> bool {
+            !self.0
+        }
+        fn may_list(&self, _: &Secret) -> bool {
+            !self.0
+        }
+        fn revokes(&self, _: &Secret) -> bool {
+            self.0
+        }
     }
 
     fn plaintext_store() -> SecretsConfig {

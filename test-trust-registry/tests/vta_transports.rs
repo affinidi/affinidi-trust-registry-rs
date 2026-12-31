@@ -33,7 +33,29 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let sealed = behaviour.sealed.load(SeqCst);
     let task = request.type_uri.to_string();
-    let reply = if sealed && task.contains("/trust-task-discovery/") {
+    let withdrawn = behaviour.withdrawn.load(SeqCst);
+    let mut reply = if task.contains("/contexts/get/") {
+        serde_json::to_value(request.respond_with(
+            id,
+            json!({
+                "id": request.payload["id"],
+                "name": "a context",
+                "did": *behaviour.context_did.lock().unwrap(),
+                "basePath": "m/26'/2'/0'",
+                "index": 0,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+            }),
+        ))
+    } else if withdrawn && task == TASK_CONTEXTS_SECRETS_2_0 {
+        serde_json::to_value(request.reject_with(
+            id,
+            RejectReason::TaskFailed {
+                reason: "the context has no DID whose keys may be used".to_string(),
+                details: None,
+            },
+        ))
+    } else if sealed && task.contains("/trust-task-discovery/") {
         serde_json::to_value(request.respond_with(
             id,
             json!({ "supportedTypes": [TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0] }),
@@ -91,6 +113,20 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
         ))
     }
     .expect("serialise the reply");
+    if behaviour.denied.load(SeqCst) && task.contains("/contexts/secrets/") {
+        let refused = request.reject_with(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            RejectReason::TaskFailed {
+                reason: "not entitled".to_string(),
+                details: None,
+            },
+        );
+        reply = serde_json::to_value(refused).expect("serialise the reply");
+        reply["payload"]["code"] = json!("permissionDenied");
+    }
+    if withdrawn && task == TASK_CONTEXTS_SECRETS_2_0 {
+        reply["payload"]["code"] = json!("vta/contexts/secrets:failedPrecondition");
+    }
     let key = vta
         .secrets
         .iter()
@@ -154,6 +190,12 @@ async fn sealed_keys(vta: &TestUser, request: &TrustTask<Value>) -> Value {
 struct Behaviour {
     /// It serves `vta/contexts/secrets/2.0` too, and says so when asked.
     sealed: AtomicBool,
+    /// It says that the context has no DID whose keys may be used.
+    withdrawn: AtomicBool,
+    /// It refuses the keys to the caller.
+    denied: AtomicBool,
+    /// The DID it says the context has, when asked for that.
+    context_did: std::sync::Mutex<Option<String>>,
     refusal: Option<&'static str>,
     /// It rotates, fails afterwards, and says so.
     fails_after_rotating: bool,
@@ -637,11 +679,12 @@ async fn a_vta_that_offers_tsp_is_reached_over_tsp() {
     let store = secret_store::secrets_config_from_env().expect("no secret store configured");
     for _ in 0..2 {
         let cache = vta::VtaSecretCache::new(store.clone(), dir.path().to_path_buf());
-        let (profile, _) = vta::startup_profile(&s.config, cache)
+        let (profile, keys) = vta::startup_profile(&s.config, cache)
             .await
             .expect("the keys");
         assert_eq!(profile.did, REGISTRY);
-        assert_eq!(profile.secrets.len(), 1);
+        assert!(profile.secrets.is_empty(), "they are in one place");
+        assert_eq!(keys.secrets().len(), 1);
     }
     let (did, _, _) = s.rotate("first", REGISTRY).await.expect("rotated");
     assert_eq!(did, REGISTRY);
@@ -672,8 +715,8 @@ async fn the_keys_come_sealed_and_are_never_asked_for_in_the_old_way_again() {
         let mut store = secret_store::secrets_config_from_env().expect("none configured");
         store.allow_plaintext = true;
         let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
-        let (profile, _) = vta::startup_profile(&s.config, cache).await.expect("keys");
-        let ids = profile.secrets.iter().map(|key| key.id.clone());
+        let (_, keys) = vta::startup_profile(&s.config, cache).await.expect("keys");
+        let ids = keys.secrets().into_iter().map(|key| key.id.clone());
         ids.collect::<Vec<_>>()
     };
     let active = [format!("{REGISTRY}#key-0")];
@@ -685,5 +728,98 @@ async fn the_keys_come_sealed_and_are_never_asked_for_in_the_old_way_again() {
     let asked = |uri: &str| seen.iter().filter(|(task, _)| task == uri).count();
     assert_eq!(asked(TASK_CONTEXTS_SECRETS_2_0), 2, "{seen:?}");
     assert_eq!(asked(TASK_CONTEXTS_SECRETS_1_0), 0, "{seen:?}");
+    s.end().await;
+}
+
+/// The VTA's signed word that the context has no DID whose keys may be used takes
+/// the kept keys from the registry when that context gave them, or is the one of
+/// its DID, and from no other context.
+#[cfg(feature = "tsp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn only_the_registrys_own_context_withdraws_its_keys() {
+    use trust_registry::configs::{secret_store, vta};
+
+    let behaviour = Behaviour::default();
+    behaviour.sealed.store(true, SeqCst);
+    let env = TestEnvironment::spawn().await.expect("spawn test mediator");
+    let user = env.add_user("vta").await.expect("add the VTA");
+    let mut s = setup_with(env, user, 18, "didcomm", behaviour).await;
+    let own = s.config.context_id.clone();
+
+    // The context asked, the DID it has, and whether the keys go.
+    let cases = [
+        ("another", Some("did:webvh:QmOther:example.com"), false),
+        ("another", None, false),
+        ("another", Some(REGISTRY), true),
+        (own.as_str(), None, true),
+    ];
+    for (context, context_did, goes) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let start = async |config: &VtaConfig| {
+            let mut store = secret_store::secrets_config_from_env().expect("none configured");
+            store.allow_plaintext = true;
+            let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
+            let (profile, keys) = vta::startup_profile(config, cache).await.expect("starts");
+            assert_eq!(profile.did, REGISTRY);
+            keys.secrets().len()
+        };
+        s.behaviour.withdrawn.store(false, SeqCst);
+        s.config.context_id = own.clone();
+        assert_eq!(start(&s.config).await, 1);
+
+        s.behaviour.withdrawn.store(true, SeqCst);
+        *s.behaviour.context_did.lock().unwrap() = context_did.map(str::to_string);
+        s.config.context_id = context.to_string();
+        // None is in use, whether they are destroyed or only held.
+        assert_eq!(start(&s.config).await, 0, "{context} {context_did:?}");
+        // The VTA gives the same keys again. No start uses them before the DID document
+        // was read, which nobody serves here, unless they had only been held.
+        let left = if goes { 0 } else { 1 };
+        s.behaviour.withdrawn.store(false, SeqCst);
+        s.config.context_id = own.clone();
+        assert_eq!(start(&s.config).await, left, "{context} {context_did:?}");
+    }
+    s.end().await;
+}
+
+/// A refusal closes the way back to `vta/contexts/secrets/1.0` only when 2.0 was asked:
+/// an older VTA that refused once is asked with 1.0 again.
+#[cfg(feature = "tsp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn an_old_vta_that_refused_once_is_asked_again() {
+    use trust_registry::configs::{secret_store, vta};
+    let env = TestEnvironment::spawn().await.expect("spawn test mediator");
+    let user = env.add_user("vta").await.expect("add the VTA");
+    let s = setup_with(env, user, 19, "didcomm", Behaviour::default()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // How often it was asked with 1.0 and with 2.0, after a start.
+    let start = async || {
+        let mut store = secret_store::secrets_config_from_env().expect("none configured");
+        store.allow_plaintext = true;
+        let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
+        let started = vta::startup_profile(&s.config, cache).await;
+        started.expect("starts, on the kept keys if need be");
+        let seen = s.behaviour.over_tsp.lock().unwrap().clone();
+        let asked = |uri: &str| seen.iter().filter(|(task, _)| task == uri).count();
+        (
+            asked(TASK_CONTEXTS_SECRETS_1_0),
+            asked(TASK_CONTEXTS_SECRETS_2_0),
+        )
+    };
+    assert_eq!(start().await, (1, 0));
+    s.behaviour.denied.store(true, SeqCst);
+    assert_eq!(start().await, (2, 0));
+    s.behaviour.denied.store(false, SeqCst);
+    assert_eq!(start().await, (3, 0));
+
+    // It serves 2.0 from now on, and refuses that once.
+    s.behaviour.sealed.store(true, SeqCst);
+    s.behaviour.denied.store(true, SeqCst);
+    assert_eq!(start().await, (3, 1));
+    s.behaviour.denied.store(false, SeqCst);
+    s.behaviour.sealed.store(false, SeqCst);
+    assert_eq!(start().await, (3, 2));
     s.end().await;
 }

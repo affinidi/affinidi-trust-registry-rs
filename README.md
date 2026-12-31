@@ -1237,9 +1237,60 @@ and logged as an error. To accept it, stop the registry, delete its offline cach
 that only the cache has are then lost.
 
 When the VTA cannot be reached, refuses, or gives nothing
-or keys that do not fit the document, the registry keeps what it has. When the VTA
-says that the keys are withdrawn, `/health` is `degraded` until it releases keys again,
-and the log has a `security_alert`.
+or keys that do not fit the document, the registry keeps what it has. Once an hour it asks
+though nothing is missing.
+
+**When the VTA withdraws the keys.** The VTA can say, in a signed answer, that the
+context has no DID whose keys may be used: all its keys were revoked, say. That is a
+decision and not a failure, so the registry follows it, whatever its DID document
+lists. A running registry learns of it within an hour, a starting one at once. It
+then
+
+- signs nothing and closes its mediator connections;
+- destroys the keys in memory and in the VTA offline cache, and remembers their
+  public keys, so that a restart changes nothing, also while the VTA cannot be
+  reached;
+- refuses every write as `unavailable`. Reads over HTTP are still answered, without
+  a proof; `/trust-tasks` answers them `unavailable` too when the DID document or
+  `TR_MIN_CRYPTO_POSTURE` asks for more than a classical posture;
+- logs a `security_alert`, and `/health` is `degraded`.
+
+Keys in a cache that a release before 0.32 left in the profile bundle's slot are not
+destroyed but locked away there, as [above](#identity-from-a-vta-vta), since that cache
+does not say who gave them.
+
+The registry cannot erase other copies: earlier versions and backups that the secret store
+keeps, and what an operator put into `PROFILE_CONFIG` or a profile bundle. Destroy
+these yourself.
+
+To go on with the same DID, give it new keys at the VTA. The registry keeps asking, at
+most an hour apart, and comes back by itself once the DID document lists them; a
+restart asks at once. The VTA gives the same answer when the DID was only taken off its
+context. Put it back, and the registry takes the same keys again when the VTA releases
+them and the DID document lists them. When the registry has seen the DID on the context
+both before such an answer and after it, the old keys stay out for good. A DID other than a `did:webvh` or `did:scid` needs the restart.
+
+A key that the DID document marks as `revoked` is destroyed as soon as the registry
+follows that version, and is never used again, whatever the VTA releases and under
+whichever id; in that older cache too. The registry's other keys stay, and it asks the
+VTA at once for the key that takes its place, which it may hold already as staged.
+Until a release says that this one is in use, the registry stops as above if no other
+key is.
+
+Only a context that gave the registry its keys, or that has its DID, can withdraw
+them. When the VTA says so of a context that is not on record as having given them, as
+after an upgrade from a release before 0.32, the registry stops in the same way at
+once, but holds its keys without using them, and asks which DID that context has:
+
+- the registry's: the keys are withdrawn, and destroyed;
+- another one, or none: `TR_VTA_CONTEXT_ID` or the credential is wrong, or the DID is no
+  longer on its context. The keys stay held, also over a restart, and are used again
+  once the VTA releases them;
+- no answer: they stay held, and the registry asks again.
+
+`/health` is `degraded` and says which it is, and the log has a `security_alert`. No
+answer to the request for the keys, an unsigned one, any other refusal, and an empty or incomplete release never
+take the keys away.
 
 A restart is still needed, after the change, when
 

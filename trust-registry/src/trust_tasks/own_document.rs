@@ -146,6 +146,8 @@ pub(crate) struct ListedKeys {
     decrypts: Vec<ListedMethod>,
     /// Those of every relationship, less the revoked. An expired one is listed.
     any: Vec<ListedMethod>,
+    /// Every method, and whether it is marked as revoked.
+    every: Vec<(ListedMethod, bool)>,
 }
 
 impl ListedKeys {
@@ -153,21 +155,42 @@ impl ListedKeys {
         Self {
             signs: operational_methods(document),
             decrypts: key_agreement_methods(document),
-            any: [
-                &document.authentication,
-                &document.assertion_method,
-                &document.key_agreement,
-                &document.capability_invocation,
-                &document.capability_delegation,
-            ]
-            .into_iter()
-            .flat_map(|relationship| listed(document, relationship))
-            .filter_map(|(id, method)| {
-                let method = method?;
-                let key = method.decode_public_key().ok();
-                (method.revoked.is_none()).then_some(ListedMethod { id, key })
-            })
-            .collect(),
+            any: relationships(document)
+                .into_iter()
+                .flat_map(|relationship| listed(document, relationship))
+                .filter_map(|(id, method)| {
+                    let method = method?;
+                    let key = method.decode_public_key().ok();
+                    (method.revoked.is_none()).then_some(ListedMethod { id, key })
+                })
+                .collect(),
+            every: every_method(document),
+        }
+    }
+
+    /// The same for a document whose version nothing proves: what it marks as revoked is
+    /// no reason to give a key up for good.
+    #[cfg(feature = "vta")]
+    pub(crate) fn revoking_none(mut self) -> Self {
+        for (_, revoked) in &mut self.every {
+            *revoked = false;
+        }
+        self
+    }
+
+    /// Whether `key`, which the VTA released, is the one the document lists by its id;
+    /// one the VTA calls `active` has to be there.
+    ///
+    /// # Errors
+    /// Why not.
+    #[cfg(feature = "vta")]
+    pub(crate) fn fits(&self, key: &Secret, active: bool) -> Result<(), String> {
+        let id = strip_scid_src(&key.id);
+        match self.every.iter().find(|(method, _)| method.id == id) {
+            Some((method, _)) if method.is_exactly(key) => Ok(()),
+            Some(_) => Err(format!("{id} has another public key there")),
+            None if active => Err(format!("{id} is active, and is not there")),
+            None => Ok(()),
         }
     }
 
@@ -188,6 +211,16 @@ impl crate::held_keys::Listed for ListedKeys {
 
     fn lists_for_any_use(&self, key: &Secret) -> bool {
         self.any.iter().any(|method| method.is(key))
+    }
+
+    fn revokes(&self, key: &Secret) -> bool {
+        let Some(held) = public_key(key) else {
+            return false;
+        };
+        let of = |method: &ListedMethod| method.key.as_ref().is_some_and(|k| same_key(k, &held));
+        self.every
+            .iter()
+            .any(|(method, revoked)| *revoked && of(method))
     }
 }
 
@@ -221,6 +254,39 @@ fn listed<'a>(
             _ => None,
         })
         .collect()
+}
+
+/// Every method of `document`, also one that only a relationship has, or that none
+/// names, as a revoked one often is; and whether it is marked as revoked.
+fn every_method(document: &Document) -> Vec<(ListedMethod, bool)> {
+    let embedded = relationships(document)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            VerificationRelationship::VerificationMethod(method) => Some(method.as_ref()),
+            _ => None,
+        });
+    let every = document.verification_method.iter().chain(embedded);
+    every
+        .map(|method| {
+            let listed = ListedMethod {
+                id: absolute(document, method.id.as_str()),
+                key: method.decode_public_key().ok(),
+            };
+            (listed, method.revoked.is_some())
+        })
+        .collect()
+}
+
+/// The verification relationships of `document`.
+fn relationships(document: &Document) -> [&Vec<VerificationRelationship>; 5] {
+    [
+        &document.authentication,
+        &document.assertion_method,
+        &document.key_agreement,
+        &document.capability_invocation,
+        &document.capability_delegation,
+    ]
 }
 
 /// Whether `method` is neither revoked nor expired.
@@ -357,6 +423,59 @@ mod tests {
         json["verificationMethod"][2]["expires"] = json!("2999-01-01T00:00:00Z");
         json["verificationMethod"][3]["expires"] = json!("soon");
         assert_eq!(ids(&parse(json)), std::slice::from_ref(&c.id));
+    }
+
+    /// A key is revoked under every id and wherever the method is, but only when the
+    /// document says so of the key itself.
+    #[cfg(feature = "vta")]
+    #[test]
+    fn a_revoked_key_is_known_by_its_public_key() {
+        use crate::held_keys::Listed;
+        let (a, b) = (ed25519(DID, "a", 1), ed25519(DID, "b", 2));
+        let revokes = |json: &serde_json::Value, key: &Secret| {
+            ListedKeys::of(&parse(json.clone())).revokes(key)
+        };
+        let mut json = document_json(DID, &[&a, &b], None);
+        assert!(!revokes(&json, &a));
+        json["verificationMethod"][0]["revoked"] = json!("2026-01-01T00:00:00Z");
+        assert!(revokes(&json, &a) && !revokes(&json, &b));
+        let unproven = ListedKeys::of(&parse(json.clone())).revoking_none();
+        assert!(!unproven.revokes(&a) && !unproven.lists(&a));
+        assert!(revokes(&json, &ed25519(DID, "other", 1)));
+        assert!(!revokes(&json, &ed25519(DID, "a", 3)), "the id alone");
+
+        let method = json["verificationMethod"][0].clone();
+        let mut embedded = document_json(DID, &[&b], None);
+        for relationship in ["authentication", "keyAgreement", "capabilityDelegation"] {
+            let mut json = embedded.clone();
+            json[relationship] = json!([method]);
+            assert!(revokes(&json, &a) && !revokes(&json, &b), "{relationship}");
+        }
+        let mut unreadable = method;
+        unreadable["publicKeyMultibase"] = json!("zz");
+        embedded["authentication"] = json!([unreadable]);
+        assert!(!revokes(&embedded, &a));
+    }
+
+    /// A released key is compared with the method of its id. The VTA can name it with
+    /// the place the log of a `did:scid` is read from.
+    #[cfg(feature = "vta")]
+    #[test]
+    fn a_released_key_is_the_one_the_document_has() {
+        let did = "did:scid:vh:1:QmA";
+        let (a, b) = (ed25519(did, "a", 1), ed25519(did, "b", 2));
+        let listed = ListedKeys::of(&document(did, &[&a], None));
+        let with_src = |key: &str, seed| ed25519(&format!("{did}?src=registry.example"), key, seed);
+        for key in [&a, &with_src("a", 1)] {
+            assert!(listed.fits(key, true).is_ok());
+        }
+        for active in [true, false] {
+            assert!(
+                listed.fits(&with_src("a", 2), active).is_err(),
+                "another key"
+            );
+            assert_eq!(listed.fits(&b, active).is_ok(), !active, "not there");
+        }
     }
 
     /// The same id with another key is not the held key: a reply signed with
