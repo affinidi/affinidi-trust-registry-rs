@@ -55,6 +55,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - **`/health` says when replies go out unsigned.** `replySigning` is
   `unavailable`, and `status` `degraded`, while the registry does not hold the
   signing keys its DID document asks for; `ok` otherwise.
+- **The registry follows a change of its keys step by step** (`vta` feature). It listens to
+  its VTA for `vta/contexts/secrets/changed/0.2`, fetches the keys at once, and confirms
+  each step with `vta/contexts/secrets/adopted/0.2` once it is true: `loaded` with a proof
+  of each new key, `switched`, `retired` and `revoked`. A key the VTA revokes is destroyed
+  at once. A new ML-KEM-1024 key is used but cannot be proved yet, nor can the switch to
+  an X25519 key that the DID document does not list first: an administrator confirms
+  these at the VTA. See [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
   fetch and to `registry/did/rotate`. With `rest` left out the registry never

@@ -1240,6 +1240,36 @@ When the VTA cannot be reached, refuses, or gives nothing
 or keys that do not fit the document, the registry keeps what it has. Once an hour it asks
 though nothing is missing.
 
+**When the VTA changes the keys step by step.** A current VTA tells the registry of each
+step of a change (`vta/contexts/secrets/changed/0.2`) and goes on once the registry has
+confirmed it (`vta/contexts/secrets/adopted/0.2`). The registry listens for that over
+TSP or DIDComm, at the mediator the VTA's DID document names, and needs no setting and no
+right beyond the one to its keys:
+
+| The VTA says | The registry | and confirms |
+|---|---|---|
+| `deliver` | fetches the new keys and holds them beside the old ones | `loaded`, with a proof of each new key |
+| `switch` | uses the new keys once the DID document lists them | `switched` |
+| `retire` | destroys old signing keys, and only decrypts with old key-agreement keys until the date the VTA gives | `retired` |
+| `revoke` | destroys the named keys at once, before it fetches the replacements | `revoked` |
+
+It follows only what its own VTA signed, for its own credential, DID and context; anything
+else is logged as a `security_alert` and ignored. It confirms a step only when the keys are
+saved and the signer and every mediator connection use them; until then it tries
+again, up to an hour apart. A restart goes on where the registry was.
+
+Some steps this release cannot confirm. The log then says why, and an administrator
+confirms them at the VTA (`pnm did-mgmt key-changes advance`):
+
+- a new ML-KEM-1024 key, which it can use but not prove;
+- `switch` for an X25519 key while the DID document lists the old one first, because the
+  registry sends with the first one listed;
+- a change in a later version of the notice.
+
+Run one registry process for each DID: a mediator gives a message to one connection only,
+and each process would confirm for itself alone. Without notices, as over REST only,
+the registry finds new keys as described above.
+
 **When the VTA withdraws the keys.** The VTA can say, in a signed answer, that the
 context has no DID whose keys may be used: all its keys were revoked, say. That is a
 decision and not a failure, so the registry follows it, whatever its DID document
