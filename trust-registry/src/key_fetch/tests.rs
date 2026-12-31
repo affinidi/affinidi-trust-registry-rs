@@ -137,6 +137,9 @@ struct Vta {
     context_did: Mutex<Result<Option<String>, FetchError>>,
     /// Where it sends its notices.
     heard: Mutex<Option<mpsc::Sender<Value>>>,
+    /// How often it was listened to, and after what time each connection ends.
+    listened: AtomicUsize,
+    ends_after: Mutex<Option<Duration>>,
     /// The answers it got, and what it says to the next.
     answers: Mutex<Vec<Value>>,
     says: Mutex<Result<Answered, String>>,
@@ -158,6 +161,12 @@ impl KeySource for Vta {
 
     async fn listen(&self, heard: mpsc::Sender<Value>) -> Result<Listened, String> {
         *self.heard.lock().unwrap() = Some(heard.clone());
+        self.listened.fetch_add(1, Ordering::SeqCst);
+        let ends_after = *self.ends_after.lock().unwrap();
+        if let Some(ends_after) = ends_after {
+            sleep(ends_after).await;
+            return Err("the mediator closed it".to_string());
+        }
         heard.closed().await;
         Ok(Listened::GaveWay)
     }
@@ -263,6 +272,8 @@ impl Registry {
                 by: Mutex::new(by()),
                 context_did: Mutex::new(Ok(Some("not asked for".to_string()))),
                 heard: Mutex::default(),
+                listened: AtomicUsize::new(0),
+                ends_after: Mutex::default(),
                 answers: Mutex::default(),
                 says: Mutex::new(Ok(Answered::Recorded)),
             }),

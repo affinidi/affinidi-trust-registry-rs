@@ -409,7 +409,11 @@ impl KeptKeys {
             if document.is_some_and(|d| d.revokes(secret)) {
                 self.give_up(public, Why::Revoked);
             }
+            let revoked = |change: &Change| change.revokes(&key.held);
             let why = match self.why_given_up(public) {
+                None if self.change.as_ref().is_some_and(revoked) => {
+                    "the VTA has said that it is revoked"
+                }
                 None => return true,
                 Some(Why::Withdrawn) if document.is_some_and(|d| d.lists(secret)) => return true,
                 Some(Why::Withdrawn) => {
@@ -524,13 +528,12 @@ impl KeptKeys {
         for key in &mut released {
             self.hold_as_long_as_said(key);
         }
-        // A signing key that retired was destroyed, and does not come back.
+        // A signing key that retires is of no use, so one that is not held is not taken:
+        // it may have been destroyed because it retired.
         released.retain(|key| {
-            let retired = |change: &Change| change.takes_away(&key.held);
             key.hold_until().is_none()
                 || key.held.decrypts()
                 || self.keys.iter().any(|held| held.same_key(key))
-                || !self.change.as_ref().is_some_and(retired)
         });
         let taken = released.clone();
         // One whose date has passed is not taken again, though the VTA still has it.

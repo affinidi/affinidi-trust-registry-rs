@@ -28,6 +28,8 @@ const FOLLOW_AGAIN_MAX: Duration = Duration::from_secs(60 * 60);
 const REMEMBERED: usize = 256;
 /// How many wait to be read.
 const WAITING: usize = 8;
+/// A connection that lasted so long was a good one.
+const LISTENED_WELL: Duration = Duration::from_secs(5 * 60);
 /// The shortest time between two warnings of a notice that is not believed: anybody
 /// can send one.
 const WARN_AGAIN: Duration = Duration::from_secs(60);
@@ -85,10 +87,14 @@ async fn listen(
 ) {
     let mut wait = FOLLOW_AGAIN_FIRST;
     loop {
+        let since = Instant::now();
         let listened = tokio::select! {
             _ = shutdown.cancelled() => return,
             listened = source.listen(heard.clone()) => listened,
         };
+        if since.elapsed() >= LISTENED_WELL {
+            wait = FOLLOW_AGAIN_FIRST;
+        }
         let pause = match listened {
             Ok(Listened::GaveWay) => {
                 wait = FOLLOW_AGAIN_FIRST;
@@ -264,9 +270,18 @@ impl KeyFetch {
         let public = |key: &KeptKey| key.held().public().to_string();
         let named = |key: &&KeptKey| change.takes_away(key.held());
         // The key that takes the place of a revoked one can have its id, and be held
-        // already when the notice comes late. The notice comes after the document, so
-        // one that lists such a key does not mean it.
-        let shared = |key: &&KeptKey| change.adds(key.held());
+        // already when the notice comes late.
+        let later = self.kept.change();
+        let later = later.filter(|c| c.id() == change.id() || !c.is_older_than(change));
+        let shared =
+            |key: &&KeptKey| change.adds(key.held()) || later.is_some_and(|c| c.adds(key.held()));
+        // When the keys of this change, or of a later one, were taken up, it is that key.
+        // Before, only the document can tell the two apart, and only when it is newer than
+        // the one before the notice: that one could still list the revoked key.
+        let number = |f: &Followed| f.version.as_ref().map(|version| version.number);
+        let before = number(&self.document.current());
+        let loaded = self.following.as_ref().is_some_and(|f| f.loaded.is_some());
+        let taken_up = later.is_some_and(|c| c.is_settled() || loaded);
         let mut listed = None;
         if self
             .kept
@@ -274,7 +289,9 @@ impl KeyFetch {
             .iter()
             .filter(named)
             .any(|key| shared(&key))
+            && !taken_up
             && self.document.read_again().await.is_ok()
+            && number(&self.document.current()) > before
         {
             listed = self.document.current().listed();
         }
@@ -288,6 +305,7 @@ impl KeyFetch {
         for key in self.kept.keys().iter().filter(named) {
             match shared(&key) {
                 false => gone.insert(public(key)),
+                true if taken_up => false,
                 true if listed.is_none() => unsure.insert(public(key)),
                 true if !is_listed(key) => gone.insert(public(key)),
                 true => false,
@@ -323,7 +341,11 @@ impl KeyFetch {
             }
         }
         if let Err(e) = self.document.read_again().await {
-            debug!("the DID document could not be read again for the answer: {e}");
+            return warn!(
+                change = change.id(),
+                "the VTA gets no answer yet to its change of the registry's keys: the DID \
+                 document could not be read: {e}"
+            );
         }
         let payload = match self.answer_to(&change).await {
             Ok(payload) => payload,
@@ -404,8 +426,14 @@ impl KeyFetch {
         if change.phase() == Phase::Retire {
             self.let_go(change).await?;
         }
-        if self.unsaved.is_some() || self.still_connected {
-            return Err(not_yet("the keys that go are not gone everywhere"));
+        if self.unsaved.is_some() {
+            return Err(not_yet("the keys that go are still in the offline cache"));
+        }
+        if self.still_connected {
+            return Err(not_yet(
+                "a mediator connection may still have keys that were given up. Restart the \
+                 registry",
+            ));
         }
         let taken_up = tokio::time::timeout(TAKEN_UP_WITHIN, self.keys.taken_up());
         if taken_up.await.is_err() {
@@ -435,6 +463,9 @@ impl KeyFetch {
         }
         for key in held.iter().filter(|key| change.takes_away(key)) {
             let in_use = key.state() == KeyState::Active && !change.adds(key);
+            if change.revokes(key) {
+                return Err(Undone::Yet(format!("{} is still held", key.id())));
+            }
             if change.phase() == Phase::Retire && in_use {
                 return Err(Undone::Yet(format!(
                     "the VTA still gives {} for use",

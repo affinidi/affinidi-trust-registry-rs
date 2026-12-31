@@ -355,3 +355,170 @@ async fn an_answer_is_sent_until_it_is_settled() {
         stop.cancel();
     }
 }
+
+const OTHER: &str = "urn:uuid:a1d2c3b4-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+
+/// A signing key that retired stays gone when the next change begins, though the VTA
+/// still releases it as retiring.
+#[tokio::test(start_paused = true)]
+async fn a_retired_signing_key_stays_gone_in_the_next_change() {
+    let all = one_of_each();
+    let (old, new) = (make("signing", "signing", 1), make("signing", "new", 2));
+    let now = replaced(&all, "signing", &new);
+    let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
+    let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+    let (registry, fetch) = Registry::new(&all, true, answer);
+    let stop = registry.hearing(fetch).await;
+    registry.is_told(deliver(&new)).await;
+    registry.publishes(2, &both);
+    *vta.lock().unwrap() = Ok(release(4, &both, &[]));
+    registry.is_told(switch(&new)).await;
+    registry.publishes(3, &now);
+    let hold = in_an_hour();
+    let retiring = (old.clone(), Some(hold));
+    *vta.lock().unwrap() = Ok(release(5, &now, &[retiring.clone()]));
+    registry.is_told(retire(&new, &old, hold)).await;
+    assert_eq!(registry.answers(), ["loaded", "switched", "retired"]);
+
+    let next = make("agreement", "next", 3);
+    *vta.lock().unwrap() = Ok(release(6, &now, &[retiring, (next.clone(), None)]));
+    let mut notice = deliver(&next);
+    notice["changeId"] = json!(OTHER);
+    notice["challenges"] = json!([challenge(OTHER, &next)]);
+    registry.is_told(notice).await;
+    assert_eq!(registry.state_of(&next), Some(Staged));
+    assert_eq!(registry.state_of(&old), None);
+    stop.cancel();
+}
+
+/// The document can be behind and still list the revoked key, whose id the new one has.
+/// The key goes all the same, and the new one comes when the document lists it.
+#[tokio::test(start_paused = true)]
+async fn a_revoked_key_goes_though_the_document_is_behind() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let (old, new) = (make(kind, kind, 1), make(kind, kind, 2));
+        let now = replaced(&all, kind, &new);
+        let (_vta, answer) = given(Ok(release(4, &now, &[])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        let revoke = json!({
+            "changeId": OTHER, "phase": "revoke", "revoke": [old.id], "add": [new.id],
+        });
+        registry.is_told(revoke).await;
+        assert_eq!(registry.state_of(&old), None, "{kind}");
+        assert_eq!(registry.answers(), [""; 0], "{kind}");
+
+        registry.publishes(2, &now);
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
+        assert_eq!(registry.answers(), ["revoked"], "{kind}");
+        stop.cancel();
+    }
+}
+
+/// A revocation that is older than the change followed, and names an id that this one
+/// has given to a new key, leaves the new key alone.
+#[tokio::test(start_paused = true)]
+async fn a_late_revocation_leaves_a_newer_key_alone() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let new = make(kind, "new", 2);
+        let ahead = [(new.clone(), None)];
+        let (_vta, answer) = given(Ok(release(3, &all, &ahead)));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        registry.is_told(deliver(&new)).await;
+        assert_eq!(registry.answers(), loaded(kind), "{kind}");
+        let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [new.id] });
+        registry
+            .is_sent(notice(DID, seconds_now() - 600, revoke).await)
+            .await;
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
+        stop.cancel();
+    }
+}
+
+/// The notice does not say which keys a new one replaces. Of two that it could be, one
+/// that the release lacks by mistake stays.
+#[tokio::test(start_paused = true)]
+async fn a_key_the_switch_may_not_replace_stays() {
+    for kind in ["signing", "pq-signing"] {
+        let mut all = one_of_each();
+        let second = make(kind, "second", 7);
+        all.push(second.clone());
+        let new = make(kind, "new", 2);
+        let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
+        let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        registry.is_told(deliver(&new)).await;
+        registry.publishes(2, &both);
+        let mut lacking = both.clone();
+        lacking.retain(|key| key.id != second.id);
+        *vta.lock().unwrap() = Ok(release(4, &lacking, &[]));
+        registry.is_told(switch(&new)).await;
+        assert!(
+            registry.state_of(&second).is_some(),
+            "the document lists it"
+        );
+        assert_eq!(registry.answers(), ["loaded"], "{kind}");
+        stop.cancel();
+    }
+}
+
+/// A release after the revocation that still has a revoked key is used without it.
+#[tokio::test(start_paused = true)]
+async fn a_revoked_key_is_not_taken_from_a_later_release() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let staged = make(kind, "new", 2);
+        let (_vta, answer) = given(Ok(release(4, &all, &[(staged.clone(), None)])));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        let stop = registry.hearing(fetch).await;
+        let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [staged.id] });
+        registry.is_told(revoke).await;
+        assert_eq!(registry.state_of(&staged), None, "{kind}");
+        assert_eq!(registry.answers(), ["revoked"], "{kind}");
+        stop.cancel();
+    }
+}
+
+/// No answer rests on a document read before: it could have changed.
+#[tokio::test(start_paused = true)]
+async fn no_answer_without_reading_the_document_again() {
+    let all = one_of_each();
+    let new = make("signing", "new", 2);
+    let (_vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+    let (registry, fetch) = Registry::new(&all, true, answer);
+    let stop = registry.hearing(fetch).await;
+    let slow = registry.keys.user();
+    registry.is_told(deliver(&new)).await;
+    sleep(HOUR).await;
+    *registry.published.lock().unwrap() = Some(None);
+    drop(slow);
+    sleep(HOUR * 3).await;
+    assert_eq!(registry.answers(), [""; 0]);
+    *registry.published.lock().unwrap() = None;
+    sleep(HOUR * 2).await;
+    assert_eq!(registry.answers(), ["loaded"]);
+    stop.cancel();
+}
+
+/// A mediator that closes good connections now and then does not make the registry
+/// listen less.
+#[tokio::test(start_paused = true)]
+async fn listening_goes_on_soon_after_a_good_connection() {
+    for (ends_after, often) in [(600, true), (1, false)] {
+        let (registry, fetch) = Registry::new(&one_of_each(), true, || {
+            Err(FetchError::Failed("down".to_string()))
+        });
+        *registry.vta.ends_after.lock().unwrap() = Some(Duration::from_secs(ends_after));
+        let stop = registry.hearing(fetch).await;
+        sleep(HOUR * 5).await;
+        let listened = registry.vta.listened.load(Ordering::SeqCst);
+        assert_eq!(listened > 20, often, "{ends_after}: {listened}");
+        stop.cancel();
+    }
+}

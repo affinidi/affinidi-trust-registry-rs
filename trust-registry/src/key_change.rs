@@ -378,6 +378,11 @@ impl Change {
         names(&self.old, key)
     }
 
+    /// Whether `key` has the id of one that is revoked, and of no other.
+    pub(crate) fn revokes(&self, key: &HeldKey) -> bool {
+        self.phase == Phase::Revoke && self.takes_away(key) && !self.adds(key)
+    }
+
     /// The ids of the keys the answer says are held: the new ones, and those of a
     /// raise that stay.
     pub(crate) fn held_ids(&self) -> impl Iterator<Item = &str> {
@@ -391,12 +396,17 @@ impl Change {
         !self.settled && now <= self.adopt_before.saturating_add(LATE)
     }
 
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled
+    }
+
     pub(crate) fn settle(&mut self) {
         self.settled = true;
     }
 
     /// Note the signing keys among `held` that a `switch` replaces: those in use, and
-    /// not the new ones. Once only.
+    /// not the new ones. Once only. The notice does not name them, so none of a type is
+    /// noted when more are in use than there are new ones held.
     pub(crate) fn note_replaced(&mut self, held: &[HeldKey]) {
         use crate::held_keys::KeyState::{Active, Staged};
         if self.phase != Phase::Switch || !self.replaces.is_empty() {
@@ -408,11 +418,19 @@ impl Change {
             self.adds(key) && !held.any(|new| new.id() == key.id() && new.state() == Staged)
         };
         let stays = |key: &HeldKey| names(self.carried.as_deref().unwrap_or_default(), key);
-        let replaced = held
-            .iter()
-            .filter(|key| key.state() == Active && !key.decrypts())
-            .filter(|key| !is_new(key) && !stays(key));
-        self.replaces = replaced.map(|key| key.public().to_string()).collect();
+        let kind = |key: &HeldKey| key.secret().get_key_type();
+        let goes = |key: &&HeldKey| {
+            key.state() == Active && !key.decrypts() && !is_new(key) && !stays(key)
+        };
+        let replaced: Vec<&HeldKey> = held.iter().filter(goes).collect();
+        let new = |key: &&HeldKey| self.adds(key) && (key.state() == Staged || is_new(key));
+        let clear = |old: &&&HeldKey| {
+            let old_ones = replaced.iter().filter(|key| kind(key) == kind(old));
+            let new_ones = held.iter().filter(new).filter(|key| kind(key) == kind(old));
+            old_ones.count() <= new_ones.count()
+        };
+        let replaces = replaced.iter().filter(clear);
+        self.replaces = replaces.map(|key| key.public().to_string()).collect();
     }
 
     /// Whether the VTA has said that `new`, which it released as active and the
