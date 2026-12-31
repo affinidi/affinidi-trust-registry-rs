@@ -59,15 +59,16 @@ impl Withdrawal {
                 "the VTA says that the context the registry asks has no DID whose keys may be \
                  used. That context is not known to have given the registry its keys, and is not \
                  the one of its DID. The registry holds its keys and does not use them, until the \
-                 VTA releases them. Correct TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL, or record \
-                 the DID on the context"
+                 VTA releases them. Correct TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL and restart, \
+                 or record the DID on the context at the VTA"
             ),
             Self::Unknown(e) => error!(
                 security_alert = true,
                 did = kept.did(),
                 "the VTA says that the context the registry asks has no DID whose keys may be \
                  used. Whether that context is the one of the registry's DID is not known yet \
-                 ({e}). The registry holds its keys and does not use them, and asks again"
+                 ({e}). The registry holds its keys and does not use them, and asks again. Check at the VTA \
+                 that TR_VTA_CONTEXT_ID names the context of the registry's DID"
             ),
         }
         false

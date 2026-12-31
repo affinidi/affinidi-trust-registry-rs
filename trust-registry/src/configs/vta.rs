@@ -427,8 +427,13 @@ fn no_new_keys(why: &FetchError) -> String {
 
 /// The VTA refuses the keys at the start, with its proof: destroy the `kept` ones
 /// when they are withdrawn, and hold them without using them when that is not known.
-async fn refused_at_start(kept: &mut KeptKeys, vta: &VtaConfig, cache: &VtaSecretCache) {
-    let by = vta.released_by();
+/// `sealed`: in answer to a request with `vta/contexts/secrets/2.0`.
+async fn refused_at_start(
+    kept: &mut KeptKeys,
+    vta: &VtaConfig,
+    cache: &VtaSecretCache,
+    sealed: bool,
+) {
     if Withdrawal::of(kept, vta).await.is_of_these_keys(kept) {
         let ids: Vec<&str> = kept.keys().iter().map(|key| key.held().id()).collect();
         error!(
@@ -442,7 +447,9 @@ async fn refused_at_start(kept: &mut KeptKeys, vta: &VtaConfig, cache: &VtaSecre
     } else {
         *kept = kept.halted();
     }
-    *kept = kept.clone().refused_by(&by);
+    if sealed {
+        *kept = kept.clone().refused_by(&vta.released_by());
+    }
     if let Err(e) = cache.save(kept).await {
         error!(
             security_alert = true,
@@ -594,6 +601,8 @@ pub async fn startup_profile(
     let before = cache.load().await;
     let sealed_before = before.as_ref().is_some_and(|b| b.sealed_by(&by));
     let given = release::at_start(vta, sealed_before).await;
+    let sealed = given.as_ref().is_err_and(|e| e.sealed);
+    let given = given.map_err(|e| e.why);
     let document = match (&given, &before) {
         (Ok(release::Given::Release(release)), Some(before)) => {
             document_at_start(release, before, &by).await
@@ -616,9 +625,11 @@ pub async fn startup_profile(
             if let Some(kept) = &mut before {
                 match e {
                     FetchError::Withdrawn if !kept.keys().is_empty() => {
-                        refused_at_start(kept, vta, &cache).await;
+                        refused_at_start(kept, vta, &cache, sealed).await;
                     }
-                    FetchError::Withdrawn | FetchError::Denied(_) if !kept.sealed_by(&by) => {
+                    FetchError::Withdrawn | FetchError::Denied(_) | FetchError::Refused(_)
+                        if sealed && !kept.sealed_by(&by) =>
+                    {
                         *kept = kept.clone().refused_by(&by);
                         if let Err(e) = cache.save(kept).await {
                             warn!("that the VTA refused the keys could not be saved: {e}");

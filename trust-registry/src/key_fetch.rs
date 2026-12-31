@@ -97,7 +97,8 @@ pub(crate) enum FetchError {
     Withdrawn,
     /// It refuses the credential, or its access to the context.
     Refused(String),
-    /// The same, or that these keys may leave it, in its answer to a request for them.
+    /// It says that these keys may not leave it, in answer to
+    /// `vta/contexts/secrets/2.0`.
     Denied(String),
     /// Anything else. It says nothing about the keys.
     Failed(String),

@@ -74,13 +74,29 @@ fn failed(e: VtaError) -> FetchError {
     }
 }
 
-/// The same for the answer to a request for keys.
+/// The same for the answer to a request with 2.0. A VTA without it can refuse the
+/// caller before it looks at the request, so that says nothing of 2.0.
 fn no_keys(e: VtaError) -> FetchError {
     match e {
-        VtaError::Forbidden(_) | VtaError::KeysNotReleasable(_) => {
-            FetchError::Denied(e.to_string())
-        }
+        VtaError::KeysNotReleasable(_) => FetchError::Denied(e.to_string()),
         e => failed(e),
+    }
+}
+
+/// Why there are no keys at the start.
+pub(super) struct NotGiven {
+    pub(super) why: FetchError,
+    /// Whether it is in answer to a request with 2.0, which the VTA serves.
+    pub(super) sealed: bool,
+}
+
+impl From<VtaError> for NotGiven {
+    /// Of a request other than one with 2.0.
+    fn from(e: VtaError) -> Self {
+        Self {
+            why: failed(e),
+            sealed: false,
+        }
     }
 }
 
@@ -161,22 +177,23 @@ pub(super) enum Given {
 
 /// Ask for the keys of whichever DID the context has. `sealed_before`: the VTA has
 /// answered 2.0 before.
-pub(super) async fn at_start(vta: &VtaConfig, sealed_before: bool) -> Result<Given, FetchError> {
+pub(super) async fn at_start(vta: &VtaConfig, sealed_before: bool) -> Result<Given, NotGiven> {
     let vta = vta.clone();
-    finish(async move {
+    let unsealed = |why| NotGiven { why, sealed: false };
+    let asked = finish(async move {
         let connection = Connection::open(&vta, CONNECT_AT_START_WITHIN).await?;
         let given = ask_at_start(&connection.client, &vta.context_id, sealed_before).await;
         connection.close().await;
-        given.map_err(no_keys)
-    })
-    .await
+        Ok(given)
+    });
+    asked.await.map_err(unsealed)?
 }
 
 async fn ask_at_start(
     client: &VtaClient,
     context: &str,
     sealed_before: bool,
-) -> Result<Given, VtaError> {
+) -> Result<Given, NotGiven> {
     // Found out without asking for keys.
     let sealed = sealed_before || {
         match client
@@ -189,16 +206,19 @@ async fn ask_at_start(
             }
             // An older VTA, that cannot say either.
             Err(VtaError::UnsupportedTaskType { .. }) => false,
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     };
     if sealed {
         let release = client.fetch_context_secrets_sealed(context, None).await;
-        return release.map(Given::Release);
+        return release.map(Given::Release).map_err(|e| NotGiven {
+            why: no_keys(e),
+            sealed: true,
+        });
     }
     info!("the VTA does not serve vta/contexts/secrets/2.0; asking with 1.0");
     let bundle = client.fetch_did_secrets_bundle(context).await;
-    bundle.map(Given::Bundle)
+    Ok(Given::Bundle(bundle?))
 }
 
 /// The registry's keys, and where it keeps them. The only place besides the
@@ -279,12 +299,17 @@ mod tests {
     /// A VTA that serves these versions; `None`: it does not say which.
     struct Vta {
         serves: Option<Vec<&'static str>>,
+        /// It refuses the keys to the registry.
+        refuses: bool,
         asked: Mutex<Vec<String>>,
     }
 
     impl LoopbackSink for Vta {
         fn dispatch(&self, uri: &str, _: &Value) -> Result<Value, VtaError> {
             self.asked.lock().unwrap().push(uri.to_string());
+            if self.refuses && uri.contains("/contexts/secrets/") {
+                return Err(VtaError::Forbidden("no".to_string()));
+            }
             if uri == TASK_CONTEXTS_SECRETS_1_0 {
                 return Ok(json!({ "did": "did:web:registry.example", "secrets": [] }));
             }
@@ -302,6 +327,7 @@ mod tests {
     async fn start(serves: Option<Vec<&'static str>>, sealed_before: bool) -> (bool, bool) {
         let vta = Arc::new(Vta {
             serves,
+            refuses: false,
             asked: Mutex::default(),
         });
         let client = VtaClient::loopback(vta.clone() as Arc<dyn LoopbackSink>);
@@ -323,5 +349,23 @@ mod tests {
         assert_eq!(start(None, true).await, (false, false));
         assert_eq!(start(old(), false).await, (true, true));
         assert_eq!(start(None, false).await, (true, true));
+    }
+
+    /// A refusal is an answer to 2.0 only when that was asked: a VTA without it would
+    /// never be asked again with what it serves.
+    #[tokio::test]
+    async fn a_refusal_of_1_0_is_none_of_2_0() {
+        for serves in [Some(vec![TASK_CONTEXTS_SECRETS_1_0]), None] {
+            let vta = Arc::new(Vta {
+                serves,
+                refuses: true,
+                asked: Mutex::default(),
+            });
+            let client = VtaClient::loopback(vta as Arc<dyn LoopbackSink>);
+            let given = ask_at_start(&client, "registry", false).await;
+            let refused = given.err().expect("refused");
+            assert!(matches!(refused.why, FetchError::Refused(_)));
+            assert!(!refused.sealed);
+        }
     }
 }

@@ -113,6 +113,17 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
         ))
     }
     .expect("serialise the reply");
+    if behaviour.denied.load(SeqCst) && task.contains("/contexts/secrets/") {
+        let refused = request.reject_with(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            RejectReason::TaskFailed {
+                reason: "not entitled".to_string(),
+                details: None,
+            },
+        );
+        reply = serde_json::to_value(refused).expect("serialise the reply");
+        reply["payload"]["code"] = json!("permissionDenied");
+    }
     if withdrawn && task == TASK_CONTEXTS_SECRETS_2_0 {
         reply["payload"]["code"] = json!("vta/contexts/secrets:failedPrecondition");
     }
@@ -181,6 +192,8 @@ struct Behaviour {
     sealed: AtomicBool,
     /// It says that the context has no DID whose keys may be used.
     withdrawn: AtomicBool,
+    /// It refuses the keys to the caller.
+    denied: AtomicBool,
     /// The DID it says the context has, when asked for that.
     context_did: std::sync::Mutex<Option<String>>,
     refusal: Option<&'static str>,
@@ -767,5 +780,46 @@ async fn only_the_registrys_own_context_withdraws_its_keys() {
         s.config.context_id = own.clone();
         assert_eq!(start(&s.config).await, left, "{context} {context_did:?}");
     }
+    s.end().await;
+}
+
+/// A refusal closes the way back to `vta/contexts/secrets/1.0` only when 2.0 was asked:
+/// an older VTA that refused once is asked with 1.0 again.
+#[cfg(feature = "tsp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn an_old_vta_that_refused_once_is_asked_again() {
+    use trust_registry::configs::{secret_store, vta};
+    let env = TestEnvironment::spawn().await.expect("spawn test mediator");
+    let user = env.add_user("vta").await.expect("add the VTA");
+    let s = setup_with(env, user, 19, "didcomm", Behaviour::default()).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // How often it was asked with 1.0 and with 2.0, after a start.
+    let start = async || {
+        let mut store = secret_store::secrets_config_from_env().expect("none configured");
+        store.allow_plaintext = true;
+        let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
+        let started = vta::startup_profile(&s.config, cache).await;
+        started.expect("starts, on the kept keys if need be");
+        let seen = s.behaviour.over_tsp.lock().unwrap().clone();
+        let asked = |uri: &str| seen.iter().filter(|(task, _)| task == uri).count();
+        (
+            asked(TASK_CONTEXTS_SECRETS_1_0),
+            asked(TASK_CONTEXTS_SECRETS_2_0),
+        )
+    };
+    assert_eq!(start().await, (1, 0));
+    s.behaviour.denied.store(true, SeqCst);
+    assert_eq!(start().await, (2, 0));
+    s.behaviour.denied.store(false, SeqCst);
+    assert_eq!(start().await, (3, 0));
+
+    // It serves 2.0 from now on, and refuses that once.
+    s.behaviour.sealed.store(true, SeqCst);
+    s.behaviour.denied.store(true, SeqCst);
+    assert_eq!(start().await, (3, 1));
+    s.behaviour.denied.store(false, SeqCst);
+    s.behaviour.sealed.store(false, SeqCst);
+    assert_eq!(start().await, (3, 2));
     s.end().await;
 }

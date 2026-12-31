@@ -1029,6 +1029,10 @@ async fn the_refusal_of_another_context_stops_and_keeps_the_keys() {
         };
         assert_eq!(held, all.len(), "{context_did:?}");
         assert!(registry.reported(says), "{context_did:?}");
+        assert!(
+            registry.reported("TR_VTA_CONTEXT_ID"),
+            "it names the setting"
+        );
         *vta.lock().unwrap() = Err(down());
         sleep(ASK_AGAIN_URGENT * 3).await;
         assert!(registry.reported(says), "an outage takes nothing back");
