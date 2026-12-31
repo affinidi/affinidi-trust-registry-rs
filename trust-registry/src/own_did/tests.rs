@@ -418,6 +418,36 @@ async fn keys_taken_up_while_running_are_used_as_the_document_says() {
     task.await.unwrap();
 }
 
+/// A change of the keys counts as taken up when the signer uses it and the replies
+/// begun with the keys before are signed; also one made before the follower runs.
+#[tokio::test(start_paused = true)]
+async fn a_change_is_taken_up_when_no_reply_is_signed_with_the_keys_before() {
+    use crate::held_keys::{HeldKey, KeyState};
+    let (a, b) = (ed25519(DID, "a", 1), ed25519(DID, "b", 2));
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = start(dir.path(), DID, &[&a], None).unwrap();
+    registry.take(published(2, "x", &[&b], None)).unwrap();
+    let keys = registry.follower.keys.clone();
+    let signer = registry.follower.signer.clone();
+    let listed = registry.follower.own.current().listed_keys().unwrap();
+    let hold_b = |_: &[HeldKey]| vec![HeldKey::new(b.clone(), KeyState::Active)];
+    keys.change(&listed, hold_b).await.unwrap();
+    assert_ne!(signer.verification_method(), Some(b.id.clone()));
+
+    let reply = signer.signing().await;
+    let shutdown = CancellationToken::new();
+    let task = registry.follower.spawn(shutdown.clone());
+    let within = Duration::from_secs(10);
+    let early = tokio::time::timeout(within, keys.taken_up()).await;
+    assert!(early.is_err(), "a reply is being signed");
+    drop(reply);
+    let taken_up = tokio::time::timeout(within, keys.taken_up()).await;
+    assert!(taken_up.is_ok());
+    assert_eq!(signer.verification_method(), Some(b.id.clone()));
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
 /// A document of no proven version that lists a key again it had left out may be
 /// an old one: noticed, for a key the registry holds.
 #[test]

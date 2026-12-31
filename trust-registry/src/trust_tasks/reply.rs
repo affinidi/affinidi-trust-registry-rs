@@ -674,6 +674,12 @@ impl ReplySigner {
         Ok(signed)
     }
 
+    /// As long as it is kept, a reply is being signed.
+    #[cfg(test)]
+    pub(crate) async fn signing(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.signing.clone().read_owned().await
+    }
+
     /// Wait for the replies being signed with the keys there were before.
     pub(crate) async fn settled(&self) {
         drop(self.signing.write().await);
@@ -1561,7 +1567,7 @@ mod tests {
     async fn settled_waits_for_the_replies_being_signed() {
         use futures::FutureExt;
         let signer = ReplySigner::from_profile(DID, &[ed25519(DID, "a", 1)]).unwrap();
-        let signing = signer.signing.read().await;
+        let signing = signer.signing().await;
         assert!(signer.settled().now_or_never().is_none());
         drop(signing);
         assert!(signer.settled().now_or_never().is_some());
