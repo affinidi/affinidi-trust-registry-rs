@@ -441,7 +441,7 @@ fn no_new_keys(why: &FetchError) -> String {
 }
 
 /// What the DID document lists, at the start, when `release` lacks a key held
-/// `before`. Only for a DID the registry will not follow: any other's is compared
+/// `before`, or has perhaps one that was withdrawn. Only for a DID the registry will not follow: any other's is compared
 /// once it does, with a proven version of its document.
 async fn document_at_start(
     release: &ContextSecretsRelease,
@@ -452,7 +452,7 @@ async fn document_at_start(
     let lacks = |after: kept::After| !after.missing.is_empty();
     if proves_versions(did)
         || before.did() != did
-        || !before.after(release, by, None).is_ok_and(lacks)
+        || !(before.may_come_back() || before.after(release, by, None).is_ok_and(lacks))
     {
         return None;
     }
@@ -460,6 +460,7 @@ async fn document_at_start(
         .await
         .inspect_err(|e| warn!(did, "the registry's DID document could not be read: {e}"))
         .ok()
+        .map(ListedKeys::revoking_none)
 }
 
 /// What a release makes of the kept keys, at the start.
@@ -504,19 +505,23 @@ fn starting_with(
     document: Option<&dyn Listed>,
 ) -> Result<KeptKeys, FetchError> {
     let start = match given {
-        release::Given::Bundle(bundle) => KeptKeys::of_bundle(&bundle, Some(by.clone())),
+        release::Given::Bundle(bundle) => {
+            KeptKeys::of_bundle(&bundle, Some(by.clone())).map(|start| match before {
+                Some(before) => start.knowing(before, document),
+                None => start,
+            })
+        }
         release::Given::Release(release) => {
-            let before = before
-                .filter(|before| before.did() == release.did())
-                .cloned();
-            let before = before.unwrap_or_else(|| KeptKeys::none(release.did(), by.clone()));
-            before.after(&release, by, document).and_then(at_the_start)
+            let held = match before {
+                Some(before) if before.did() == release.did() => before.clone(),
+                other => {
+                    let none = KeptKeys::none(release.did(), by.clone());
+                    other.map_or(none.clone(), |before| none.knowing(before, None))
+                }
+            };
+            held.after(&release, by, document).and_then(at_the_start)
         }
     }
-    .and_then(|start| match before {
-        Some(before) => start.not_withdrawn(before),
-        None => Ok(start),
-    })
     .map_err(FetchError::Failed)?;
     // A release that lacks all keys of one use is incomplete, not a decision.
     let incomplete = before
@@ -596,7 +601,7 @@ pub async fn startup_profile(
         }
         Err(e) => {
             let mut before = before;
-            if let Some(kept) = before.as_mut().filter(|kept| !kept.is_withdrawn())
+            if let Some(kept) = before.as_mut().filter(|kept| !kept.keys().is_empty())
                 && e == FetchError::Withdrawn
                 && Withdrawal::of(kept, vta).await.is_of_these_keys(kept)
             {
@@ -628,9 +633,9 @@ pub async fn startup_profile(
                 error!(
                     security_alert = true,
                     did = before.did(),
-                    "{e}: the registry's keys were withdrawn, so it starts without keys and \
-                     does not act as its DID. Give the DID new keys at the VTA; the registry \
-                     asks for them"
+                    "{e}: the registry's keys were withdrawn or revoked, so it starts without \
+                     keys and does not act as its DID until the VTA releases keys that the DID \
+                     document lists; the registry asks for them"
                 );
             } else {
                 warn!(
@@ -916,7 +921,10 @@ mod tests {
         secret_store::write_profile(&cache.store, &cache.data_dir, &write(&older))
             .await
             .expect("written");
-        cache.save(&revoked.revoked(|_| true)).await.expect("saved");
+        cache
+            .save(&revoked.without_revoked(&Lists(true)))
+            .await
+            .expect("saved");
         let place = read(&cache.store, &cache.data_dir).await;
         assert!(!place.contains(&private(1)));
         // Also when the own slot is lost.
@@ -927,7 +935,7 @@ mod tests {
     }
 
     /// With the VTA out of reach a registry whose keys were withdrawn starts without
-    /// keys, and takes none of the old ones from a VTA that gives them again.
+    /// keys, and takes one of the old ones only when the document lists it.
     #[tokio::test]
     async fn a_withdrawal_outlives_a_restart() {
         let (did, key) = did_key(1);
@@ -958,14 +966,36 @@ mod tests {
         let now = keys.now();
         assert!(now.is_withdrawn());
 
-        let given = release::Given::Bundle(bundle);
+        let given = release::Given::Bundle(bundle.clone());
         let again = starting_with(given, Some(&now), &vta.released_by(), None);
-        assert!(matches!(again, Err(FetchError::Failed(e)) if e.contains("withdrawn")));
+        assert!(matches!(again, Err(FetchError::Failed(e)) if e.contains("no key in use")));
+        // Not a key the document revokes, but one it lists.
+        for revokes in [true, false] {
+            let given = release::Given::Bundle(bundle.clone());
+            let lists = Lists(revokes);
+            let again = starting_with(given, Some(&now), &vta.released_by(), Some(&lists));
+            assert_eq!(again.is_ok(), !revokes);
+        }
         let new = Secret::generate_ed25519(None, Some(&[2; 32]));
         let given = bundle_of(vec![entry("key-1", "ed25519", exported(&new))]);
         let given = release::Given::Bundle(given);
         let back = starting_with(given, Some(&now), &vta.released_by(), None).expect("new keys");
         assert!(!back.is_withdrawn());
+    }
+
+    /// A document that lists every key, or revokes every one.
+    struct Lists(bool);
+
+    impl Listed for Lists {
+        fn lists(&self, _: &Secret) -> bool {
+            !self.0
+        }
+        fn may_list(&self, _: &Secret) -> bool {
+            !self.0
+        }
+        fn revokes(&self, _: &Secret) -> bool {
+            self.0
+        }
     }
 
     fn plaintext_store() -> SecretsConfig {

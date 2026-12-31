@@ -710,8 +710,8 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
     match document.keys_refused {
         Some(KeysRefused::Withdrawn) => {
             return Some(
-                "the registry's keys are withdrawn: it does not act as its DID until the VTA \
-                 gives it new keys; see the registry's log",
+                "the registry's keys are withdrawn or revoked: it does not act as its DID until \
+                 the VTA releases keys that the DID document lists; see the registry's log",
             );
         }
         Some(KeysRefused::OfAnotherContext) => {

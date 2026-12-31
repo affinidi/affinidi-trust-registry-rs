@@ -222,8 +222,8 @@ impl VtaKeys {
 #[async_trait]
 impl KeyStore for VtaKeys {
     async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
-        if keys.is_withdrawn() {
-            // Gone, also when it cannot be written down.
+        if keys.gave_up_some_of(&self.now()) {
+            // What went is gone, also when that cannot be written down.
             self.set(keys);
         }
         // Without a cache, which was warned about at the start, the next start

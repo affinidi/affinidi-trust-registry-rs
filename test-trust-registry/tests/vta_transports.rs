@@ -760,7 +760,8 @@ async fn only_the_registrys_own_context_withdraws_its_keys() {
         s.config.context_id = context.to_string();
         let left = if goes { 0 } else { 1 };
         assert_eq!(start(&s.config).await, left, "{context} {context_did:?}");
-        // The VTA gives the same keys again: they stay withdrawn.
+        // The VTA gives the same keys again. No start uses them before the DID document
+        // was read, which nobody serves here.
         s.behaviour.withdrawn.store(false, SeqCst);
         s.config.context_id = own.clone();
         assert_eq!(start(&s.config).await, left, "{context} {context_did:?}");

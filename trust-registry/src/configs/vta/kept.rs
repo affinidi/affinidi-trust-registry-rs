@@ -107,6 +107,27 @@ pub(crate) struct ReleasedBy {
     pub(crate) context: String,
 }
 
+/// Why a key was given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Why {
+    /// The VTA withdrew it. It is taken again only when the VTA releases it later and
+    /// the document lists it.
+    Withdrawn,
+    /// The VTA withdrew it, and not because its context lost the DID. It is never
+    /// taken again.
+    WithdrawnForGood,
+    /// The DID's document marked it as revoked. It is never taken again.
+    Revoked,
+}
+
+/// A key that was given up, which outlives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GivenUp {
+    public: String,
+    why: Why,
+}
+
 /// Everything the registry keeps for its DID.
 #[derive(Clone, Debug)]
 pub(crate) struct KeptKeys {
@@ -119,10 +140,7 @@ pub(crate) struct KeptKeys {
     /// Who made a release after that one, when it lacked a key still in use.
     incomplete: Option<ReleasedBy>,
     keys: Vec<KeptKey>,
-    /// The public keys that were withdrawn, which are never used again.
-    withdrawn: Vec<String>,
-    /// Those of them the DID's log marks as revoked.
-    revoked: Vec<String>,
+    given_up: Vec<GivenUp>,
 }
 
 /// The part of the file beside the [`DidSecretsBundle`].
@@ -134,9 +152,7 @@ struct Held {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     incomplete: Option<ReleasedBy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    withdrawn: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    revoked: Vec<String>,
+    given_up: Vec<GivenUp>,
     keys: Vec<Waiting>,
 }
 
@@ -170,8 +186,7 @@ impl KeptKeys {
             version: None,
             incomplete: None,
             keys: Vec::new(),
-            withdrawn: Vec::new(),
-            revoked: Vec::new(),
+            given_up: Vec::new(),
         }
     }
 
@@ -188,8 +203,7 @@ impl KeptKeys {
             version: None,
             incomplete: None,
             keys: keys.collect::<Result<_, _>>()?,
-            withdrawn: Vec::new(),
-            revoked: Vec::new(),
+            given_up: Vec::new(),
         })
     }
 
@@ -200,8 +214,7 @@ impl KeptKeys {
             kept.by = held.released_by;
             kept.version = held.bundle_version;
             kept.incomplete = held.incomplete;
-            kept.withdrawn = held.withdrawn;
-            kept.revoked = held.revoked;
+            kept.given_up = held.given_up;
             for key in held.keys {
                 let state = match key.hold_until {
                     Some(until) => ReleasedKeyState::Retiring {
@@ -234,8 +247,7 @@ impl KeptKeys {
                 released_by: self.by.clone(),
                 bundle_version: self.version,
                 incomplete: self.incomplete.clone(),
-                withdrawn: self.withdrawn.clone(),
-                revoked: self.revoked.clone(),
+                given_up: self.given_up.clone(),
                 keys: waiting
                     .iter()
                     .map(|key| Waiting {
@@ -264,63 +276,116 @@ impl KeptKeys {
         self.by.as_ref() == Some(by)
     }
 
-    /// None of these keys any more, and never again.
+    /// None of these keys any more, since the VTA withdrew them.
     pub(crate) fn withdraw(&self) -> Self {
-        let keys = self.keys.iter().map(|key| key.held.public().to_string());
-        let mut withdrawn = self.withdrawn.clone();
-        withdrawn.extend(keys);
-        Self {
-            did: self.did.clone(),
-            by: self.by.clone(),
-            version: self.version,
-            incomplete: self.incomplete.clone(),
-            keys: Vec::new(),
-            withdrawn,
-            revoked: self.revoked.clone(),
+        let mut after = self.without(|_| true);
+        for key in &self.keys {
+            after.give_up(key.held.public(), Why::Withdrawn);
+        }
+        after
+    }
+
+    /// Never take again what the VTA withdrew.
+    pub(crate) fn withdrawn_for_good(&self) -> Self {
+        let mut after = self.clone();
+        for gone in &mut after.given_up {
+            if gone.why == Why::Withdrawn {
+                gone.why = Why::WithdrawnForGood;
+            }
+        }
+        after
+    }
+
+    /// These without those that `document` revokes, which are never taken again.
+    pub(crate) fn without_revoked(&self, document: &dyn Listed) -> Self {
+        let revoked = |key: &KeptKey| document.revokes(key.held.secret());
+        let mut after = self.without(revoked);
+        for key in self.keys.iter().filter(|key| revoked(key)) {
+            after.give_up(key.held.public(), Why::Revoked);
+        }
+        after
+    }
+
+    fn give_up(&mut self, public: &str, why: Why) {
+        match self.given_up.iter_mut().find(|gone| gone.public == public) {
+            Some(gone) => gone.why = why,
+            None => self.given_up.push(GivenUp {
+                public: public.to_string(),
+                why,
+            }),
         }
     }
 
+    fn why_given_up(&self, public: &str) -> Option<Why> {
+        let gone = self.given_up.iter().find(|gone| gone.public == public);
+        gone.map(|gone| gone.why)
+    }
+
+    /// Whether the DID's document marked the key `public` as revoked.
     pub(super) fn is_revoked(&self, public: &str) -> bool {
-        self.revoked.iter().any(|key| key == public)
+        self.why_given_up(public) == Some(Why::Revoked)
     }
 
-    /// These without the keys `gone` names, which are never used again.
-    pub(crate) fn revoked(&self, gone: impl Fn(&KeptKey) -> bool) -> Self {
-        let mut kept = self.without(|key| gone(key));
-        for key in self.keys.iter().filter(|key| gone(key)) {
-            kept.withdrawn.push(key.held.public().to_string());
-            kept.revoked.push(key.held.public().to_string());
-        }
-        kept
+    /// Whether the VTA withdrew keys that it may give again.
+    pub(crate) fn may_come_back(&self) -> bool {
+        self.given_up.iter().any(|gone| gone.why == Why::Withdrawn)
     }
 
-    /// Whether the keys were withdrawn, and none given since.
+    /// Whether no key is in use, since they were given up. Some that wait to come into
+    /// use can be left.
     pub(crate) fn is_withdrawn(&self) -> bool {
-        self.keys.is_empty() && !self.withdrawn.is_empty()
+        !self.given_up.is_empty() && !self.keys.iter().any(KeptKey::in_use)
     }
 
-    /// # Errors
-    /// One of `keys` was withdrawn.
-    fn refuses(&self, keys: &[KeptKey]) -> Result<(), String> {
-        let mut keys = keys.iter();
-        match keys.find(|key| self.withdrawn.iter().any(|w| w == key.held.public())) {
-            None => Ok(()),
-            Some(key) => Err(format!(
-                "the VTA gave the key {} again, which it had withdrawn; give the DID new keys",
-                key.held.id()
-            )),
-        }
+    /// Whether these are `before` less keys given up since.
+    pub(super) fn gave_up_some_of(&self, before: &Self) -> bool {
+        self.given_up != before.given_up
+            && self.keys.len() < before.keys.len()
+            && self.keys.iter().all(|key| before.has(key.held.public()))
     }
 
-    /// These, knowing which keys were withdrawn `before`.
-    ///
-    /// # Errors
-    /// One of them was.
-    pub(crate) fn not_withdrawn(mut self, before: &Self) -> Result<Self, String> {
-        before.refuses(&self.keys)?;
-        self.withdrawn = before.withdrawn.clone();
-        self.revoked = before.revoked.clone();
-        Ok(self)
+    /// Take of `released` what may be, and leave the rest out: a key that `document`
+    /// revokes, now or before, and one the VTA had withdrawn, unless `document` lists
+    /// it.
+    fn admit(&mut self, released: &mut Vec<KeptKey>, document: Option<&dyn Listed>) {
+        released.retain(|key| {
+            let (public, secret) = (key.held.public(), key.held.secret());
+            if document.is_some_and(|d| d.revokes(secret)) {
+                self.give_up(public, Why::Revoked);
+            }
+            let why = match self.why_given_up(public) {
+                None => return true,
+                Some(Why::Withdrawn) if document.is_some_and(|d| d.lists(secret)) => return true,
+                Some(Why::Withdrawn) => {
+                    "the VTA had withdrawn it, and the DID document is not known to list it"
+                }
+                Some(Why::WithdrawnForGood) => "the VTA had withdrawn it for good",
+                Some(Why::Revoked) => "the DID document has marked it as revoked",
+            };
+            warn!(
+                key = key.held.id(),
+                public, "a key the VTA released is left out: {why}"
+            );
+            false
+        });
+    }
+
+    /// These, less what was given up `before` and may not be taken.
+    pub(crate) fn knowing(mut self, before: &Self, document: Option<&dyn Listed>) -> Self {
+        let mut keys = std::mem::take(&mut self.keys);
+        self.given_up = before.given_up.clone();
+        self.admit(&mut keys, document);
+        self.keys = keys;
+        self.forget_returned();
+        self
+    }
+
+    /// Those the VTA withdrew and gave again are not given up any more.
+    fn forget_returned(&mut self) {
+        let keys = &self.keys;
+        let held = |gone: &GivenUp| keys.iter().any(|key| key.held.public() == gone.public);
+        self.given_up
+            .retain(|gone| gone.why != Why::Withdrawn || !held(gone));
     }
 
     /// Whether `by` ever answered `vta/contexts/secrets/2.0` with keys.
@@ -351,6 +416,7 @@ impl KeptKeys {
         self.version == other.version
             && self.by == other.by
             && self.incomplete == other.incomplete
+            && self.given_up == other.given_up
             && self.keys.len() == other.keys.len()
             && self.keys.iter().zip(&other.keys).all(|(a, b)| a.same(b))
     }
@@ -369,8 +435,7 @@ impl KeptKeys {
     /// the holder of record every such key, any other only those held as active.
     ///
     /// # Errors
-    /// The release is older than the one held, or one of its keys was withdrawn
-    /// before or cannot be loaded.
+    /// The release is older than the one held, or one of its keys cannot be loaded.
     /// Going on with the rest would leave the registry unable to open messages
     /// sealed to it.
     pub(crate) fn after(
@@ -387,8 +452,10 @@ impl KeptKeys {
                  A VTA restored from a backup gives such a one"
             ));
         }
+        let mut before_it = self.clone();
         let mut released = loaded(release)?;
-        self.refuses(&released)?;
+        before_it.admit(&mut released, document);
+        let taken = released.clone();
         // One whose date has passed is not taken again, though the VTA still has it.
         released.retain(|key| {
             let over = |d: &dyn Listed| key.expired() && !d.lists_for_any_use(key.held.secret());
@@ -409,7 +476,7 @@ impl KeptKeys {
             .cloned()
             .collect();
         if !missing.is_empty() {
-            return Ok(self.beside(released, missing, by, document));
+            return Ok(before_it.beside(released, missing, by, document));
         }
 
         // The same private key under another id is not destroyed.
@@ -420,16 +487,18 @@ impl KeptKeys {
         let (destroyed, stay): (Vec<_>, Vec<_>) = gone.cloned().partition(withdraws);
         let mut keys = released;
         keys.extend(stay);
+        let mut kept = Self {
+            did: self.did.clone(),
+            by: Some(by.clone()),
+            version: Some(version),
+            incomplete: None,
+            keys,
+            given_up: before_it.given_up,
+        };
+        kept.forget_returned();
         Ok(After {
-            kept: Self {
-                did: self.did.clone(),
-                by: Some(by.clone()),
-                version: Some(version),
-                incomplete: None,
-                keys,
-                withdrawn: self.withdrawn.clone(),
-                revoked: self.revoked.clone(),
-            },
+            kept,
+            released: taken,
             missing,
             destroyed,
         })
@@ -445,6 +514,7 @@ impl KeptKeys {
         document: Option<&dyn Listed>,
     ) -> After {
         let mut kept = self.clone();
+        let taken = released.clone();
         kept.incomplete = Some(by.clone());
         let new: Vec<KeptKey> = released.into_iter().filter(KeptKey::is_active).collect();
         if let Some(document) = document {
@@ -471,8 +541,10 @@ impl KeptKeys {
                 None => kept.keys.push(new),
             }
         }
+        kept.forget_returned();
         After {
             kept,
+            released: taken,
             missing,
             destroyed: Vec::new(),
         }
@@ -493,6 +565,8 @@ impl KeptKeys {
 /// What a release makes of the keys held: see [`KeptKeys::after`].
 pub(crate) struct After {
     pub(crate) kept: KeptKeys,
+    /// The keys of the release, less those left out.
+    pub(crate) released: Vec<KeptKey>,
     /// Those the release lacks though they are in use.
     pub(crate) missing: Vec<KeptKey>,
     /// Those that go.

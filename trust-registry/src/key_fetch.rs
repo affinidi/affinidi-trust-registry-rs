@@ -34,18 +34,25 @@
 //! context has no DID whose keys may be used, with the VTA's proof
 //! ([`FetchError::Withdrawn`]). When it is about these keys ([`Withdrawal`]), the
 //! registry stops signing, closes its mediator connections, and destroys its keys
-//! in memory and in the offline cache, whatever its DID document lists. It
-//! remembers their public keys, and uses none of them again. The VTA is asked for
-//! new ones from then on, and the registry comes back with these by itself.
+//! in memory and in the offline cache, whatever its DID document lists. The VTA is
+//! asked for keys from then on, and the registry comes back with these by itself.
+//!
+//! The VTA gives that answer also when the DID was only taken off its context, which
+//! can be put right. So the registry takes one of the old keys again when the VTA
+//! releases it later and the document lists it, unless it had seen that the context
+//! still had the DID ([`KeyFetch::withdrawn_again`]).
+//!
+//! # When the document revokes some
+//!
+//! Those are destroyed at once and never taken again, whoever gives them. The others
+//! stay, and what replaces them comes into use with a release, as in any change.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use affinidi_did_common::scid::same_reference;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
-use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -179,7 +186,9 @@ pub(crate) struct KeyFetch {
     pending_since: Option<Instant>,
     /// The keys last reported as missing in a release.
     reported: Vec<String>,
-    /// The withdrawal is not in the file, and when to try again.
+    /// Whether the context still had the DID after the VTA had refused its keys.
+    had_the_did: bool,
+    /// The keys given up are still in the file, and when to try again.
     unsaved: Option<Instant>,
     apply_again: Duration,
     /// When to ask though nothing is wanted: only so does a running registry hear
@@ -213,6 +222,7 @@ impl KeyFetch {
             store,
             health,
             kept,
+            had_the_did: false,
             pending: None,
             pending_since: None,
             apply_again: APPLY_AGAIN_FIRST,
@@ -228,7 +238,11 @@ impl KeyFetch {
         let mut document = self.document.subscribe();
         let mut pace = Pace::new();
         loop {
-            self.drop_revoked().await;
+            if self.drop_revoked().await {
+                // The DID's controller did this, not whoever serves the document, and a key
+                // goes only once: what replaces it is asked for at once.
+                self.regular = Instant::now();
+            }
             self.drop_expired().await;
             let followed = document.borrow_and_update().clone();
             let waits = self.waits_for_a_release(&followed);
@@ -279,26 +293,34 @@ impl KeyFetch {
     async fn answered(&mut self, fetched: Result<ContextSecretsRelease, FetchError>) {
         match fetched {
             Ok(release) => {
+                self.had_the_did = false;
                 if self.document.current().document.is_some() {
                     self.take_up(release).await;
                 } else if !release.is_empty() && !self.kept.is_withdrawn() {
                     self.health.set_keys_refused(None);
                 } else if self.kept.is_withdrawn() {
+                    let then = match proves_versions(self.kept.did()) {
+                        true => "it asks for them again once it has read its DID document",
+                        false => {
+                            "no version of its DID document is proven to check them against, so \
+                             they are used after a restart"
+                        }
+                    };
                     warn!(
                         did = self.kept.did(),
-                        "the VTA gives the registry new keys. No version of its DID document is \
-                         proven to check them against, so they are used after a restart"
+                        "the VTA releases keys to the registry, which holds none it may use: {then}"
                     );
                 }
             }
-            Err(FetchError::Withdrawn) if self.kept.is_withdrawn() => {
+            Err(FetchError::Withdrawn) if self.kept.keys().is_empty() => {
                 info!("the registry's keys are still withdrawn; the VTA is asked again");
+                self.withdrawn_again().await;
             }
             Err(FetchError::Withdrawn) => {
                 let withdrawal = Withdrawal::of(&self.kept, &*self.source).await;
                 if withdrawal.is_of_these_keys(&self.kept) {
                     let after = self.kept.withdraw();
-                    self.withdraw(after, "the VTA has withdrawn them").await;
+                    self.give_up(after, "the VTA has withdrawn them").await;
                 } else {
                     self.health
                         .set_keys_refused(Some(KeysRefused::OfAnotherContext));
@@ -323,34 +345,67 @@ impl KeyFetch {
         }
     }
 
-    /// Give up every key.
-    async fn withdraw(&mut self, after: KeptKeys, why: &str) {
-        self.signer.withdraw();
-        self.keys.withdraw().await;
-        // Older than the refusal.
+    /// Hold only `after`, though the document may list what goes: `why` proves that it
+    /// may not be used. In memory first, then in the file.
+    async fn give_up(&mut self, after: KeptKeys, why: &str) {
+        let stays = after.held();
+        let goes = |key: &HeldKey| !stays.iter().any(|left| left.public() == key.public());
+        let held = self.kept.held();
+        let ids: Vec<&str> = held
+            .iter()
+            .filter(|key| goes(key))
+            .map(HeldKey::id)
+            .collect();
+        let none_left = after.is_withdrawn();
+        if none_left {
+            self.signer.withdraw();
+            self.health.set_keys_refused(Some(KeysRefused::Withdrawn));
+        }
+        self.keys.give_up(goes).await;
+        // Older than this.
         self.pending = None;
         self.pending_since = None;
-        let ids: Vec<String> = self
-            .kept
-            .keys()
-            .iter()
-            .map(|key| key.held().id().to_string())
-            .collect();
-        self.kept = after;
-        self.health.set_keys_refused(Some(KeysRefused::Withdrawn));
         error!(
             security_alert = true,
-            did = self.kept.did(),
+            did = after.did(),
             keys = ?ids,
-            "the registry's keys are withdrawn: {why}. The registry has stopped signing and \
-             receiving as its DID, and destroys the keys in memory and in the VTA offline \
-             cache. It cannot erase other copies: earlier versions and backups the secret store \
-             keeps, and what was given to it in PROFILE_CONFIG or a profile bundle. To use the \
-             DID again, give it new keys at the VTA; the registry asks for them"
+            "the registry gives up these private keys: {why}. It destroys them in memory and in \
+             the VTA offline cache. It cannot erase other copies: earlier versions and backups \
+             the secret store keeps, and what was given to it in PROFILE_CONFIG or a profile \
+             bundle"
         );
+        if none_left {
+            error!(
+                security_alert = true,
+                did = after.did(),
+                "no key is left in use: the registry has stopped signing and receiving as its \
+                 DID, until the VTA releases keys that the DID document lists. The registry asks \
+                 for them"
+            );
+        }
+        self.kept = after;
+        self.refresh = true;
+        self.had_the_did = false;
         self.apply_again = APPLY_AGAIN_FIRST;
         self.save_withdrawal().await;
         self.wait_until_taken_up().await;
+    }
+
+    /// The VTA refuses the keys again. A context can lose its DID by mistake, and the keys
+    /// are then taken again when it has it back. When the context had the DID between
+    /// two refusals, the keys themselves are withdrawn, or the DID is deactivated, and
+    /// that is for good.
+    async fn withdrawn_again(&mut self) {
+        if !self.kept.may_come_back() {
+            return;
+        }
+        if self.had_the_did {
+            self.kept = self.kept.withdrawn_for_good();
+            return self.save_withdrawal().await;
+        }
+        let context = self.source.context_did().await;
+        self.had_the_did =
+            matches!(&context, Ok(Some(did)) if same_reference(did, self.kept.did()));
     }
 
     async fn save_withdrawal(&mut self) {
@@ -363,7 +418,7 @@ impl KeyFetch {
                 error!(
                     security_alert = true,
                     did = self.kept.did(),
-                    "the withdrawn keys could not be taken out of the VTA offline cache; trying \
+                    "the keys given up could not be taken out of the VTA offline cache; trying \
                      again in {:?}: {e}",
                     self.apply_again
                 );
@@ -461,30 +516,33 @@ impl KeyFetch {
                 "the DID document they are checked against could not be read: {e}"
             ))
         })?;
+        self.drop_revoked().await;
         let followed = self.document.current();
         let (Some(document), Some(listed)) = (&followed.document, followed.listed()) else {
             return Err(NotTaken::Refused(
                 "no DID document of a proven version was read".to_string(),
             ));
         };
-        let document = under(document, release.did());
-        release.check_against(&document).map_err(|e| {
-            let version = followed.version.as_ref().map(|v| v.id.as_str());
-            NotTaken::Refused(format!(
-                "they are not those of version {} of the DID document: {e}",
-                version.unwrap_or_default()
-            ))
-        })?;
+        if !document["id"]
+            .as_str()
+            .is_some_and(|id| same_reference(id, release.did()))
+        {
+            return Err(NotTaken::Refused("they are of another DID".to_string()));
+        }
         let after = self
             .kept
             .after(release, &self.source.released_by(), Some(&listed))
             .map_err(NotTaken::Refused)?;
-        let mut keys = after.kept.keys().iter();
-        if let Some(key) = keys.find(|key| listed.revokes(key.held().secret())) {
-            return Err(NotTaken::Refused(format!(
-                "the DID document marks {} as revoked",
-                key.held().id()
-            )));
+        for key in &after.released {
+            listed
+                .fits(key.held().secret(), key.is_active())
+                .map_err(|e| {
+                    let version = followed.version.as_ref().map(|v| v.id.as_str());
+                    NotTaken::Refused(format!(
+                        "they are not those of version {} of the DID document: {e}",
+                        version.unwrap_or_default()
+                    ))
+                })?;
         }
         if after.kept.active().is_empty() {
             return Err(NotTaken::Refused("none of them is in use".to_string()));
@@ -548,12 +606,12 @@ impl KeyFetch {
         self.unsaved = None;
         // Which keys are missing is known again once the follower has seen these.
         self.wait_until_taken_up().await;
-        if self.signer.withdrawn() {
+        if self.signer.withdrawn() && !self.keys.withdrawn() {
             self.signer.given_keys();
             self.health.set_keys_refused(None);
             info!(
                 did = self.kept.did(),
-                "the registry has new keys and acts as its DID again"
+                "the registry has keys in use and acts as its DID again"
             );
         }
         Ok(())
@@ -561,31 +619,18 @@ impl KeyFetch {
 
     /// Destroy the keys the DID document marks as revoked, whatever the VTA
     /// releases. Its history proves that the DID's controller did it.
-    async fn drop_revoked(&mut self) {
+    /// Whether there were any.
+    async fn drop_revoked(&mut self) -> bool {
         let Some(listed) = self.document.current().listed() else {
-            return;
+            return false;
         };
-        let after = self.kept.revoked(|key| listed.revokes(key.held().secret()));
-        if after.keys().len() == self.kept.keys().len() {
-            return;
+        let after = self.kept.without_revoked(&listed);
+        let any = after.keys().len() < self.kept.keys().len();
+        if any {
+            self.give_up(after, "the DID document marks them as revoked")
+                .await;
         }
-        if after.active().is_empty() {
-            let why = "its DID document marks them as revoked";
-            return self.withdraw(after.withdraw(), why).await;
-        }
-        for key in self.kept.keys() {
-            if listed.revokes(key.held().secret()) {
-                error!(
-                    security_alert = true,
-                    key = key.held().id(),
-                    public = key.held().public(),
-                    "the DID document marks this key as revoked: it is destroyed"
-                );
-            }
-        }
-        if let Err(NotTaken::Refused(e) | NotTaken::Failed(e)) = self.change(after, &listed).await {
-            error!("a revoked key is still held to decrypt; it is tried again: {e}");
-        }
+        any
     }
 
     /// Destroy the replaced keys whose date has passed, once the document no
@@ -647,34 +692,6 @@ impl Listed for NothingListed {
     }
     fn may_list(&self, _: &Secret) -> bool {
         false
-    }
-}
-
-/// `document` with its DID written as `did`. A `did:scid` can carry the place its
-/// log is read from (`?src=`), which the document leaves out and the ids of the
-/// released keys may not.
-fn under<'d>(document: &'d Value, did: &str) -> Cow<'d, Value> {
-    fn rename(value: &mut Value, old: &str, new: &str) {
-        match value {
-            Value::String(s) => {
-                if let Some(rest) = s.strip_prefix(old)
-                    && (rest.is_empty() || rest.starts_with('#'))
-                {
-                    *s = format!("{new}{rest}");
-                }
-            }
-            Value::Array(all) => all.iter_mut().for_each(|v| rename(v, old, new)),
-            Value::Object(all) => all.values_mut().for_each(|v| rename(v, old, new)),
-            _ => {}
-        }
-    }
-    match document["id"].as_str() {
-        Some(id) if id != did && same_reference(id, did) => {
-            let mut renamed = document.clone();
-            rename(&mut renamed, id, did);
-            Cow::Owned(renamed)
-        }
-        _ => Cow::Borrowed(document),
     }
 }
 

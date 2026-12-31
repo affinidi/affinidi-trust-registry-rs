@@ -111,9 +111,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - **The registry gives up its keys when the VTA withdraws them** (`vta` feature). On the
   VTA's signed answer that the context has no DID whose keys may be used, the registry
   stops signing, closes its mediator connections and destroys the keys in memory and
-  in the offline cache, for good. Writes are then `unavailable`, and so are reads at
-  `/trust-tasks` under a posture above classical. New keys at the VTA bring it back.
-  A single key that the DID document marks as `revoked` is destroyed at once.
+  in the offline cache. Writes are then `unavailable`, and so are reads at
+  `/trust-tasks` under a posture above classical. New keys at the VTA bring it back,
+  and so do the old ones when the context had only lost its DID. A key that the DID
+  document marks as `revoked` is destroyed at once and for good; the others stay.
   See [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **The startup fetch uses `vta/contexts/secrets/2.0`** when the VTA serves it, and
   1.0 otherwise. With 2.0 the right `context-secrets-release` is enough; an

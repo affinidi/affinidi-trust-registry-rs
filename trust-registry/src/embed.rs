@@ -903,7 +903,7 @@ fn held_keys(config: &crate::configs::DidcommConfig) -> HeldKeys {
         }
         let keys = keys.now();
         if keys.is_withdrawn() {
-            return HeldKeys::none_after_withdrawal();
+            return HeldKeys::after_withdrawal(keys.held());
         }
         return HeldKeys::with_states(keys.held());
     }

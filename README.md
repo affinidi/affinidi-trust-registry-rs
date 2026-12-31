@@ -1248,8 +1248,8 @@ then
 
 - signs nothing and closes its mediator connections;
 - destroys the keys in memory and in the VTA offline cache, and remembers their
-  public keys, so that none of them is used again, also after a restart and while the
-  VTA cannot be reached;
+  public keys, so that a restart changes nothing, also while the VTA cannot be
+  reached;
 - refuses every write as `unavailable`. Reads over HTTP are still answered, without
   a proof; `/trust-tasks` answers them `unavailable` too when the DID document or
   `TR_MIN_CRYPTO_POSTURE` asks for more than a classical posture;
@@ -1265,11 +1265,17 @@ these yourself.
 
 To go on with the same DID, give it new keys at the VTA. The registry keeps asking, at
 most an hour apart, and comes back by itself once the DID document lists them; a
-restart asks at once. A DID other than a `did:webvh` or `did:scid` needs the restart.
+restart asks at once. The VTA gives the same answer when the DID was only taken off its
+context. Put it back, and the registry takes the same keys again when the VTA releases
+them and the DID document lists them. When the registry has seen that the context still
+had the DID, between two such answers, the old keys stay out for good. A DID other than a `did:webvh` or `did:scid` needs the restart.
 
 A key that the DID document marks as `revoked` is destroyed as soon as the registry
-follows that version, whatever the VTA releases, and is not used again; in that older
-cache too. When that leaves no key in use, the registry stops as above.
+follows that version, and is never used again, whatever the VTA releases and under
+whichever id; in that older cache too. The registry's other keys stay, and it asks the
+VTA at once for the key that takes its place, which it may hold already as staged.
+Until a release says that this one is in use, the registry stops as above if no other
+key is.
 
 Only a context that gave the registry its keys, or that has its DID, can withdraw
 them. When another says so, `TR_VTA_CONTEXT_ID` or the credential is wrong: the

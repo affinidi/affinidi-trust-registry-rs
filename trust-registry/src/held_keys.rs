@@ -132,6 +132,11 @@ pub trait Listed: Sync {
     fn lists_for_any_use(&self, key: &Secret) -> bool {
         self.may_list(key)
     }
+    /// Whether it marks `key` as revoked, whichever id it has there. An id alone, or a
+    /// key that cannot be read, is no proof.
+    fn revokes(&self, _key: &Secret) -> bool {
+        false
+    }
 }
 
 /// Why the keys did not change.
@@ -170,7 +175,7 @@ pub struct HeldKeys {
 #[derive(Clone)]
 struct Numbered {
     change: u64,
-    /// See [`HeldKeys::withdraw`].
+    /// See [`HeldKeys::withdrawn`].
     withdrawn: bool,
     keys: Arc<[HeldKey]>,
 }
@@ -247,14 +252,16 @@ impl HeldKeys {
         }
     }
 
-    /// Hold none, since their owner withdrew them before a restart.
-    pub fn none_after_withdrawal() -> Self {
-        let keys = Self::with_states(Vec::new());
+    /// Hold `keys`, none of them in use, since those in use were
+    /// [given up](Self::give_up) before a restart.
+    pub fn after_withdrawal(keys: Vec<HeldKey>) -> Self {
+        let keys = Self::with_states(keys);
         keys.current.send_modify(|current| current.withdrawn = true);
         keys
     }
 
-    /// Whether the keys were [withdrawn](Self::withdraw), and none given since.
+    /// Whether the keys in use were [given up](Self::give_up), and none has come into
+    /// use since.
     pub fn withdrawn(&self) -> bool {
         self.current.borrow().withdrawn
     }
@@ -405,7 +412,7 @@ impl HeldKeys {
             }
             current.send_modify(|current| {
                 current.change += 1;
-                current.withdrawn &= after.is_empty();
+                current.withdrawn &= !any_in_use(&after);
                 current.keys = after.into();
             });
             Ok(())
@@ -415,36 +422,44 @@ impl HeldKeys {
             .unwrap_or_else(|e| Err(ChangeError::Failed(e.to_string())))
     }
 
-    /// Hold no key any more, whatever the document lists: their owner has said,
-    /// provably, that they may not be used. [`change`](Self::change) is for
+    /// Hold no key any more: see [`give_up`](Self::give_up).
+    pub async fn withdraw(&self) {
+        self.give_up(|_| true).await;
+    }
+
+    /// Hold the keys `gone` names no more, whatever the document lists: their owner has
+    /// said, provably, that they may not be used. [`change`](Self::change) is for
     /// everything else, and refuses to leave the identity without a key it needs.
     ///
-    /// The registry closes the mediator connections it opened itself, until it is
-    /// given new keys.
-    pub async fn withdraw(&self) {
+    /// When none is left in use, the registry closes the mediator connections it opened
+    /// itself, until one is.
+    pub async fn give_up(&self, gone: impl Fn(&HeldKey) -> bool) {
         let mut resolver = self.resolver.clone().lock_owned().await;
         let before = self.current();
+        let after: Arc<[HeldKey]> = before.iter().filter(|key| !gone(key)).cloned().collect();
+        let left = after.clone();
         self.current.send_modify(|current| {
             current.change += 1;
-            current.withdrawn = true;
-            current.keys = Arc::default();
+            current.withdrawn = !any_in_use(&left);
+            current.keys = left;
         });
         // To its end, also when the caller stops waiting.
         let removing = tokio::spawn(async move {
             if let Some(connected) = &*resolver
-                && let Err(e) = load(connected, &before, &[]).await
+                && let Err(e) = load(connected, &before, &after).await
             {
-                error!(
-                    "the withdrawn keys could not be taken from the mediator connections, which \
-                     are closed: {e}"
-                );
+                error!("the keys given up could not be taken from the mediator connections: {e}");
                 *resolver = None;
             }
         });
         if let Err(e) = removing.await {
-            error!("taking the withdrawn keys from the mediator connections failed: {e}");
+            error!("taking the keys given up from the mediator connections failed: {e}");
         }
     }
+}
+
+fn any_in_use(keys: &[HeldKey]) -> bool {
+    keys.iter().any(|key| key.state == KeyState::Active)
 }
 
 /// The ids that more than one active key has.
