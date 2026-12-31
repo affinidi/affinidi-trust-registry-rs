@@ -6653,6 +6653,7 @@ dependencies = [
  "affinidi-messaging-test-mediator",
  "affinidi-tdk",
  "affinidi-time",
+ "async-trait",
  "reqwest",
  "serde_json",
  "tempfile",

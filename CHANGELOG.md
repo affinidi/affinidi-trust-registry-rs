@@ -66,9 +66,42 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   rotation, and which transport was passed over: a warning when that led to REST.
   The standalone registry shows these lines whatever `RUST_LOG` is; their target
   is `vta_transport`.
+- **The registry follows new versions of its own DID document without a
+  restart** (`did:webvh` and `did:scid`): posture, signing keys among those held,
+  `/.well-known/did.json` and the transport check. An older version, one of
+  another history and one that cannot be verified change nothing. For a DID method
+  that proves no version (`did:web`), a signing key that a document lists again after
+  one had left it out is logged as a warning. The newest
+  version is kept in `TR_OWN_DOCUMENT_STATE` (new; for a host,
+  `ServerConfig::own_document_state_path`, `own-document.json` in the data
+  directory of `TrustRegistryConfig::embedded`), which must survive a restart. A
+  damaged file stops the start. `/health` has `didDocument` and
+  `didDocumentKeys`. A host can supply the document itself
+  (`TrustRegistryBuilder::own_document_source`) and watch it
+  (`TrustRegistry::own_document`). See
+  [Following the DID document](README.md#following-the-did-document).
+- **The registry receives at its old mediator while it moves to another.** It
+  receives at both at the same time, whether the move begins with
+  `MEDIATOR_DID` or with a new version of its `did:webvh` or `did:scid` document,
+  and closes the old connection 8 days after it left that mediator, once it is
+  connected at the new one. A restart meanwhile goes on with the move. `/health`
+  lists the `mediators` while there is more than one. A write that waited there
+  longer than it may be old (5 minutes by default) is received and refused. With REST
+  off, the process ends when the listeners at all mediators have failed since one
+  last worked. See
+  [Moving to another mediator](README.md#moving-to-another-mediator).
 
 ### Changed
 
+- **Breaking:** `messaging::service::start_managed_delivery` and `build_messaging`
+  take the relationship store ready made, opened by the new
+  `messaging::service::SharedRelationships`, which also runs its maintenance:
+  connections at several mediators share it.
+- A changed `MEDIATOR_DID` no longer gives up the mediator before at once: the
+  registry receives there for 8 more days, if this release has run with it.
+- **Breaking:** `ServerConfig` has the field `own_document_state_path`;
+  `transport_capability::CHECK_TIMEOUT` and `RECHECK_INTERVAL` are gone: the transport check runs on each document read,
+  every five minutes.
 - **The registry's DID document chooses its signing keys, by role.** A key
   signs replies only when the document lists it under `authentication` (and
   `keyRoles.operational`, when there are key roles) and it is neither revoked

@@ -59,6 +59,7 @@ impl TrustRegistryConfig {
             server_config: ServerConfig {
                 capability_state_path: Some(data_dir.join("capabilities.json")),
                 scid_floor_state_path: Some(data_dir.join("scid-floors.json")),
+                own_document_state_path: Some(data_dir.join("own-document.json")),
                 ..Default::default()
             },
             storage_config: StorageConfig::default(),

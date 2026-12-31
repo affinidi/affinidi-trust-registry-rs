@@ -11,8 +11,12 @@
 // `registry/*` versions on purpose (the registry still serves them).
 #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
 
+mod support;
+
 use affinidi_messaging_test_mediator::TestEnvironment;
 use serde_json::{Value, json};
+#[cfg(feature = "tsp")]
+use support::relate_with_registry;
 use test_trust_registry::TestTrustRegistry;
 use trust_registry::domain::{
     Action, AuthorityId, EntityId, RecordType, Resource, TrustRecord, TrustRecordBuilder,
@@ -397,58 +401,6 @@ async fn tsp_enabled_registry_spawns_against_a_mediator() {
 
     tr.shutdown().await;
     env.shutdown().await.ok();
-}
-
-/// Form the TSP relationship Spec Rev 3 §7.2.2 requires before any
-/// application message: `client` invites the registry, which accepts any
-/// authenticated VID, and `client` records the accept. Without it the
-/// registry discards the client's Trust Tasks, as specified.
-#[cfg(feature = "tsp")]
-async fn relate_with_registry(env: &TestEnvironment, client: &TestUser, tr_did: &str) {
-    use affinidi_messaging_sdk::messages::DeleteMessageRequest;
-
-    env.atm
-        .tsp()
-        .form_relationship(&client.profile, tr_did)
-        .await
-        .expect("send the relationship invite");
-    for _ in 0..40 {
-        let inbox = env
-            .atm
-            .fetch_messages(&client.profile, &FetchOptions::default())
-            .await
-            .expect("fetch messages");
-        if let Some(element) = inbox.success.first()
-            && let Some(stored) = element.msg.as_ref()
-        {
-            // Consume it, so it is not mistaken for a reply later.
-            env.atm
-                .delete_messages_direct(
-                    &client.profile,
-                    &DeleteMessageRequest {
-                        message_ids: vec![element.msg_id.clone()],
-                    },
-                )
-                .await
-                .expect("delete the accept");
-            let qb2 = env.atm.tsp().decode(stored).expect("decode the accept");
-            let (control, sender, _digest) = env
-                .atm
-                .tsp()
-                .unpack_control(&client.profile, &qb2)
-                .await
-                .expect("unpack the accept");
-            assert_eq!(sender, tr_did, "the accept came from another VID");
-            env.atm
-                .tsp()
-                .record_incoming_control(&client.profile, tr_did, &control)
-                .await
-                .expect("record the accept");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("the registry did not accept the TSP relationship");
 }
 
 /// Full routed TSP round-trip: a client sends a recognition Trust Task to the

@@ -27,6 +27,8 @@
 //!   or only `did:key` while the DID resolver is being rebuilt.
 //! - **transports** — whether the DID document peers resolve advertises a
 //!   transport this process does not serve.
+//! - **DID document** — whether the registry's own published document can be
+//!   read and is the one it acts on, and whether it holds the keys listed.
 //! - **reply signing** — whether the registry holds the keys its DID document
 //!   signs replies with, read from the signer itself on every report.
 //!
@@ -41,6 +43,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::own_did::mediators::{MediatorInUse, MediatorRole};
 use crate::storage::repository::{TrustRecordQuery, TrustRecordRepository};
 use crate::trust_tasks::ReplySigner;
 
@@ -110,21 +113,26 @@ impl WriteStatus {
 /// the background tasks, and read by the `/health` handler.
 pub struct RegistryHealth {
     writes: RwLock<WriteState>,
+    /// The registry's own mediator connections. Once there are any, `writes` is
+    /// the state of those the DID document names.
+    links: RwLock<Vec<MediatorLink>>,
     /// Whether the TSP relationship store is at its limit: `None` until a TSP
     /// listener reports it, then updated on every change, so it reads `false`
     /// again once room is made.
-    tsp_relationships_full: RwLock<Option<bool>>,
+    tsp_relationships_full: Arc<RwLock<Option<bool>>>,
     /// Messages the pickup listener deleted from the mediator after they kept
     /// failing to be handled.
-    given_up: AtomicU64,
+    given_up: Arc<AtomicU64>,
     /// Whether a pickup listener reports given-up messages here, which is
     /// when `givenUpMessages` is part of the body.
-    pickup_attached: AtomicBool,
+    pickup_attached: Arc<AtomicBool>,
     /// `Some(true)` while the proof verifier can only check `did:key` issuers.
     /// `None` when the host supplied its own verifier.
     verifier_did_key_only: RwLock<Option<bool>>,
     /// The advertised-vs-served transport check: `None` until it has run.
     transports: RwLock<Option<TransportState>>,
+    /// How following the registry's own DID document goes.
+    did_document: RwLock<DidDocument>,
     /// What signs the registry's replies. Unset for a registry without a DID,
     /// which has no replies to sign.
     reply_signer: OnceLock<ReplySigner>,
@@ -137,6 +145,14 @@ impl std::fmt::Debug for RegistryHealth {
             .field("body", &self.to_json())
             .finish()
     }
+}
+
+/// One of the registry's own mediator connections.
+#[derive(Clone)]
+pub(crate) struct MediatorLink {
+    pub(crate) mediator: MediatorInUse,
+    /// Where its listener reports, made by [`RegistryHealth::link`].
+    pub(crate) health: Arc<RegistryHealth>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +195,52 @@ impl TransportState {
     }
 }
 
+/// What the last read of the registry's published DID document gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DidDocumentState {
+    /// It was read, and is the one the registry acts on.
+    Ok,
+    /// It was read, but its DID method proves no version, so the registry
+    /// follows it only for its posture and the choice of its signing key, and
+    /// compares the transports it advertises.
+    Unverified,
+    /// It could not be read. The registry goes on with the last good one.
+    Unreadable,
+    /// It is older than one read before, or of another history. The registry
+    /// goes on with the last good one.
+    Refused,
+    /// The DID is deactivated.
+    Deactivated,
+}
+
+impl DidDocumentState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Unverified => "unverified",
+            Self::Unreadable => "unreadable",
+            Self::Refused => "refused",
+            Self::Deactivated => "deactivated",
+        }
+    }
+}
+
+/// How long the published DID document may stay unreadable, after it was read,
+/// before that is reported as degraded.
+pub const DID_DOCUMENT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DidDocument {
+    state: Option<DidDocumentState>,
+    /// When it was last read.
+    read_at: Option<Instant>,
+    /// Whether the registry holds every key it lists; `None` until one was read.
+    holds_keys: Option<bool>,
+    cannot_decrypt: bool,
+    unsaved: bool,
+}
+
 #[derive(Default)]
 struct StorageProbe {
     repository: OnceLock<Arc<dyn TrustRecordRepository>>,
@@ -215,14 +277,88 @@ impl RegistryHealth {
                 link_window: None,
                 created: Instant::now(),
             }),
-            tsp_relationships_full: RwLock::new(None),
-            given_up: AtomicU64::new(0),
-            pickup_attached: AtomicBool::new(false),
+            links: RwLock::default(),
+            tsp_relationships_full: Arc::default(),
+            given_up: Arc::default(),
+            pickup_attached: Arc::default(),
             verifier_did_key_only: RwLock::new(None),
             transports: RwLock::new(None),
+            did_document: RwLock::default(),
             reply_signer: OnceLock::new(),
             storage: StorageProbe::default(),
         }
+    }
+
+    /// Where the listener of one mediator connection reports: its own write
+    /// state, and the counts that are the registry's.
+    pub(crate) fn link(&self) -> Self {
+        Self {
+            tsp_relationships_full: self.tsp_relationships_full.clone(),
+            given_up: self.given_up.clone(),
+            pickup_attached: self.pickup_attached.clone(),
+            ..Self::new(true)
+        }
+    }
+
+    /// The mediator connections there are now.
+    pub(crate) fn set_links(&self, links: Vec<MediatorLink>) {
+        *write(&self.links) = links;
+    }
+
+    /// Whether the registry is connected at a mediator its DID document names.
+    pub(crate) fn receives_at_current(&self) -> bool {
+        read(&self.links).iter().any(|link| {
+            link.mediator.role == MediatorRole::Current
+                && link.health.write_status() == WriteStatus::Ok
+        })
+    }
+
+    /// The mediators the registry is connected at now, and those it has been
+    /// since its start.
+    pub(crate) fn connections(&self) -> (Vec<String>, Vec<String>) {
+        let links = read(&self.links);
+        let those = |which: &dyn Fn(&RegistryHealth) -> bool| {
+            let links = links.iter().filter(|link| which(&link.health));
+            links.map(|link| link.mediator.mediator.clone()).collect()
+        };
+        (
+            those(&|health| health.write_status() == WriteStatus::Ok),
+            those(&|health| read(&health.writes).last_link_ok.is_some()),
+        )
+    }
+
+    /// Whether the mediator has answered since `at`.
+    pub(crate) fn worked_since(&self, at: Instant) -> bool {
+        read(&self.writes).last_link_ok.is_some_and(|ok| ok >= at)
+    }
+
+    /// The mediators received at, for the body: only while there is more than
+    /// one, which is during a move.
+    fn mediators(&self) -> Option<serde_json::Value> {
+        let links = read(&self.links);
+        if links.len() < 2 {
+            return None;
+        }
+        let mediators = links.iter().map(|link| {
+            let (role, until) = match link.mediator.role {
+                MediatorRole::Current => ("current", None),
+                MediatorRole::Next => ("next", None),
+                MediatorRole::Leaving { until } => ("leaving", Some(until)),
+            };
+            let mut mediator = serde_json::json!({
+                "did": link.mediator.mediator,
+                "role": role,
+                "writes": link.health.write_status().as_str(),
+            });
+            if let Some(until) = until
+                .and_then(|until| affinidi_time::from_unix_seconds(until.try_into().ok()?))
+                .and_then(|until| affinidi_time::format_rfc3339_secs(until).ok())
+            {
+                mediator["until"] = until.into();
+            }
+            mediator
+        });
+        Some(mediators.collect())
     }
 
     /// Report whether `signer` can sign replies as the registry's DID document
@@ -326,6 +462,34 @@ impl RegistryHealth {
         *write(&self.transports) = Some(state);
     }
 
+    /// Record what the last read of the registry's DID document gave.
+    pub(crate) fn set_did_document(&self, state: DidDocumentState) {
+        let mut guard = write(&self.did_document);
+        guard.state = Some(state);
+        if matches!(state, DidDocumentState::Ok | DidDocumentState::Unverified) {
+            guard.read_at = Some(Instant::now());
+        }
+    }
+
+    /// The registry starts on the document last read: an hour to read it again.
+    pub(crate) fn expect_did_document(&self) {
+        write(&self.did_document).read_at = Some(Instant::now());
+    }
+
+    /// Record whether the registry holds every key its DID document lists, and
+    /// whether one it lacks is for opening messages.
+    pub(crate) fn set_did_document_keys(&self, holds_all: bool, cannot_decrypt: bool) {
+        let mut guard = write(&self.did_document);
+        guard.holds_keys = Some(holds_all);
+        guard.cannot_decrypt = cannot_decrypt;
+    }
+
+    /// Record whether the newest document, or a move to another mediator, is
+    /// missing from the file that keeps it across a restart.
+    pub(crate) fn set_did_document_unsaved(&self, unsaved: bool) {
+        write(&self.did_document).unsaved = unsaved;
+    }
+
     /// Current write-path status, as `/health` reports it.
     #[must_use]
     pub fn write_status(&self) -> WriteStatus {
@@ -336,6 +500,20 @@ impl RegistryHealth {
     /// long — or a listener that never connected — reported unavailable
     /// rather than at its last good value.
     fn effective_writes(&self) -> (WriteStatus, Option<String>) {
+        // The worst of the current mediators. One the registry leaves, or is
+        // to move to, being down costs no message sent as the document says.
+        let current = read(&self.links)
+            .iter()
+            .filter(|link| link.mediator.role == MediatorRole::Current)
+            .map(|link| link.health.effective_writes())
+            .max_by_key(|(status, _)| match status {
+                WriteStatus::Unavailable => 2,
+                WriteStatus::Ok => 0,
+                _ => 1,
+            });
+        if let Some(current) = current {
+            return current;
+        }
         let state = read(&self.writes).clone();
         if state.status == WriteStatus::Starting && state.created.elapsed() > MEDIATOR_STALE_AFTER {
             return (
@@ -457,7 +635,12 @@ impl RegistryHealth {
             );
         }
 
+        let did_document = *read(&self.did_document);
+        let did_document_fault = did_document_fault(&did_document);
+        details.extend(did_document_fault.map(str::to_string));
+
         let degraded = writes.is_degraded()
+            || did_document_fault.is_some()
             || tsp_full == Some(true)
             || storage == Some(false)
             || did_key_only == Some(true)
@@ -476,6 +659,15 @@ impl RegistryHealth {
         if let Some(transports) = transports {
             body["transports"] = transports.as_str().into();
         }
+        if let Some(mediators) = self.mediators() {
+            body["mediators"] = mediators;
+        }
+        if let Some(state) = did_document.state {
+            body["didDocument"] = state.as_str().into();
+        }
+        if let Some(holds_keys) = did_document.holds_keys {
+            body["didDocumentKeys"] = (if holds_keys { "ok" } else { "missing" }).into();
+        }
         if let Some(signed) = replies_signed {
             body["replySigning"] = (if signed { "ok" } else { "unavailable" }).into();
         }
@@ -489,6 +681,37 @@ impl RegistryHealth {
             body["detail"] = details.join("; ").into();
         }
         body
+    }
+}
+
+/// What is wrong about following the registry's DID document, the worst first.
+/// Never the versions or keys, which are in the log.
+fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
+    let stale = document
+        .read_at
+        .is_some_and(|at| at.elapsed() > DID_DOCUMENT_STALE_AFTER);
+    match document.state? {
+        DidDocumentState::Refused => Some(
+            "the published DID document is older than one read before, or of another history; \
+             the registry goes on with the last good one, see the registry's log",
+        ),
+        DidDocumentState::Deactivated => {
+            Some("the registry's DID is deactivated; see the registry's log")
+        }
+        DidDocumentState::Unreadable if stale => Some(
+            "the published DID document could not be read for over an hour; the registry goes \
+             on with the last good one, see the registry's log",
+        ),
+        _ if document.cannot_decrypt => Some(
+            "the published DID document lists a key-agreement key the registry does not hold, \
+             so it cannot open messages sealed to it; see the registry's log",
+        ),
+        _ if document.unsaved => Some(
+            "what the registry follows of its DID document could not be saved, so a restart would \
+             accept an older one or no longer receive at a mediator used before; see the \
+             registry's log",
+        ),
+        _ => None,
     }
 }
 

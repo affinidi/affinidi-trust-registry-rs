@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use tracing::{info, warn};
 
 use super::handlers::BaseHandler;
-use crate::configs::{DidcommConfig, ProfileConfig};
+use crate::configs::DidcommConfig;
 
 pub mod build_listener;
 pub(crate) mod delivery;
@@ -238,17 +238,32 @@ async fn check_did_document_availability(
     Err(DIDCommError::UnreachableDidDocument(did_document_url))
 }
 
-pub(crate) async fn start_one_did_listener(
-    profile_config: ProfileConfig,
-    config: Arc<DidcommConfig>,
-    repository: Arc<dyn TrustRecordAdminRepository>,
-    tasks: crate::trust_tasks::TaskHandler,
-    source: DidCommSource,
+/// What every listener of a registry works with.
+#[derive(Clone)]
+pub(crate) struct ListenerContext {
+    pub(crate) config: Arc<DidcommConfig>,
+    pub(crate) repository: Arc<dyn TrustRecordAdminRepository>,
+    pub(crate) tasks: crate::trust_tasks::TaskHandler,
+    pub(crate) source: DidCommSource,
+    #[cfg(feature = "tsp")]
+    pub(crate) relationships: Arc<crate::messaging::service::SharedRelationships>,
+}
+
+/// Receive at `config.mediator_did`, or on the host's connection, until
+/// `shutdown`.
+async fn start_one_did_listener(
+    context: ListenerContext,
     health: Option<Arc<crate::health::RegistryHealth>>,
     shutdown: CancellationToken,
 ) -> Result<(), DIDCommError> {
-    // The advertised-vs-served transport check runs from `TrustRegistryBuilder::build`
-    // for every transport configuration, not here.
+    let ListenerContext {
+        config,
+        repository,
+        tasks,
+        source,
+        ..
+    } = context;
+    let profile_config = config.profile_config.clone();
     let handler = BaseHandler::build_from_arc(repository, tasks.clone());
 
     // Only a connection the registry opened is the registry's to close; a
@@ -278,9 +293,11 @@ pub(crate) async fn start_one_did_listener(
             // `crate::messaging` for how the two receive paths differ.
             #[cfg(feature = "tsp")]
             if config.transport_flags.tsp {
+                let relationships = context.relationships.get().await?;
                 return crate::messaging::service::start_managed_delivery(
                     profile_config,
                     config,
+                    relationships,
                     Arc::new(handler),
                     tasks,
                     health,
@@ -378,27 +395,20 @@ async fn close_owned_connection(atm: &ATM) {
     }
 }
 
-/// starts DIDComm listener for the configured DID profile
+/// Start the DIDComm listener of the configured DID in a task of its own, so
+/// that a panic in it is a result, and wait for its end. `mediator`, when given,
+/// is received at instead of the configured one.
 pub(crate) async fn start_didcomm_listener(
-    config: DidcommConfig,
-    repository: Arc<dyn TrustRecordAdminRepository>,
-    tasks: crate::trust_tasks::TaskHandler,
-    source: DidCommSource,
+    mut context: ListenerContext,
+    mediator: Option<String>,
     health: Option<Arc<crate::health::RegistryHealth>>,
     shutdown: CancellationToken,
 ) -> Result<Result<(), DIDCommError>, JoinError> {
-    let profile_config = config.profile_config.clone();
-    let config = Arc::new(config);
-
-    let handle = tokio::spawn(start_one_did_listener(
-        profile_config,
-        config,
-        repository,
-        tasks,
-        source,
-        health,
-        shutdown,
-    ));
-
-    handle.await
+    if let Some(mediator_did) = mediator {
+        context.config = Arc::new(DidcommConfig {
+            mediator_did,
+            ..(*context.config).clone()
+        });
+    }
+    tokio::spawn(start_one_did_listener(context, health, shutdown)).await
 }

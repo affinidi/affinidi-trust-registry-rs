@@ -98,44 +98,109 @@ fn messaging_store_path(config: &DidcommConfig, alias: &str) -> std::path::PathB
     base.join(safe)
 }
 
-/// The `Managed`-source receive path of a TSP-enabled registry: open the
-/// durable messaging store, connect an ATM with a persistent relationship
-/// store, apply the mediator ACL mode, run the relationship-maintenance sweep,
-/// and receive until `shutdown`.
+/// The TSP relationships of a registry that opens its own mediator connections,
+/// shared by all of them: the peers are the same at each mediator, and only one
+/// handle can have the store open.
+///
+/// Opened by the first connection that needs it, and open until
+/// [`close`](Self::close).
+pub struct SharedRelationships {
+    config: Arc<DidcommConfig>,
+    health: Option<Arc<RegistryHealth>>,
+    opened: tokio::sync::OnceCell<OpenRelationships>,
+}
+
+struct OpenRelationships {
+    relationships: Arc<RegistryRelationshipStore>,
+    /// The maintenance sweep: one for the store, however many connections.
+    sweep: tokio::task::JoinHandle<()>,
+    stop_sweep: CancellationToken,
+    _store: MessagingStore,
+}
+
+impl SharedRelationships {
+    pub fn new(config: Arc<DidcommConfig>, health: Option<Arc<RegistryHealth>>) -> Self {
+        Self {
+            config,
+            health,
+            opened: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The store, opened if it is not yet. A failure to open it is tried again
+    /// at the next call.
+    pub async fn get(&self) -> Result<Arc<RegistryRelationshipStore>, DIDCommError> {
+        let opened = self.opened.get_or_try_init(|| self.open()).await?;
+        Ok(opened.relationships.clone())
+    }
+
+    async fn open(&self) -> Result<OpenRelationships, DIDCommError> {
+        let limits = self.config.relationship_limits;
+        let path = messaging_store_path(&self.config, &self.config.profile_config.alias);
+        let path = path.to_str().ok_or_else(|| {
+            DIDCommError::Messaging(format!("non-UTF-8 messaging store path: {path:?}"))
+        })?;
+        let store = MessagingStore::open(path).map_err(DIDCommError::Messaging)?;
+        // Bounded: any VID TSP authenticates can form a relationship. Admins'
+        // relationships are kept out of the bound, so a full store never costs
+        // an admin its relationship.
+        let relationships = FjallRelationshipKv::open(
+            store.relationships.clone(),
+            limits,
+            self.config.admin_config.admin_dids.clone(),
+            self.health.clone(),
+        )
+        .await
+        .map_err(|e| DIDCommError::Messaging(format!("open the TSP relationship store: {e}")))?;
+        let relationships = Arc::new(RegistryRelationshipStore::new(relationships));
+        let stop_sweep = CancellationToken::new();
+        let sweep = tokio::spawn({
+            let (store, stop) = (relationships.clone(), stop_sweep.clone());
+            async move {
+                tokio::select! {
+                    _ = crate::messaging::relationship_store::maintenance_loop(store, limits) => {}
+                    _ = stop.cancelled() => {}
+                }
+            }
+        });
+        Ok(OpenRelationships {
+            relationships,
+            sweep,
+            stop_sweep,
+            _store: store,
+        })
+    }
+
+    /// Stop the sweep and close the store, so that a registry rebuilt in the
+    /// same process can open it. Every connection must have stopped before.
+    pub async fn close(self) {
+        let Some(opened) = self.opened.into_inner() else {
+            return;
+        };
+        opened.stop_sweep.cancel();
+        if let Err(e) = opened.sweep.await {
+            warn!(error = %e, "the TSP relationship maintenance task did not stop cleanly");
+        }
+    }
+}
+
+/// The `Managed`-source receive path of a TSP-enabled registry: connect an ATM
+/// that keeps its TSP relationships in `relationships`, apply the mediator ACL
+/// mode, and receive from `config.mediator_did` until `shutdown`.
 ///
 /// Returns `Ok(())` after `shutdown`, and `Err` when the inbound stream ended
 /// on its own (the profile's websocket is gone), so `/health` reports why.
-/// Either way it stops the sweep, waits for running handlers, shuts the ATM
-/// down (releasing the mediator's one-socket-per-DID slot) and closes the
-/// store before returning, so a registry rebuilt in the same process can
-/// connect and open the store again.
+/// Either way it waits for running handlers and shuts the ATM down (releasing
+/// the mediator's one-socket-per-DID slot) before returning.
 pub async fn start_managed_delivery<H: MessageHandler>(
     profile_config: ProfileConfig,
     config: Arc<DidcommConfig>,
+    relationships: Arc<RegistryRelationshipStore>,
     handler: Arc<H>,
     tasks: TaskHandler,
     health: Option<Arc<RegistryHealth>>,
     shutdown: CancellationToken,
 ) -> Result<(), DIDCommError> {
-    let limits = config.relationship_limits;
-    let path = messaging_store_path(&config, &profile_config.alias);
-    let path_str = path.to_str().ok_or_else(|| {
-        DIDCommError::Messaging(format!("non-UTF-8 messaging store path: {path:?}"))
-    })?;
-    let store = MessagingStore::open(path_str).map_err(DIDCommError::Messaging)?;
-
-    // Bounded: any VID TSP authenticates can form a relationship. Admins'
-    // relationships are kept out of the bound, so a full store never costs an
-    // admin its relationship.
-    let relationships = FjallRelationshipKv::open(
-        store.relationships.clone(),
-        limits,
-        config.admin_config.admin_dids.clone(),
-        health.clone(),
-    )
-    .await
-    .map_err(|e| DIDCommError::Messaging(format!("open the TSP relationship store: {e}")))?;
-
     let messaging = build_messaging(
         profile_config.secrets,
         &profile_config.did,
@@ -156,21 +221,6 @@ pub async fn start_managed_delivery<H: MessageHandler>(
         messaging.atm.graceful_shutdown().await;
         return Err(refused);
     }
-
-    // The relationship-store maintenance sweep runs once per start — never on
-    // the connect path, which would leak one sweep per reconnect — and stops
-    // with the receive loop.
-    let stop_maintenance = CancellationToken::new();
-    let maintenance = tokio::spawn({
-        let store = messaging.relationship_store.clone();
-        let stop = stop_maintenance.clone();
-        async move {
-            tokio::select! {
-                _ = crate::messaging::relationship_store::maintenance_loop(store, limits) => {}
-                _ = stop.cancelled() => {}
-            }
-        }
-    });
 
     info!(
         "[profile = {}] TSP relationship management active; receiving through the delivery layer",
@@ -198,15 +248,8 @@ pub async fn start_managed_delivery<H: MessageHandler>(
     .run()
     .await;
 
-    // Teardown, in order: nothing may still use the store when it closes.
-    // `run` has waited for the handlers and deleted their messages directly
-    // at the mediator (the background deletion queue dies with the ATM); the
-    // sweep is stopped here; the ATM (which holds the relationship store) is
-    // shut down and every handle on it dropped before the store is.
-    stop_maintenance.cancel();
-    if let Err(e) = maintenance.await {
-        warn!(error = %e, "the TSP relationship maintenance task did not stop cleanly");
-    }
+    // `run` has waited for the handlers and deleted their messages directly at
+    // the mediator: the background deletion queue ends with the ATM.
     // Bounded, so the stop stays within the server's shutdown grace.
     let close = crate::didcomm::listener::CONNECTION_CLOSE_TIMEOUT;
     if tokio::time::timeout(close, messaging.atm.graceful_shutdown())
@@ -216,7 +259,6 @@ pub async fn start_managed_delivery<H: MessageHandler>(
         warn!("closing the mediator connection took longer than {close:?}");
     }
     drop(messaging);
-    drop(store);
     info!(
         "[profile = {}] delivery-layer receive path stopped; mediator connection closed",
         &profile_config.alias
@@ -293,8 +335,7 @@ pub struct RegistryMessaging {
     pub transport: Arc<dyn MessageTransport>,
     pub atm: Arc<ATM>,
     pub profile: Arc<ATMProfile>,
-    /// The durable relationship store — kept so the caller can spawn the
-    /// maintenance loop over it exactly once, at startup.
+    /// The durable relationship store the ATM uses.
     pub relationship_store: Arc<RegistryRelationshipStore>,
 }
 
@@ -310,7 +351,7 @@ pub async fn build_messaging(
     did: &str,
     alias: &str,
     mediator_did: &str,
-    relationships: FjallRelationshipKv,
+    relationship_store: Arc<RegistryRelationshipStore>,
 ) -> Result<RegistryMessaging, String> {
     let tdk_config = TDKConfig::builder()
         .with_load_environment(false)
@@ -327,7 +368,6 @@ pub async fn build_messaging(
     // Persist TSP relationship state so it survives a restart. Without it, a
     // restarted registry forgets every peer and — by Rev 3 §7.2.2 — silently
     // drops their traffic until each re-handshakes.
-    let relationship_store = Arc::new(RegistryRelationshipStore::new(relationships));
     let atm_config = ATMConfig::builder()
         .with_relationship_store(relationship_store.clone())
         .build()

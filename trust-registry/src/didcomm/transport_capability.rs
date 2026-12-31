@@ -51,12 +51,7 @@ use super::did_document::{
     TransportFlags,
 };
 use crate::configs::DidcommConfig;
-use crate::health::TransportState;
-
-/// How long the startup check may spend resolving the registry's own DID.
-/// It runs in the background, so this bounds only how long `/health` waits for
-/// a `transports` value.
-pub const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+use crate::health::{RegistryHealth, TransportState};
 
 /// Which transports a DID document names, or which a build can serve.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -226,51 +221,6 @@ fn local_document_advertises_rest(config: &DidcommConfig) -> bool {
         .is_some_and(|doc| advertised_in(doc).rest)
 }
 
-/// Resolve this registry's own DID and compare it with what this build
-/// serves. `None` when the document could not be resolved.
-async fn resolve_findings(config: &DidcommConfig) -> Option<Vec<Finding>> {
-    use affinidi_tdk::did_resolver::{DIDCacheClient, config::DIDCacheConfigBuilder};
-
-    let own_did = config.profile_config.did.as_str();
-    let resolved = match DIDCacheClient::new(DIDCacheConfigBuilder::default().build()).await {
-        Ok(client) => client.resolve(own_did).await,
-        Err(e) => {
-            tracing::debug!(
-                error = %e,
-                "no DID resolver available; skipping the advertised-vs-served transport check",
-            );
-            return None;
-        }
-    };
-
-    let document = match resolved {
-        Ok(r) => match serde_json::to_value(&r.doc) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::debug!(error = %e, "could not read this registry's own DID document");
-                return None;
-            }
-        },
-        Err(e) => {
-            // Unknown is not bad. Logged at debug because a resolver blip during
-            // boot is common and this check is advisory.
-            tracing::debug!(
-                did = own_did,
-                error = %e,
-                "could not resolve this registry's own DID; skipping the advertised-vs-served \
-                 transport check",
-            );
-            return None;
-        }
-    };
-
-    Some(findings_for(
-        &advertised_in(&document),
-        &served_by(config),
-        local_document_advertises_rest(config),
-    ))
-}
-
 /// The `/health` summary of `findings`.
 fn summarise(findings: &[Finding]) -> TransportState {
     if findings.iter().any(|f| f.severity == Severity::Error) {
@@ -300,83 +250,46 @@ fn report_findings(
     log_findings(&findings_for(advertised, served, rest_public_url))
 }
 
-/// How often the published document is checked again after startup, so a
-/// document that is fixed — or breaks — after boot is reflected on `/health`,
-/// and a resolver that was unreachable at boot does not leave it `unknown`
-/// (R6.2).
-pub const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-
-/// Compare the published document with what this registry serves in the
-/// background — at startup, then every [`RECHECK_INTERVAL`] — each attempt
-/// bounded by [`CHECK_TIMEOUT`], until `shutdown`. Each outcome is recorded on
-/// `health`. Findings are logged the first time and whenever the outcome
-/// changes, not on every check.
-///
-/// Runs for every transport configuration that has a DID of its own: REST-only
-/// (when the host configured a DID), host-driven and the registry's own
-/// listener alike. A standalone REST-only registry loads no DID, so there is
-/// no published document to compare and nothing is recorded.
-pub(crate) fn spawn_startup_check(
-    config: &DidcommConfig,
-    health: std::sync::Arc<crate::health::RegistryHealth>,
-    shutdown: tokio_util::sync::CancellationToken,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if config.profile_config.did.trim().is_empty() {
-        tracing::debug!(
-            "no registry DID configured; skipping the advertised-vs-served transport check"
-        );
-        return None;
-    }
-    let config = config.clone();
-    Some(tokio::spawn(async move {
-        run_checks(
-            || resolve_findings(&config),
-            &health,
-            &shutdown,
-            RECHECK_INTERVAL,
-        )
-        .await;
-    }))
+/// Compares each published document that is read with what this registry
+/// serves, and records the outcome on `/health` (R6.2). Findings are logged the
+/// first time and whenever the outcome changes, not at every read.
+pub(crate) struct AdvertisedCheck {
+    served: Transports,
+    rest_public_url: bool,
+    last: Option<TransportState>,
 }
 
-/// The loop behind [`spawn_startup_check`], over any way of producing the
-/// findings.
-async fn run_checks<F, Fut>(
-    mut check: F,
-    health: &crate::health::RegistryHealth,
-    shutdown: &tokio_util::sync::CancellationToken,
-    interval: std::time::Duration,
-) where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<Vec<Finding>>>,
-{
-    let mut last: Option<TransportState> = None;
-    loop {
-        let findings = tokio::select! {
-            _ = shutdown.cancelled() => return,
-            result = tokio::time::timeout(CHECK_TIMEOUT, check()) => {
-                result.unwrap_or_else(|_| {
-                    tracing::debug!(
-                        "resolving this registry's own DID took longer than {CHECK_TIMEOUT:?}; \
-                         the advertised-vs-served transport check is inconclusive"
-                    );
-                    None
-                })
+impl AdvertisedCheck {
+    pub(crate) fn new(config: &DidcommConfig) -> Self {
+        Self {
+            served: served_by(config),
+            rest_public_url: local_document_advertises_rest(config),
+            last: None,
+        }
+    }
+
+    /// What this registry serves.
+    pub(crate) fn served(&self) -> &Transports {
+        &self.served
+    }
+
+    /// `document` was read; `None` when it could not be, which says nothing
+    /// new about one read before.
+    pub(crate) fn check(&mut self, document: Option<&Value>, health: &RegistryHealth) {
+        let state = match document {
+            Some(document) => {
+                let findings =
+                    findings_for(&advertised_in(document), &self.served, self.rest_public_url);
+                if self.last == Some(summarise(&findings)) {
+                    summarise(&findings)
+                } else {
+                    log_findings(&findings)
+                }
             }
-        };
-        let state = match &findings {
-            Some(findings) if last.is_none_or(|l| l != summarise(findings)) => {
-                log_findings(findings)
-            }
-            Some(findings) => summarise(findings),
-            None => TransportState::Unknown,
+            None => self.last.unwrap_or(TransportState::Unknown),
         };
         health.set_transports(state);
-        last = Some(state);
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(interval) => {}
-        }
+        self.last = Some(state);
     }
 }
 
@@ -579,58 +492,24 @@ mod tests {
         assert!(served_by(&config).didcomm);
     }
 
-    /// With no DID of its own (a standalone REST-only registry), there is no
-    /// published document to check and nothing is spawned.
-    #[tokio::test]
-    async fn no_did_means_no_check() {
-        let health = std::sync::Arc::new(crate::health::RegistryHealth::new(false));
-        let handle = spawn_startup_check(
-            &DidcommConfig::disabled(),
-            health.clone(),
-            tokio_util::sync::CancellationToken::new(),
-        );
-        assert!(handle.is_none());
-        assert!(health.to_json().get("transports").is_none());
-    }
-
-    /// The check is repeated, so a document that breaks after boot — or a
-    /// resolver that was unreachable at boot — is reflected, rather than the
-    /// first outcome latching (R6.2).
-    #[tokio::test(start_paused = true)]
-    async fn the_check_is_repeated_and_never_latches() {
-        let health = crate::health::RegistryHealth::new(false);
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let mismatch = vec![Finding {
-            severity: Severity::Error,
-            message: "advertised but not served".to_string(),
-        }];
-        let interval = std::time::Duration::from_secs(60);
-
-        let run = run_checks(
-            || {
-                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let outcome = match n {
-                    0 => None,
-                    1 => Some(Vec::new()),
-                    _ => Some(mismatch.clone()),
-                };
-                async move { outcome }
-            },
-            &health,
-            &shutdown,
-            interval,
-        );
-        let observe = async {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            assert_eq!(health.to_json()["transports"], "unknown");
-            tokio::time::sleep(interval).await;
-            assert_eq!(health.to_json()["transports"], "ok");
-            tokio::time::sleep(interval).await;
-            assert_eq!(health.to_json()["transports"], "mismatch");
-            shutdown.cancel();
-        };
-        tokio::join!(run, observe);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    /// The check is repeated, so a document that breaks after boot, or a host
+    /// that was unreachable at boot, is reflected, rather than the first
+    /// outcome latching (R6.2). A read that fails says nothing of the document
+    /// read before.
+    #[test]
+    fn the_check_follows_every_document_read() {
+        let health = RegistryHealth::new(false);
+        let mut check = AdvertisedCheck::new(&DidcommConfig::disabled());
+        let advertises = |kind: &str| doc_with(json!([{ "id": "#s", "type": kind }]));
+        for (document, expected) in [
+            (None, "unknown"),
+            (Some(advertises("TRQPRest")), "ok"),
+            (Some(advertises("DIDCommMessaging")), "mismatch"),
+            (None, "mismatch"),
+            (Some(advertises("TRQPRest")), "ok"),
+        ] {
+            check.check(document.as_ref(), &health);
+            assert_eq!(health.to_json()["transports"], expected);
+        }
     }
 }

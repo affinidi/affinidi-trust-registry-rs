@@ -1406,6 +1406,9 @@ mod tests {
                 Ok(())
             }
         }
+        // With one subscriber, tracing asks the thread that first reaches a log
+        // line whether to keep it, and another test's thread says no for all.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let (classical, ml_dsa) = (ed25519(DID, "a", 1), ml_dsa_65(DID, "b", 2));
         for (minimum, acts_on) in [
             (CryptoPosture::Classical, "classical"),

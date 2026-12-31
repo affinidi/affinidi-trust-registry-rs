@@ -79,7 +79,9 @@ serde_dynamo = { workspace = true, optional = true }
 # embedded registry takes its config from the host.
 dotenvy = { workspace = true, optional = true }
 
-didwebvh-rs = { version = "0.11", optional = true }
+# Reads the registry's own did:webvh document with the version its log proves;
+# also `setup-trust-registry`. Already in every build through affinidi-tdk.
+didwebvh-rs = "0.11"
 trust-tasks-tsp = { workspace = true, optional = true }
 # Direct optional dep solely to enable the SDK's `tsp` feature (atm.tsp()) on the
 # shared affinidi-messaging-sdk instance; affinidi-tdk/tsp only pulls affinidi-tsp.
@@ -200,7 +202,7 @@ default = [
 jemalloc = ["dep:tikv-jemallocator"]
 # The `setup-trust-registry` binary. `secrets-config`
 # because the setup wizard writes the profile bundle through the secret store.
-dev-tools = ["didwebvh-rs", "dep:clap", "dep:crossterm", "secrets-config"]
+dev-tools = ["dep:clap", "dep:crossterm", "secrets-config"]
 # Trust Spanning Protocol transport binding. Off by default (affinidi-tsp is a
 # moving 0.x dependency); pulls trust-tasks-tsp and enables affinidi-tdk's tsp
 # feature (affinidi-tsp + the SDK TspOps accessor).
