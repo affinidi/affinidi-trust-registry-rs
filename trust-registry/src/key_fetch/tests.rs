@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use serde_json::{Value, json};
@@ -8,8 +8,11 @@ use tokio::time::sleep;
 use super::*;
 use crate::held_keys::HeldKey;
 use crate::held_keys::KeyState::{self, Active, Retiring, Staged};
+use crate::key_change::tests::{CONTEXT, HOLDER, vta_did};
 use crate::own_did::Followed;
 use crate::own_did::read::DocumentVersion;
+
+mod notices;
 
 const DID: &str = "did:webvh:QmA:registry.example";
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -132,6 +135,11 @@ struct Vta {
     answer: Box<dyn Fn() -> Result<ContextSecretsRelease, FetchError> + Send + Sync>,
     by: Mutex<ReleasedBy>,
     context_did: Mutex<Result<Option<String>, FetchError>>,
+    /// Where it sends its notices.
+    heard: Mutex<Option<mpsc::Sender<Value>>>,
+    /// The answers it got, and what it says to the next.
+    answers: Mutex<Vec<Value>>,
+    says: Mutex<Result<Answered, String>>,
 }
 
 #[async_trait]
@@ -144,6 +152,21 @@ impl KeySource for Vta {
         self.context_did.lock().unwrap().clone()
     }
 
+    fn holder(&self) -> String {
+        HOLDER.to_string()
+    }
+
+    async fn listen(&self, heard: mpsc::Sender<Value>) -> Result<Listened, String> {
+        *self.heard.lock().unwrap() = Some(heard.clone());
+        heard.closed().await;
+        Ok(Listened::GaveWay)
+    }
+
+    async fn answer(&self, payload: Value) -> Result<Answered, String> {
+        self.answers.lock().unwrap().push(payload);
+        self.says.lock().unwrap().clone()
+    }
+
     async fn fetch(&self, did: &str) -> Result<ContextSecretsRelease, FetchError> {
         assert_eq!(did, DID);
         self.asked.lock().unwrap().push(Instant::now());
@@ -153,16 +176,27 @@ impl KeySource for Vta {
 
 fn by() -> ReleasedBy {
     ReleasedBy {
-        vta: "did:web:vta.example".to_string(),
-        context: "registry".to_string(),
+        vta: vta_did(),
+        context: CONTEXT.to_string(),
     }
 }
 
 /// Keeps what is saved as the cache writes it.
-#[derive(Default)]
 struct Store {
     saved: Mutex<Vec<String>>,
     full: AtomicBool,
+    /// How many more times it can be written.
+    room: AtomicUsize,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            saved: Mutex::default(),
+            full: AtomicBool::new(false),
+            room: AtomicUsize::new(usize::MAX),
+        }
+    }
 }
 
 #[async_trait]
@@ -171,12 +205,23 @@ impl KeyStore for Store {
         if self.full.load(Ordering::SeqCst) {
             return Err("no space".to_string());
         }
+        let room = self.room.load(Ordering::SeqCst);
+        if room == 0 {
+            return Err("no space".to_string());
+        }
+        if room < usize::MAX {
+            self.room.store(room - 1, Ordering::SeqCst);
+        }
         self.saved.lock().unwrap().push(keys.to_json().unwrap());
         Ok(())
     }
 }
 
 impl Store {
+    fn full_after(&self, times: usize) {
+        self.room.store(times, Ordering::SeqCst);
+    }
+
     fn last(&self) -> KeptKeys {
         KeptKeys::from_json(self.saved.lock().unwrap().last().expect("saved")).unwrap()
     }
@@ -217,6 +262,9 @@ impl Registry {
                 answer: Box::new(answer),
                 by: Mutex::new(by()),
                 context_did: Mutex::new(Ok(Some("not asked for".to_string()))),
+                heard: Mutex::default(),
+                answers: Mutex::default(),
+                says: Mutex::new(Ok(Answered::Recorded)),
             }),
             health: Arc::new(RegistryHealth::new(true)),
             signer: ReplySigner::from_profile(DID, active).unwrap(),

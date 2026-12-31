@@ -852,6 +852,7 @@ impl TrustRegistryBuilder {
                 vta_keys.now(),
                 vta_keys.fresh(),
             )
+            .hearing(verifier.clone())
             .spawn(shutdown.clone());
         }
 

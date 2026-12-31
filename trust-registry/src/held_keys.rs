@@ -433,7 +433,9 @@ impl HeldKeys {
     ///
     /// When none is left in use, the registry closes the mediator connections it opened
     /// itself, until one is.
-    pub async fn give_up(&self, gone: impl Fn(&HeldKey) -> bool) {
+    ///
+    /// Returns whether every open connection has let go of them.
+    pub async fn give_up(&self, gone: impl Fn(&HeldKey) -> bool) -> bool {
         let mut resolver = self.resolver.clone().lock_owned().await;
         let before = self.current();
         let after: Arc<[HeldKey]> = before.iter().filter(|key| !gone(key)).cloned().collect();
@@ -450,11 +452,14 @@ impl HeldKeys {
             {
                 error!("the keys given up could not be taken from the mediator connections: {e}");
                 *resolver = None;
+                return false;
             }
+            true
         });
-        if let Err(e) = removing.await {
+        removing.await.unwrap_or_else(|e| {
             error!("taking the keys given up from the mediator connections failed: {e}");
-        }
+            false
+        })
     }
 }
 

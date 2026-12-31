@@ -60,6 +60,8 @@ pub mod health;
 pub mod held_keys;
 pub mod http;
 #[cfg(feature = "vta")]
+mod key_change;
+#[cfg(feature = "vta")]
 mod key_fetch;
 pub mod mediator_acl;
 pub mod own_did;

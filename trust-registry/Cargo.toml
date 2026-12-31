@@ -272,6 +272,8 @@ vta = [
     "secrets-config",
     "dep:clap",
     "dep:toml",
+    # Holds the VTA's notices to their schema.
+    "trust-tasks-rs/validate",
 ]
 secrets-aws = ["secrets", "vti-secrets/aws-secrets"]
 secrets-gcp = ["secrets", "vti-secrets/gcp-secrets"]

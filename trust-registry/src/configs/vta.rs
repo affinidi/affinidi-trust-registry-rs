@@ -51,11 +51,8 @@
 //! a `--features vta` build has no keyring; without either, startup warns that
 //! there is no offline cache.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use tokio::sync::OwnedMutexGuard;
 use tracing::{error, info, warn};
 use vta_sdk::client::{ContextSecretsRelease, SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
@@ -64,25 +61,13 @@ use vta_sdk::protocol::matching::Protocol;
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
 
 mod kept;
+mod listen;
 mod release;
 mod rotation;
 
 pub(crate) use kept::{KeptKey, KeptKeys, ReleasedBy};
 pub use release::VtaKeys;
 pub use rotation::{RotateError, rotate_did};
-
-/// Wait for the turn to connect to a VTA with the credential of `did`, and keep it
-/// as long as the result is kept. The mediator allows one connection for each DID:
-/// a second would push out the first.
-async fn turn_to_connect(did: &str) -> OwnedMutexGuard<()> {
-    static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        LazyLock::new(Mutex::default);
-    let turn = {
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        turns.entry(did.to_string()).or_default().clone()
-    };
-    turn.lock_owned().await
-}
 
 use super::ProfileConfig;
 use super::loaders::{environment::non_empty_env, load_setting};

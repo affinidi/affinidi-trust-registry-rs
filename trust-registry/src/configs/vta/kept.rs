@@ -16,6 +16,7 @@ use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 
 use crate::held_keys::{HeldKey, KeyState, Listed};
+use crate::key_change::Change;
 
 /// A key and its state at the VTA.
 #[derive(Clone, Debug)]
@@ -141,6 +142,8 @@ pub(crate) struct KeptKeys {
     incomplete: Option<ReleasedBy>,
     keys: Vec<KeptKey>,
     given_up: Vec<GivenUp>,
+    /// The change of the VTA's last notice.
+    change: Option<Change>,
 }
 
 /// The part of the file beside the [`DidSecretsBundle`].
@@ -153,6 +156,8 @@ struct Held {
     incomplete: Option<ReleasedBy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     given_up: Vec<GivenUp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<Change>,
     keys: Vec<Waiting>,
 }
 
@@ -187,6 +192,7 @@ impl KeptKeys {
             incomplete: None,
             keys: Vec::new(),
             given_up: Vec::new(),
+            change: None,
         }
     }
 
@@ -204,6 +210,7 @@ impl KeptKeys {
             incomplete: None,
             keys: keys.collect::<Result<_, _>>()?,
             given_up: Vec::new(),
+            change: None,
         })
     }
 
@@ -215,6 +222,7 @@ impl KeptKeys {
             kept.version = held.bundle_version;
             kept.incomplete = held.incomplete;
             kept.given_up = held.given_up;
+            kept.change = held.change;
             for key in held.keys {
                 let state = match key.hold_until {
                     Some(until) => ReleasedKeyState::Retiring {
@@ -248,6 +256,7 @@ impl KeptKeys {
                 bundle_version: self.version,
                 incomplete: self.incomplete.clone(),
                 given_up: self.given_up.clone(),
+                change: self.change.clone(),
                 keys: waiting
                     .iter()
                     .map(|key| Waiting {
@@ -302,6 +311,15 @@ impl KeptKeys {
         let mut after = self.without(revoked);
         for key in self.keys.iter().filter(|key| revoked(key)) {
             after.give_up(key.held.public(), Why::Revoked);
+        }
+        after
+    }
+
+    /// These without the keys `gone` names, which the VTA has revoked one by one.
+    pub(crate) fn revoked_by_the_vta(&self, gone: impl Fn(&KeptKey) -> bool) -> Self {
+        let mut after = self.without(&gone);
+        for key in self.keys.iter().filter(|key| gone(key)) {
+            after.give_up(key.held.public(), Why::WithdrawnForGood);
         }
         after
     }
@@ -374,6 +392,7 @@ impl KeptKeys {
     pub(crate) fn knowing(mut self, before: &Self, document: Option<&dyn Listed>) -> Self {
         let mut keys = std::mem::take(&mut self.keys);
         self.given_up = before.given_up.clone();
+        self.change = before.change.clone();
         self.admit(&mut keys, document);
         self.keys = keys;
         self.forget_returned();
@@ -455,6 +474,9 @@ impl KeptKeys {
         let mut before_it = self.clone();
         let mut released = loaded(release)?;
         before_it.admit(&mut released, document);
+        for key in &mut released {
+            self.hold_as_long_as_said(key);
+        }
         let taken = released.clone();
         // One whose date has passed is not taken again, though the VTA still has it.
         released.retain(|key| {
@@ -473,6 +495,7 @@ impl KeptKeys {
             .clone()
             .filter(|key| key.is_active() || withdraws(key))
             .filter(|key| document.is_none_or(|d| d.lists_for_any_use(key.held.secret())))
+            .filter(|key| !self.is_replaced(key, &released, document))
             .cloned()
             .collect();
         if !missing.is_empty() {
@@ -494,6 +517,7 @@ impl KeptKeys {
             incomplete: None,
             keys,
             given_up: before_it.given_up,
+            change: before_it.change,
         };
         kept.forget_returned();
         Ok(After {
@@ -502,6 +526,53 @@ impl KeptKeys {
             missing,
             destroyed,
         })
+    }
+
+    /// Whether the VTA's notice says that a key of the release takes the place of the
+    /// signing key `old`, which the document may go on listing for a while.
+    fn is_replaced(
+        &self,
+        old: &KeptKey,
+        released: &[KeptKey],
+        document: Option<&dyn Listed>,
+    ) -> bool {
+        let (Some(change), Some(document)) = (&self.change, document) else {
+            return false;
+        };
+        released.iter().any(|new| {
+            new.is_active()
+                && document.lists(new.held.secret())
+                && change.replaces(&old.held, &new.held)
+        })
+    }
+
+    /// A retiring key is held until the latest date it was given: by this release, one
+    /// before it, or the notice.
+    fn hold_as_long_as_said(&self, key: &mut KeptKey) {
+        let ReleasedKeyState::Retiring { hold_until } = key.state else {
+            return;
+        };
+        let held = self.keys.iter().find(|held| held.same_key(key));
+        let change = self.change.as_ref().filter(|c| c.takes_away(&key.held));
+        let noticed = change.and_then(Change::hold_until);
+        let latest = held
+            .and_then(KeptKey::hold_until)
+            .into_iter()
+            .chain(noticed.map(|until| UNIX_EPOCH + Duration::from_secs(until)))
+            .fold(hold_until, SystemTime::max);
+        key.state = ReleasedKeyState::Retiring { hold_until: latest };
+    }
+
+    pub(crate) fn change(&self) -> Option<&Change> {
+        self.change.as_ref()
+    }
+
+    /// These, following `change`.
+    pub(crate) fn following(&self, change: Change) -> Self {
+        Self {
+            change: Some(change),
+            ..self.clone()
+        }
     }
 
     /// What to keep after an incomplete release by `by`, of the keys `released`,
