@@ -172,6 +172,14 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **`/health` says when the CSV file does not load** (#366). While an edit does not
+  parse, or the file is empty or gone, the registry answers from the last good
+  contents, which may still hold a record the operator removed; only the log said so.
+  `storage` is now `stale` and `status` `degraded` until the file loads. `/health` still
+  answers `200` and `/readyz` stays ready. A host's own store can report the same with
+  the new `TrustRecordRepository::is_stale`, which is `false` by default.
+- **A registry without a DID no longer warns at startup that it has no signing key**
+  (#366). It signs no replies by design, and the warning named an empty DID.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`

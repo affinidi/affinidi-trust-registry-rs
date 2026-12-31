@@ -397,7 +397,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | Field | Values | Meaning |
 |---|---|---|
 | `writes` | `ok`, `starting`, `unavailable`, `disabled`, `unknown` | The DIDComm write path. `starting` until the listener has completed a round trip with the mediator (`unavailable` if it has not within five minutes of start); `ok` while those round trips (one every 30 seconds) succeed; `unavailable` after two failures in a row, when none has succeeded for five minutes, or when the listener stopped (degraded); `disabled` with `ENABLE_DIDCOMM=false`; with TSP enabled, the delivery-layer connection's state instead (`ok` while connected, `unavailable` while it reconnects); `unknown` when this process cannot observe it (a host-driven embedding). A host that reports its own state with `RegistryHealth::mark_writes_ok` must also report failures: that value has no heartbeat behind it. |
-| `storage` | `ok`, `unavailable` | A lookup against the record store, made at most every five seconds when `/health` is asked. `unavailable` is degraded. |
+| `storage` | `ok`, `stale`, `unavailable` | A lookup against the record store, made at most every five seconds when `/health` is asked. `unavailable` is degraded. `stale` (degraded, `csv` backend only): the file could not be loaded when it was last read, so queries are answered from the last good contents, which may still hold a record you removed. The log says what is wrong with the file. It clears once the file loads. |
 | `verifier` | `ok`, `didKeyOnly` | `didKeyOnly` (degraded) while the DID resolver cannot be built: only `did:key` write proofs can be checked, other writes are answered `unavailable` (retryable), and the resolver is rebuilt in the background. |
 | `transports` | `ok`, `mismatch`, `unknown` | Whether the DID document peers resolve advertises a transport this registry does not serve (`mismatch`, degraded). Checked each time the document is read, at startup and every five minutes. `unknown` when none could be read yet; absent when the registry has no DID. |
 | `didDocument` | `ok`, `unverified`, `unreadable`, `refused`, `deactivated` | The last read of the registry's own published DID document. `unverified`: read, but its DID method (`did:web`, say) proves no version, so only the posture and the choice of signing key follow it, and the transports it advertises are checked. `unreadable`: the registry goes on with the last good one; degraded when that lasts over an hour. `refused` (degraded): the published document is older than one read before, or of another history, and the registry goes on with the last good one; the log gives the versions. `deactivated` (degraded): the DID is, for a `did:webvh`; a deactivated `did:scid` is `unreadable`. Absent when the registry has no DID, and until the first read. |
@@ -414,7 +414,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `/livez` | `200 {"status":"ok"}` while the process serves HTTP; checks nothing else | `livenessProbe` |
 | `/readyz` | `200 {"status":"ready","storage":"ok"}`; `503 {"status":"notReady","storage":"unavailable"}` while the record store does not answer | `readinessProbe` |
 
-Readiness counts only the record store, the same probe `storage` reports (at most every five seconds, bounded at three), because reads need nothing else. The write path, the verifier and the advertised transports leave it ready, for the reason `/health` stays `200`: draining the registry for a mediator outage would take the read path down with the write path. Give the readiness probe a `timeoutSeconds` above the three-second store bound:
+Readiness counts only the record store, the same probe `storage` reports (at most every five seconds, bounded at three), because reads need nothing else. A `stale` file leaves it ready, since reads are still answered. The write path, the verifier and the advertised transports leave it ready, for the reason `/health` stays `200`: draining the registry for a mediator outage would take the read path down with the write path. Give the readiness probe a `timeoutSeconds` above the three-second store bound:
 
 ```yaml
 livenessProbe:
@@ -1524,8 +1524,8 @@ memory and rewrites `FILE_STORAGE_PATH` on every create, update or delete:
   or wrote. An operator's edit is loaded, not overwritten. An edit that does
   not parse (including a context cell that is not base64 of JSON) is neither
   loaded nor overwritten: writes fail until it is fixed, and queries keep
-  answering from the last good contents. An emptied file is treated the same
-  way.
+  answering from the last good contents, with `/health` `degraded` and its
+  `storage` `stale`. An emptied file is treated the same way.
 - Rows are written sorted by storage key, always with the header row.
 
 The file has one writer: do not point two registry processes at the same file.

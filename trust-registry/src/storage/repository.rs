@@ -325,6 +325,15 @@ pub trait TrustRecordRepository: Send + Sync {
         &self,
         query: TrustRecordQuery,
     ) -> Result<Option<TrustRecord>, RepositoryError>;
+
+    /// Whether lookups are answered from contents that may be out of date,
+    /// because the store could not load its newest ones. `/health` reports it
+    /// as `stale`, and asks on every request, so it must be cheap.
+    ///
+    /// `false` by default: for a store that reads its records on each lookup.
+    fn is_stale(&self) -> bool {
+        false
+    }
 }
 
 /// Write operations for trust record administration
