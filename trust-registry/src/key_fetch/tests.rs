@@ -814,9 +814,11 @@ async fn a_key_that_does_not_sign_never_becomes_active_by_its_absence() {
             let mut listed = all.clone();
             listed.push(waits.clone());
             let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
-            fetch
-                .take_up(release(3, &all, &[(waits.clone(), date)]))
-                .await;
+            // Held before: a signing key that retires is not taken otherwise.
+            for date in [None, date] {
+                let waiting = [(waits.clone(), date)];
+                fetch.take_up(release(3, &all, &waiting)).await;
+            }
             registry.lists(2, &listed);
             let held = registry.states();
 

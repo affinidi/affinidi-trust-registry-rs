@@ -376,7 +376,7 @@ async fn a_retired_signing_key_stays_gone_in_the_next_change() {
     registry.publishes(3, &now);
     let hold = in_an_hour();
     let retiring = (old.clone(), Some(hold));
-    *vta.lock().unwrap() = Ok(release(5, &now, &[retiring.clone()]));
+    *vta.lock().unwrap() = Ok(release(5, &now, std::slice::from_ref(&retiring)));
     registry.is_told(retire(&new, &old, hold)).await;
     assert_eq!(registry.answers(), ["loaded", "switched", "retired"]);
 
