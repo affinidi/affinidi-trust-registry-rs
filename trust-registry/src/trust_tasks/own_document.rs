@@ -11,10 +11,14 @@
 
 use affinidi_tdk::did_common::Document;
 use affinidi_tdk::did_common::verification_method::{VerificationMethod, VerificationRelationship};
+#[cfg(feature = "vta")]
+use affinidi_tdk::secrets_resolver::secrets::KeyType;
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 
 use affinidi_did_common::scid::strip_scid_src;
 
+#[cfg(feature = "vta")]
+use crate::held_keys::HeldKey;
 pub use crate::own_did::REFRESH_INTERVAL;
 
 /// One verification method the document lists.
@@ -176,6 +180,18 @@ impl ListedKeys {
             *revoked = false;
         }
         self
+    }
+
+    /// The key among `held` that the registry sends with: the first X25519 key the
+    /// document lists for key agreement.
+    #[cfg(feature = "vta")]
+    pub(crate) fn sends_with<'a>(&self, held: &'a [HeldKey]) -> Option<&'a HeldKey> {
+        self.decrypts.iter().find_map(|method| {
+            let mut held = held
+                .iter()
+                .filter(|key| key.secret().get_key_type() == KeyType::X25519);
+            held.find(|key| method.is_exactly(key.secret()))
+        })
     }
 
     /// Whether `key`, which the VTA released, is the one the document lists by its id;

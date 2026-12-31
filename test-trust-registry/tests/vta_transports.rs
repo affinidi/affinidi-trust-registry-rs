@@ -24,6 +24,9 @@ use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 use trust_tasks_rs::{ErrorPayload, RejectReason, TrustTask};
 use vta_sdk::trust_tasks::{TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0};
 
+const ADOPTED: &str = "https://trusttasks.org/spec/vta/contexts/secrets/adopted/0.2";
+const CHANGED: &str = "https://trusttasks.org/spec/vta/contexts/secrets/changed/0.2";
+
 /// The DID whose keys the stand-in holds.
 const REGISTRY: &str = "did:webvh:QmRegistry:example.com";
 
@@ -58,7 +61,18 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
     } else if sealed && task.contains("/trust-task-discovery/") {
         serde_json::to_value(request.respond_with(
             id,
-            json!({ "supportedTypes": [TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0] }),
+            json!({ "supportedTypes": [
+                TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0, ADOPTED,
+            ] }),
+        ))
+    } else if task == ADOPTED {
+        serde_json::to_value(request.respond_with(
+            id,
+            json!({
+                "changeId": request.payload["changeId"],
+                "phase": request.payload["phase"],
+                "recordedAt": "2026-01-01T00:00:00Z",
+            }),
         ))
     } else if sealed && task == TASK_CONTEXTS_SECRETS_2_0 {
         serde_json::to_value(request.respond_with(id, sealed_keys(vta, request).await))
@@ -127,18 +141,23 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
     if withdrawn && task == TASK_CONTEXTS_SECRETS_2_0 {
         reply["payload"]["code"] = json!("vta/contexts/secrets:failedPrecondition");
     }
+    signed(vta, &reply).await
+}
+
+/// `document`, signed by the VTA.
+async fn signed(vta: &TestUser, document: &Value) -> Value {
     let key = vta
         .secrets
         .iter()
         .find(|secret| secret.id.ends_with("#key-1"))
         .expect("the VTA has a verification key");
     sign_trust_task(
-        &reply,
+        document,
         key,
         SignOptions::new().with_proof_purpose("assertionMethod"),
     )
     .await
-    .expect("sign the reply")
+    .expect("sign it")
 }
 
 /// The registry's keys, one of them staged, sealed as `vta/contexts/secrets/2.0`
@@ -196,6 +215,10 @@ struct Behaviour {
     denied: AtomicBool,
     /// The DID it says the context has, when asked for that.
     context_did: std::sync::Mutex<Option<String>>,
+    /// The DID it tells that its keys change, until that one answers.
+    tells: std::sync::Mutex<Option<String>>,
+    /// The answers.
+    adopted: std::sync::Mutex<Vec<Value>>,
     refusal: Option<&'static str>,
     /// It rotates, fails afterwards, and says so.
     fails_after_rotating: bool,
@@ -223,6 +246,10 @@ impl Behaviour {
         if !task.contains("/ping/") {
             self.over_tsp.lock().unwrap().push((task.clone(), _tsp));
         }
+        if task == ADOPTED {
+            *self.tells.lock().unwrap() = None;
+            self.adopted.lock().unwrap().push(request.payload.clone());
+        }
         if task.contains("/rotate-keys/") {
             self.rotations.fetch_add(1, SeqCst);
             match self.answers_after_ms.load(SeqCst) {
@@ -246,7 +273,17 @@ async fn serve(env: Arc<TestEnvironment>, vta: TestUser, behaviour: Arc<Behaviou
     #[cfg(feature = "tsp")]
     let mut frames = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
+    let mut told = tokio::time::Instant::now();
     loop {
+        // Again and again: another connection of the registry has what waits for it
+        // deleted.
+        let to = behaviour.tells.lock().unwrap().clone();
+        if let Some(to) = to
+            && told.elapsed() > Duration::from_secs(2)
+        {
+            tell(&env, &vta, &behaviour, &to).await;
+            told = tokio::time::Instant::now();
+        }
         let fetched = env
             .atm
             .fetch_messages(&vta.profile, &everything)
@@ -307,6 +344,66 @@ async fn serve(env: Arc<TestEnvironment>, vta: TestUser, behaviour: Arc<Behaviou
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// Tell `to` that a key was added, over the transport it used last.
+async fn tell(env: &TestEnvironment, vta: &TestUser, _behaviour: &Behaviour, to: &str) {
+    let now = std::time::SystemTime::now();
+    let written = |at| affinidi_time::format_rfc3339_secs(at).unwrap();
+    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let new = format!("{REGISTRY}#key-1");
+    let notice = json!({
+        "id": id,
+        "type": CHANGED,
+        "issuer": vta.did,
+        "recipient": to,
+        "issuedAt": written(now),
+        "payload": {
+            "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+            "did": REGISTRY,
+            "contextId": "trust-registry",
+            "phase": "deliver",
+            "add": [new],
+            "challenges": [{ "keyId": new, "nonce": vta_sdk::sealed_transfer::possession::fresh_nonce() }],
+            "adoptBefore": written(now + Duration::from_secs(3600)),
+        },
+    });
+    let notice = signed(vta, &notice).await;
+    #[cfg(feature = "tsp")]
+    if _behaviour
+        .over_tsp
+        .lock()
+        .unwrap()
+        .last()
+        .is_some_and(|(_, tsp)| *tsp)
+    {
+        let notice = trust_tasks_tsp::Envelope::from_document(notice).to_bytes();
+        let sent = env.atm.tsp().send(&vta.profile, to, &notice).await;
+        sent.expect("send the notice");
+        return;
+    }
+    let message = Message::new(ENVELOPE_TYPE, notice)
+        .from(vta.did.clone())
+        .to(vec![to.to_string()]);
+    let message = message.thid(id);
+    let packed = env
+        .atm
+        .pack_encrypted(&message, to, Some(&vta.did), None)
+        .await;
+    let (packed, _) = packed.expect("pack the notice");
+    let mediator = env.mediator.did();
+    let sent = env.atm.forward_and_send_message(
+        &vta.profile,
+        false,
+        &packed,
+        None,
+        mediator,
+        to,
+        None,
+        None,
+        false,
+    );
+    sent.await.expect("send the notice");
 }
 
 /// Take one TSP frame as a VTA does: accept the relationship a caller invites it
@@ -822,4 +919,112 @@ async fn an_old_vta_that_refused_once_is_asked_again() {
     s.behaviour.sealed.store(false, SeqCst);
     assert_eq!(start().await, (3, 2));
     s.end().await;
+}
+
+/// The host of the registry's document.
+struct Host(Value);
+
+#[async_trait::async_trait]
+impl trust_registry::own_did::read::DocumentSource for Host {
+    async fn read(
+        &self,
+        _did: &str,
+        _newest: Option<&trust_registry::own_did::read::DocumentVersion>,
+    ) -> Result<
+        trust_registry::own_did::read::PublishedDocument,
+        trust_registry::own_did::read::ReadError,
+    > {
+        use trust_registry::own_did::read::{DocumentVersion, PublishedDocument};
+        Ok(PublishedDocument {
+            document: self.0.clone(),
+            version: Some(DocumentVersion {
+                number: 1,
+                id: "1-test".to_string(),
+            }),
+        })
+    }
+}
+
+/// A running registry hears from its VTA that a key was added, fetches it, and proves
+/// that it holds it.
+async fn a_notice_is_answered(env: TestEnvironment, user: TestUser, seed: u8, transports: &str) {
+    use trust_registry::configs::{
+        DidcommConfig, ServerConfig, TrustRegistryConfig, secret_store, storage::StorageConfig, vta,
+    };
+    use trust_registry::storage::adapters::local_storage::LocalStorage;
+
+    let behaviour = Behaviour::default();
+    behaviour.sealed.store(true, SeqCst);
+    let s = setup_with(env, user, seed, transports, behaviour).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = secret_store::secrets_config_from_env().expect("none configured");
+    store.allow_plaintext = true;
+    let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
+    let (profile_config, keys) = vta::startup_profile(&s.config, cache).await.expect("keys");
+    let active = Secret::generate_ed25519(None, Some(&[42; 32]));
+    let id = format!("{REGISTRY}#key-0");
+    let host = Host(json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": REGISTRY,
+        "verificationMethod": [{
+            "id": id, "type": "Multikey", "controller": REGISTRY,
+            "publicKeyMultibase": active.get_public_keymultibase().unwrap(),
+        }],
+        "authentication": [id],
+        "assertionMethod": [id],
+    }));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _registry = trust_registry::TrustRegistry::builder(TrustRegistryConfig {
+        server_config: ServerConfig {
+            own_document_state_path: Some(dir.path().join("own-document.json")),
+            ..Default::default()
+        },
+        storage_config: StorageConfig::default(),
+        didcomm_config: DidcommConfig {
+            profile_config,
+            vta: Some(Arc::new(s.config.clone())),
+            vta_keys: Some(Arc::new(keys)),
+            ..Default::default()
+        },
+    })
+    .repository(Arc::new(LocalStorage::with_records(vec![]).unwrap()))
+    .own_document_source(Arc::new(host))
+    .shutdown(shutdown.clone())
+    .build()
+    .await
+    .expect("build the registry");
+
+    *s.behaviour.tells.lock().unwrap() = Some(s.config.credential.did.clone());
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while s.behaviour.adopted.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("it answers");
+    let answer = s.behaviour.adopted.lock().unwrap()[0].clone();
+    assert_eq!(answer["phase"], "loaded");
+    assert_eq!(answer["did"], REGISTRY);
+    assert_eq!(answer["proofs"][0]["keyId"], format!("{REGISTRY}#key-1"));
+    shutdown.cancel();
+    s.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn a_notice_over_didcomm_is_answered() {
+    let env = TestEnvironment::spawn().await.expect("spawn test mediator");
+    let user = env.add_user("vta").await.expect("add the VTA");
+    a_notice_is_answered(env, user, 20, "didcomm").await;
+}
+
+#[cfg(feature = "tsp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn a_notice_over_tsp_is_answered() {
+    let env = TestEnvironment::spawn_with_direct_delivery()
+        .await
+        .expect("spawn test mediator");
+    let user = env.add_tsp_mediated_user("vta").await.expect("add the VTA");
+    a_notice_is_answered(env, user, 21, "tsp").await;
 }

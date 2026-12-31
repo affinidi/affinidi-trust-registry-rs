@@ -48,12 +48,15 @@
 //! Those are destroyed at once and never taken again, whoever gives them. The others
 //! stay, and what replaces them comes into use with a release, as in any change.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use affinidi_did_common::scid::same_reference;
-use affinidi_tdk::secrets_resolver::secrets::Secret;
+use affinidi_tdk::secrets_resolver::secrets::{KeyType, Secret};
 use async_trait::async_trait;
+use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -65,8 +68,10 @@ use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
 use crate::own_did::{Followed, OwnDocument, proves_versions};
 use crate::trust_tasks::reply::ReplySigner;
 
+pub(crate) use following::{Answered, Listened};
 pub(crate) use withdrawal::Withdrawal;
 
+mod following;
 mod withdrawal;
 
 /// The shortest time between two requests to the VTA, and the longest.
@@ -110,6 +115,16 @@ pub(crate) trait KeySource: Send + Sync {
 
     /// The DID the context has. Nothing but the VTA's own proven answer is one.
     async fn context_did(&self) -> Result<Option<String>, FetchError>;
+
+    /// The DID of the credential, to which notices are addressed.
+    fn holder(&self) -> String;
+
+    /// Give what may be a notice of changed keys to `heard`, unchecked. It ends when the
+    /// connection does, or another request needs it.
+    async fn listen(&self, heard: mpsc::Sender<Value>) -> Result<Listened, String>;
+
+    /// Answer a notice.
+    async fn answer(&self, payload: Value) -> Result<Answered, String>;
 }
 
 /// Where they are kept over a restart.
@@ -195,6 +210,10 @@ pub(crate) struct KeyFetch {
     /// The keys given up are still in the file, and when to try again.
     unsaved: Option<Instant>,
     apply_again: Duration,
+    /// Keys given up could not be taken from an open connection.
+    still_connected: bool,
+    /// The VTA's notices, when they are followed.
+    following: Option<following::Following>,
     /// When to ask though nothing is wanted: only so does a running registry hear
     /// of a withdrawal.
     regular: Instant,
@@ -230,6 +249,8 @@ impl KeyFetch {
             pending: None,
             pending_since: None,
             apply_again: APPLY_AGAIN_FIRST,
+            still_connected: false,
+            following: None,
             reported: Vec::new(),
         }
     }
@@ -241,6 +262,7 @@ impl KeyFetch {
     async fn run(mut self, shutdown: CancellationToken) {
         let mut document = self.document.subscribe();
         let mut pace = Pace::new();
+        let mut notices = self.listen(&shutdown);
         loop {
             if self.drop_revoked().await {
                 // The DID's controller did this, not whoever serves the document, and a key
@@ -267,8 +289,19 @@ impl KeyFetch {
             if let Some(again) = self.unsaved {
                 wake = wake.min(again);
             }
+            let follow = self.following.as_ref().and_then(|f| f.again);
+            if let Some(again) = follow {
+                wake = wake.min(again);
+            }
             tokio::select! {
                 _ = shutdown.cancelled() => return,
+                heard = following::next_of(&mut notices) => {
+                    match heard {
+                        Some(notice) => self.hear(notice).await,
+                        None => notices = None,
+                    }
+                    continue;
+                }
                 changed = document.changed() => match changed {
                     Ok(()) => continue,
                     Err(_) => return,
@@ -280,6 +313,8 @@ impl KeyFetch {
                 self.save_withdrawal().await;
             } else if let Some((release, _)) = self.pending.take_if(|(_, at)| *at <= now) {
                 self.take_up(release).await;
+            } else if follow.is_some_and(|again| again <= now) {
+                self.follow(&shutdown).await;
             } else if self.pending.is_none() && ((wants && next <= now) || self.regular <= now) {
                 // The regular ones do not count: no document brings them about.
                 if wants && next <= now {
@@ -418,7 +453,7 @@ impl KeyFetch {
             self.signer.withdraw();
             self.health.set_keys_refused(Some(refused));
         }
-        self.keys.give_up(after.held()).await;
+        self.still_connected |= !self.keys.give_up(after.held()).await;
         // Older than this.
         self.pending = None;
         self.pending_since = None;
@@ -513,6 +548,7 @@ impl KeyFetch {
                 // Nothing else takes it back.
                 self.health.set_keys_refused(None);
                 self.refresh = self.kept.incomplete();
+                self.note_loaded(&release);
             }
             Err(NotTaken::Refused(e)) => {
                 error!(

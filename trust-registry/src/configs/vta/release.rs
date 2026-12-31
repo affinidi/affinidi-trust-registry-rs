@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
-use tokio::sync::OwnedMutexGuard;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use vta_sdk::client::{ContextSecretsRelease, VtaClient};
 use vta_sdk::did_secrets::DidSecretsBundle;
@@ -25,26 +27,27 @@ use vta_sdk::integration::authenticate;
 use vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
 
 use super::kept::ReleasedBy;
-use super::{KeptKeys, VtaConfig, VtaSecretCache, log_transport, turn_to_connect};
-use crate::key_fetch::{FetchError, KeySource, KeyStore};
+use super::listen::Turn;
+use super::{KeptKeys, VtaConfig, VtaSecretCache, log_transport};
+use crate::key_fetch::{Answered, FetchError, KeySource, KeyStore, Listened};
 
 /// Longest to reach the VTA while the registry runs. The connect divides it among
 /// the transports.
-const CONNECT_WITHIN: Duration = Duration::from_secs(15);
+pub(super) const CONNECT_WITHIN: Duration = Duration::from_secs(15);
 /// The same at the start, which has nothing else to do.
 const CONNECT_AT_START_WITHIN: Duration = Duration::from_secs(30);
 /// Longest to wait for the connection to close, after the answer.
-const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+pub(super) const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// The registry's one connection to its VTA.
-struct Connection {
-    client: VtaClient,
-    _turn: OwnedMutexGuard<()>,
+pub(super) struct Connection {
+    pub(super) client: VtaClient,
+    _turn: Turn,
 }
 
 impl Connection {
-    async fn open(vta: &VtaConfig, within: Duration) -> Result<Self, FetchError> {
-        let turn = turn_to_connect(&vta.credential.did).await;
+    pub(super) async fn open(vta: &VtaConfig, within: Duration) -> Result<Self, FetchError> {
+        let turn = Turn::of(&vta.credential.did).await;
         let mut config = vta.service_config();
         config.auth.timeout = Some(within);
         let client = authenticate(&config).await.map_err(failed)?;
@@ -55,7 +58,7 @@ impl Connection {
         })
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         let client = self.client;
         let closing = tokio::spawn(async move { client.shutdown().await });
         if tokio::time::timeout(CLOSE_WITHIN, closing).await.is_err() {
@@ -134,6 +137,23 @@ impl KeySource for VtaConfig {
 
     async fn context_did(&self) -> Result<Option<String>, FetchError> {
         self.clone().ask_context_did().await
+    }
+
+    fn holder(&self) -> String {
+        self.credential.did.clone()
+    }
+
+    async fn listen(&self, heard: mpsc::Sender<Value>) -> Result<Listened, String> {
+        // A task of its own, which closes the connection also when this is given up.
+        let gone = CancellationToken::new();
+        let _guard = gone.clone().drop_guard();
+        let listening = tokio::spawn(self.clone().listen_until(gone, heard));
+        listening.await.unwrap_or_else(|e| Err(e.to_string()))
+    }
+
+    async fn answer(&self, payload: Value) -> Result<Answered, String> {
+        let answering = tokio::spawn(self.clone().send_answer(payload));
+        answering.await.unwrap_or_else(|e| Err(e.to_string()))
     }
 }
 

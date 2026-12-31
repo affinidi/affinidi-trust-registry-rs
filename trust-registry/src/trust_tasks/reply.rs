@@ -659,6 +659,24 @@ impl ReplySigner {
         self.withdrawn.load(Ordering::SeqCst)
     }
 
+    /// Whether some reply is signed with the key `public`, a multikey.
+    #[cfg(feature = "vta")]
+    pub(crate) fn signs_with(&self, public: &str) -> bool {
+        let is = |key: &SigningKey| {
+            let own = key.secret.get_public_multikey();
+            own.is_ok_and(|own| own == public)
+        };
+        !self.withdrawn()
+            && match &self.state().choice {
+                Choice::One {
+                    default,
+                    post_quantum,
+                } => is(default) || post_quantum.iter().any(is),
+                Choice::All(keys) => keys.iter().any(is),
+                Choice::Nothing(_) => false,
+            }
+    }
+
     /// Whether replies can be signed as the registry's posture asks. `false`
     /// while they go out unsigned.
     pub fn can_sign(&self) -> bool {
