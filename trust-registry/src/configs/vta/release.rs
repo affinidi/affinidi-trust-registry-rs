@@ -6,8 +6,10 @@
 //! `context-secrets-release` for the one context; an administrator's
 //! `key-export` serves too. Version 1.0 is asked for only at the start, and only
 //! of a VTA that does not serve 2.0 and never gave this context's keys with it:
-//! after any answer to 2.0, a refusal included, the same keys must not be asked
-//! for with less protection (2.0, producer item 2).
+//! after an answer to 2.0 the same keys must not be asked for with less protection
+//! (2.0, producer item 2). A refusal is such an answer too, except one that says
+//! nothing of 2.0: a plain `permissionDenied` while the registry runs, which a VTA
+//! without 2.0 can give before it looks at the request.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
