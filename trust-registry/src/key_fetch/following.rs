@@ -272,7 +272,7 @@ impl KeyFetch {
         // The key that takes the place of a revoked one can have its id, and be held
         // already when the notice comes late.
         let later = self.kept.change();
-        let later = later.filter(|c| c.id() == change.id() || !c.is_older_than(change));
+        let later = later.filter(|c| c.id() == change.id() || change.is_older_than(c));
         let shared =
             |key: &&KeptKey| change.adds(key.held()) || later.is_some_and(|c| c.adds(key.held()));
         // When the keys of this change, or of a later one, were taken up, it is that key.

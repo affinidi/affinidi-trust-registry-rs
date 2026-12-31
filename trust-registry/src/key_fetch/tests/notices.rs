@@ -428,7 +428,9 @@ async fn a_late_revocation_leaves_a_newer_key_alone() {
         let (_vta, answer) = given(Ok(release(3, &all, &ahead)));
         let (registry, fetch) = Registry::new(&all, true, answer);
         let stop = registry.hearing(fetch).await;
-        registry.is_told(deliver(&new)).await;
+        let issued_at = seconds_now();
+        let added = notice(DID, issued_at, deliver(&new)).await;
+        registry.is_sent(added).await;
         assert_eq!(registry.answers(), loaded(kind), "{kind}");
         let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [new.id] });
         registry
@@ -436,6 +438,11 @@ async fn a_late_revocation_leaves_a_newer_key_alone() {
             .await;
         sleep(HOUR).await;
         assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
+        // Of the same second, it counts.
+        let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [new.id] });
+        let revoke = notice(DID, issued_at, revoke).await;
+        registry.is_sent(revoke).await;
+        assert_eq!(registry.state_of(&new), None, "{kind}");
         stop.cancel();
     }
 }
