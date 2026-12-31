@@ -834,6 +834,9 @@ impl TrustRegistryBuilder {
                 &self.config.didcomm_config.vta_keys,
             )
         {
+            if vta_keys.withdrawn() {
+                health.set_keys_withdrawn(true);
+            }
             crate::key_fetch::KeyFetch::new(
                 held_keys.clone(),
                 own_document.clone(),

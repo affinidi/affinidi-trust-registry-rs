@@ -158,6 +158,8 @@ pub struct VtaKeys {
     start: KeptKeys,
     /// Whether the VTA gave them at this start; else they are from the cache.
     fresh: bool,
+    /// Whether it said, with its proof, that they are withdrawn.
+    withdrawn: bool,
 }
 
 impl std::fmt::Debug for VtaKeys {
@@ -170,11 +172,17 @@ impl std::fmt::Debug for VtaKeys {
 }
 
 impl VtaKeys {
-    pub(super) fn new(cache: VtaSecretCache, start: KeptKeys, fresh: bool) -> Self {
+    pub(super) fn new(
+        cache: VtaSecretCache,
+        start: KeptKeys,
+        fresh: bool,
+        withdrawn: bool,
+    ) -> Self {
         Self {
             cache,
             start,
             fresh,
+            withdrawn,
         }
     }
 
@@ -184,6 +192,10 @@ impl VtaKeys {
 
     pub(crate) fn fresh(&self) -> bool {
         self.fresh
+    }
+
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.withdrawn
     }
 }
 

@@ -342,6 +342,34 @@ fn a_move_that_cannot_be_saved_is_on_health_without_a_proven_document() {
     assert_eq!(registry.health.to_json()["status"], "degraded");
 }
 
+/// Who has the document read again hears how that read ended, and finds what was
+/// read. One that fails changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_reader_waits_for_the_document_published_now() {
+    let (a, b) = (ed25519(DID, "a", 1), ed25519(DID, "b", 2));
+    let mut registry = fresh(&[&a, &b], None);
+    let source = Arc::new(Script::default());
+    let publish = |document| source.0.lock().unwrap().push_back(document);
+    publish(Ok(published(1, "x", &[&a], None)));
+    registry.follower.source = source.clone();
+    let own = registry.follower.own_document();
+    let shutdown = CancellationToken::new();
+    let task = registry.follower.spawn(shutdown.clone());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let number = || own.current().version.as_ref().map(|v| v.number);
+    assert_eq!(number(), Some(1));
+    publish(Ok(published(2, "x", &[&b], None)));
+    own.read_again().await.unwrap();
+    assert_eq!(number(), Some(2));
+    publish(Ok(published(1, "x", &[&a], None)));
+    own.read_again().await.unwrap_err();
+    own.read_again().await.unwrap_err();
+    assert_eq!(number(), Some(2));
+    shutdown.cancel();
+    task.await.unwrap();
+    own.read_again().await.unwrap_err();
+}
+
 /// Nor is the first mediator known to the next start when it cannot be saved,
 /// though none is being left yet.
 #[test]

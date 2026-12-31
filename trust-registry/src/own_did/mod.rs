@@ -31,13 +31,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use affinidi_did_common::scid::same_reference;
 use affinidi_tdk::did_common::Document;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -89,7 +89,12 @@ impl Followed {
 pub struct OwnDocument {
     current: Arc<watch::Sender<Arc<Followed>>>,
     wake: Arc<Notify>,
+    /// Who waits for the next read to begin, and to end.
+    waiting: Arc<Mutex<Vec<Answer>>>,
 }
+
+/// Told how a read ended.
+type Answer = oneshot::Sender<Result<(), String>>;
 
 impl OwnDocument {
     /// What the registry acts on now.
@@ -107,6 +112,27 @@ impl OwnDocument {
     pub fn refresh(&self) {
         self.wake.notify_one();
     }
+
+    /// Have the published document read, and wait for it. [`current`](Self::current)
+    /// is then what is published now.
+    ///
+    /// # Errors
+    /// It could not be read, or the one read is not to be used, such as one that is
+    /// older than the last.
+    pub async fn read_again(&self) -> Result<(), String> {
+        let (answer, answered) = oneshot::channel();
+        self.waiting().push(answer);
+        self.wake.notify_one();
+        // One may be under way.
+        match tokio::time::timeout(READ_TIMEOUT * 3, answered).await {
+            Ok(Ok(read)) => read,
+            _ => Err("nothing reads it".to_string()),
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Vec<Answer>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(all(test, feature = "vta"))]
@@ -116,7 +142,22 @@ impl OwnDocument {
         Self {
             current: Arc::new(watch::Sender::new(Arc::new(followed))),
             wake: Arc::default(),
+            waiting: Arc::default(),
         }
+    }
+
+    /// Answer every [`read_again`](Self::read_again) from now on with `read`, in the
+    /// place of the [`Follower`].
+    pub(crate) fn answer(&self, read: impl Fn() -> Result<(), String> + Send + 'static) {
+        let own = self.clone();
+        tokio::spawn(async move {
+            loop {
+                own.wake.notified().await;
+                for answer in std::mem::take(&mut *own.waiting()) {
+                    let _ = answer.send(read());
+                }
+            }
+        });
     }
 
     pub(crate) fn follow(&self, followed: Followed) {
@@ -177,6 +218,7 @@ impl Follower {
             own: OwnDocument {
                 current: Arc::new(watch::Sender::default()),
                 wake: Arc::default(),
+                waiting: Arc::default(),
             },
             source: source.unwrap_or_else(|| Arc::new(read::Network::default())),
             signer,
@@ -254,6 +296,8 @@ impl Follower {
             return;
         };
         loop {
+            // Only a read that begins now says what is published now.
+            let waiting = std::mem::take(&mut *self.own.waiting());
             let read = loop {
                 tokio::select! {
                     biased;
@@ -264,7 +308,11 @@ impl Follower {
                 self.take_up_keys().await;
                 keys.has_taken_up();
             };
-            let delay = match read.and_then(|published| self.take(published)) {
+            let read = read.and_then(|published| self.take(published));
+            for answer in waiting {
+                let _ = answer.send(read.as_ref().map(|()| ()).map_err(ToString::to_string));
+            }
+            let delay = match read {
                 Ok(()) => {
                     retry = RETRY_INITIAL;
                     REFRESH_INTERVAL
@@ -648,6 +696,30 @@ impl Follower {
         self.health.set_did_document(state);
         self.state.replace(state) != Some(state)
     }
+}
+
+/// Whether the method of `did` proves which version of its document one is.
+#[cfg(feature = "vta")]
+pub(crate) fn proves_versions(did: &str) -> bool {
+    did.starts_with("did:webvh:") || did.starts_with("did:scid:")
+}
+
+/// What the document of `did` lists that is published now, before the registry
+/// follows it. For a DID whose method [proves no version](proves_versions).
+///
+/// # Errors
+/// It could not be read, or is another DID's.
+#[cfg(feature = "vta")]
+pub(crate) async fn listed_now(did: &str) -> Result<ListedKeys, String> {
+    let network = read::Network::default();
+    let read = tokio::time::timeout(READ_TIMEOUT, network.read(did, None))
+        .await
+        .map_err(|_| format!("no answer in {READ_TIMEOUT:?}"))?;
+    let document = parse(&read.map_err(|e| e.to_string())?.document)?;
+    if !same_reference(document.id.as_str(), did) {
+        return Err(format!("it is the document of {}", document.id));
+    }
+    Ok(ListedKeys::of(&document))
 }
 
 /// Seconds since 1970.

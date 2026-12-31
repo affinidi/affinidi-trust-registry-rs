@@ -56,8 +56,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use tokio::sync::OwnedMutexGuard;
-use tracing::{info, warn};
-use vta_sdk::client::{SurfaceTransport, VtaClient};
+use tracing::{error, info, warn};
+use vta_sdk::client::{ContextSecretsRelease, SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::integration::{AllowedTransports, TransportPreference, VtaServiceConfig};
 use vta_sdk::protocol::matching::Protocol;
@@ -88,7 +88,10 @@ use super::ProfileConfig;
 use super::loaders::{environment::non_empty_env, load_setting};
 use super::secret_store;
 
+use crate::held_keys::Listed;
 use crate::key_fetch::{FetchError, KeySource as _};
+use crate::own_did::{listed_now, proves_versions};
+use crate::trust_tasks::own_document::ListedKeys;
 
 /// Appended to the configured secret name (Vault path, `Secret` name, keyring
 /// service) to make the VTA cache's own slot.
@@ -351,11 +354,14 @@ impl VtaSecretCache {
             return Ok(());
         };
         let empty = serde_json::json!({ "did": older.did(), "secrets": [] }).to_string();
-        secret_store::write_profile(&self.store, &self.data_dir, &empty)
-            .await
-            .map_err(|e| {
-                format!("the older cache in the profile bundle's slot could not be emptied: {e}")
-            })
+        // The keys are kept all the same, and the next time tries it again.
+        if let Err(e) = secret_store::write_profile(&self.store, &self.data_dir, &empty).await {
+            error!(
+                "an older VTA cache in the profile bundle's slot could not be emptied, so keys \
+                 that are no longer in use can still be there: {e}"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -375,29 +381,60 @@ fn no_new_keys(why: &FetchError) -> String {
     }
 }
 
-/// `after`, a release, at the start, when no DID document says which of the keys
-/// it `left_out` are still in use: they are kept, and sorted out against the
-/// document once it is followed. For a DID method that proves no version of its
-/// document that never happens, and the release alone counts.
-fn follows(after: KeptKeys, left_out: Vec<KeptKey>) -> Result<KeptKeys, String> {
-    let did = after.did();
-    if !(did.starts_with("did:webvh:") || did.starts_with("did:scid:")) {
-        return Ok(after.without(KeptKey::expired));
-    }
-    let active = |keys: &[KeptKey], id: &str| {
-        let mut keys = keys.iter();
-        keys.any(|key| key.is_active() && key.held().id() == id)
-    };
-    if let Some(key) = left_out
-        .iter()
-        .find(|key| active(after.keys(), key.held().id()))
+/// What the DID document lists, at the start, when `release` lacks a key held
+/// `before`. Only for a DID the registry will not follow: any other's is compared
+/// once it does, with a proven version of its document.
+async fn document_at_start(
+    release: &ContextSecretsRelease,
+    before: &KeptKeys,
+    by: &ReleasedBy,
+) -> Option<ListedKeys> {
+    let did = release.did();
+    let lacks = |after: kept::After| !after.missing.is_empty();
+    if proves_versions(did)
+        || before.did() != did
+        || !before.after(release, by, None).is_ok_and(lacks)
     {
+        return None;
+    }
+    listed_now(did)
+        .await
+        .inspect_err(|e| warn!(did, "the registry's DID document could not be read: {e}"))
+        .ok()
+}
+
+/// What a release makes of the kept keys, at the start.
+fn at_the_start(after: kept::After) -> Result<KeptKeys, String> {
+    let ids = |keys: &[KeptKey]| -> Vec<String> {
+        keys.iter().map(|k| k.held().id().to_string()).collect()
+    };
+    let did = after.kept.did();
+    // The document says which of the two it is. It is not followed yet.
+    let mut used = std::collections::HashSet::new();
+    let active = after.kept.active();
+    if let Some(key) = active.iter().find(|key| !used.insert(&key.id)) {
         return Err(format!(
             "it gave another key the id {}, which is checked against the DID document first",
-            key.held().id()
+            key.id
         ));
     }
-    Ok(after.keeping(left_out))
+    if !after.missing.is_empty() {
+        warn!(
+            did,
+            keys = ?ids(&after.missing),
+            "the VTA did not release keys the registry holds, and it is not known that the DID \
+             document lists them no more: every key is kept, and the VTA is asked again"
+        );
+    }
+    if !after.destroyed.is_empty() {
+        warn!(
+            did,
+            keys = ?ids(&after.destroyed),
+            "the VTA no longer releases these keys, and the DID document does not list them: they \
+             are destroyed"
+        );
+    }
+    Ok(after.kept)
 }
 
 /// The keys to start with, out of what the VTA gave and those kept `before`.
@@ -405,6 +442,7 @@ fn starting_with(
     given: release::Given,
     before: Option<&KeptKeys>,
     by: &ReleasedBy,
+    document: Option<&dyn Listed>,
 ) -> Result<KeptKeys, FetchError> {
     let start = match given {
         release::Given::Bundle(bundle) => KeptKeys::of_bundle(&bundle, Some(by.clone())),
@@ -413,8 +451,7 @@ fn starting_with(
                 .filter(|before| before.did() == release.did())
                 .cloned();
             let before = before.unwrap_or_else(|| KeptKeys::none(release.did(), by.clone()));
-            let (after, left_out) = before.after(&release, by).map_err(FetchError::Failed)?;
-            follows(after, left_out)
+            before.after(&release, by, document).and_then(at_the_start)
         }
     }
     .map_err(FetchError::Failed)?;
@@ -473,9 +510,18 @@ pub async fn startup_profile(
     }
     let by = vta.released_by();
     let before = cache.load().await;
-    let sealed_before = before.as_ref().is_some_and(|b| b.version_by(&by).is_some());
+    let sealed_before = before.as_ref().is_some_and(|b| b.sealed_by(&by));
     let given = release::at_start(vta, sealed_before).await;
-    let (start, fresh) = match given.and_then(|given| starting_with(given, before.as_ref(), &by)) {
+    let withdrawn = matches!(given, Err(FetchError::Withdrawn));
+    let document = match (&given, &before) {
+        (Ok(release::Given::Release(release)), Some(before)) => {
+            document_at_start(release, before, &by).await
+        }
+        _ => None,
+    };
+    let document = document.as_ref().map(|listed| listed as &dyn Listed);
+    let start = given.and_then(|given| starting_with(given, before.as_ref(), &by, document));
+    let (start, fresh) = match start {
         Ok(start) => {
             if cached.is_ok()
                 && let Err(e) = cache.save(&start).await
@@ -492,6 +538,9 @@ pub async fn startup_profile(
                     vta.transports
                 ));
             };
+            if withdrawn {
+                error!(security_alert = true, did = before.did(), "{e}");
+            }
             warn!(
                 target: VTA_TRANSPORT_TARGET,
                 allowed = %vta.transports,
@@ -505,7 +554,7 @@ pub async fn startup_profile(
         alias: vta.alias.clone(),
         did: start.did().to_string(),
     };
-    Ok((profile, VtaKeys::new(cache, start, fresh)))
+    Ok((profile, VtaKeys::new(cache, start, fresh, withdrawn)))
 }
 
 #[cfg(test)]
@@ -961,7 +1010,8 @@ mod tests {
             vta: "did:web:vta".to_string(),
             context: "ctx-1".to_string(),
         };
-        let start = starting_with(release::Given::Release(release), None, &by).expect("starts");
+        let start =
+            starting_with(release::Given::Release(release), None, &by, None).expect("starts");
         assert_eq!(start.active().len(), 1);
         assert!(!format!("{start:?}").contains(&private));
 
@@ -986,15 +1036,31 @@ mod tests {
     /// At the start no document says whether a key a release leaves out is still
     /// used: it is kept, and compared again. One whose id went to another key keeps
     /// the registry on the kept keys. For a DID whose document never is of a proven
-    /// version the release alone counts.
+    /// version it is read at the start.
     #[test]
     fn a_start_keeps_a_key_the_release_leaves_out() {
         let by = ReleasedBy {
             vta: "did:web:vta".to_string(),
             context: "ctx-1".to_string(),
         };
-        let start = |did: &str, before: Option<&KeptKeys>, version: u32, name: &str, seed: u8| {
-            let key = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        let key = |did: &str, name: &str, seed: u8| {
+            Secret::generate_ed25519(Some(&format!("{did}#{name}")), Some(&[seed; 32]))
+        };
+        let listing = |did: &str, name: &str, seed: u8| {
+            let key = key(did, name, seed);
+            ListedKeys::of(&crate::trust_tasks::own_document::fixtures::document(
+                did,
+                &[&key],
+                None,
+            ))
+        };
+        let start = |did: &str,
+                     before: Option<&KeptKeys>,
+                     version: u32,
+                     name: &str,
+                     seed: u8,
+                     document: Option<&dyn Listed>| {
+            let key = key(did, name, seed);
             let bundle = serde_json::json!({
                 "did": did, "bundleVersion": version,
                 "secrets": [{
@@ -1005,7 +1071,7 @@ mod tests {
             let bundle = serde_json::from_value(bundle).expect("a bundle");
             let release = vta_sdk::client::ContextSecretsRelease::from_cleartext_for_tests(bundle);
             let given = release::Given::Release(release.expect("a release"));
-            starting_with(given, before, &by)
+            starting_with(given, before, &by, document)
         };
         let ids = |kept: &KeptKeys| {
             kept.active()
@@ -1015,18 +1081,35 @@ mod tests {
         };
 
         let did = "did:webvh:QmTr:example.com";
-        let before = start(did, None, 1, "a", 1).expect("starts");
-        let after = start(did, Some(&before), 2, "b", 2).expect("starts");
-        assert_eq!(ids(&after), [format!("{did}#b"), format!("{did}#a")]);
+        let before = start(did, None, 1, "a", 1, None).expect("starts");
+        let after = start(did, Some(&before), 2, "b", 2, None).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#a"), format!("{did}#b")]);
+        assert_eq!(
+            after.version_by(&by),
+            Some(1),
+            "it does not count as loaded"
+        );
         assert!(after.incomplete());
         let kept = KeptKeys::from_json(&after.to_json().expect("json")).expect("read");
         assert!(kept.incomplete(), "also after a restart");
-        assert!(start(did, Some(&before), 2, "a", 2).is_err());
+        assert!(start(did, Some(&before), 2, "a", 2, None).is_err());
+        let later = start(did, None, 3, "a", 1, None).expect("starts");
+        assert!(start(did, Some(&later), 2, "a", 1, None).is_err(), "older");
 
         let did = "did:web:example.com";
-        let before = start(did, None, 1, "a", 1).expect("starts");
-        let after = start(did, Some(&before), 2, "b", 2).expect("starts");
+        let before = start(did, None, 1, "a", 1, None).expect("starts");
+        let unread = start(did, Some(&before), 2, "b", 2, None).expect("starts");
+        assert_eq!(ids(&unread), [format!("{did}#a"), format!("{did}#b")]);
+        let new = listing(did, "b", 2);
+        let after = start(did, Some(&before), 2, "b", 2, Some(&new)).expect("starts");
         assert_eq!(ids(&after), [format!("{did}#b")]);
+        // Also the one kept while the document could not be read.
+        let after = start(did, Some(&unread), 2, "b", 2, Some(&new)).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#b")]);
+        // It still lists the old one, and the new one not yet.
+        let old = listing(did, "a", 1);
+        let after = start(did, Some(&before), 2, "b", 2, Some(&old)).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#a"), format!("{did}#b")]);
     }
 
     /// A bundle without any key that signs, or none that decrypts, is no reason to
@@ -1043,7 +1126,7 @@ mod tests {
             .extend(bundle_of(vec![entry("key-1", "x25519", exported(&x25519))]).secrets);
         let before = KeptKeys::of_bundle(&both, None).expect("decodes");
         let start = |bundle: DidSecretsBundle, before: Option<&KeptKeys>| {
-            starting_with(release::Given::Bundle(bundle), before, &by)
+            starting_with(release::Given::Bundle(bundle), before, &by, None)
         };
         assert!(start(bundle(3), Some(&before)).is_err());
         assert!(start(bundle_of(Vec::new()), None).is_err());
