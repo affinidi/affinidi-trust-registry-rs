@@ -22,7 +22,9 @@
 //!   process cannot observe (a host-driven socket) is `unknown` rather than a
 //!   guessed `ok`.
 //! - **storage** — a cheap lookup against the record store, made when
-//!   `/health` is asked and cached for [`STORAGE_PROBE_TTL`].
+//!   `/health` is asked and cached for [`STORAGE_PROBE_TTL`], and whether the
+//!   store answers from contents that may be out of date
+//!   ([`TrustRecordRepository::is_stale`]).
 //! - **verifier** — whether write proofs can be checked for every DID method,
 //!   or only `did:key` while the DID resolver is being rebuilt.
 //! - **transports** — whether the DID document peers resolve advertises a
@@ -622,6 +624,7 @@ impl RegistryHealth {
         let (writes, write_detail) = self.effective_writes();
         let tsp_full = *read(&self.tsp_relationships_full);
         let storage = *read(&self.storage.available);
+        let stale = (self.storage.repository.get()).is_some_and(|store| store.is_stale());
         let did_key_only = *read(&self.verifier_did_key_only);
         let transports = *read(&self.transports);
         let replies_signed = self.replies_signed();
@@ -630,6 +633,13 @@ impl RegistryHealth {
         details.extend(write_detail);
         if storage == Some(false) {
             details.push("the record store is not answering; see the registry's log".to_string());
+        }
+        if stale {
+            details.push(
+                "the record store could not load its newest contents, so queries are answered \
+                 from the last good ones; see the registry's log"
+                    .to_string(),
+            );
         }
         if did_key_only == Some(true) {
             details.push(
@@ -662,6 +672,7 @@ impl RegistryHealth {
             || did_document_fault.is_some()
             || tsp_full == Some(true)
             || storage == Some(false)
+            || stale
             || did_key_only == Some(true)
             || transports == Some(TransportState::Mismatch)
             || replies_signed == Some(false);
@@ -670,7 +681,12 @@ impl RegistryHealth {
             "writes": writes.as_str(),
         });
         if let Some(available) = storage {
-            body["storage"] = (if available { "ok" } else { "unavailable" }).into();
+            body["storage"] = match (available, stale) {
+                (false, _) => "unavailable",
+                (true, true) => "stale",
+                (true, false) => "ok",
+            }
+            .into();
         }
         if let Some(did_key_only) = did_key_only {
             body["verifier"] = (if did_key_only { "didKeyOnly" } else { "ok" }).into();

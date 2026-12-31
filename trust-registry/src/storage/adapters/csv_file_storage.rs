@@ -19,7 +19,8 @@
 //!   `update_interval`, the file is re-read and compared by content digest
 //!   with what this process last loaded or wrote; a changed file is loaded
 //!   first. A file that no longer parses is not overwritten: the mutation
-//!   fails until it is fixed, and the reload keeps the current records.
+//!   fails until it is fixed, and the reload keeps the current records, which
+//!   `/health` then reports as `stale`.
 //!
 //! The file is still a single-writer store: two registry processes writing the
 //! same file are not coordinated. Use Redis, DynamoDB or fjall for that.
@@ -38,7 +39,10 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -77,6 +81,8 @@ struct Inner {
     records: RwLock<Records>,
     /// Held across every mutation and every reload.
     sync: Mutex<FileState>,
+    /// Whether the last read of the file failed, so `records` may be older.
+    stale: AtomicBool,
 }
 
 /// What this process last loaded from, or wrote to, the file.
@@ -122,6 +128,7 @@ impl FileStorage {
             sync: Mutex::new(FileState {
                 digest: sha256::digest(contents.as_slice()),
             }),
+            stale: AtomicBool::new(false),
         });
         let shutdown = CancellationToken::new();
         Self::spawn_sync_task(
@@ -247,8 +254,14 @@ impl FileStorage {
 
 impl Inner {
     /// Reload the file if its contents differ from what this process last
-    /// loaded or wrote. The caller holds `sync`.
+    /// loaded or wrote, and note whether that worked. The caller holds `sync`.
     async fn load_if_changed(&self, state: &mut FileState) -> Result<(), BoxError> {
+        let loaded = self.try_load_if_changed(state).await;
+        self.stale.store(loaded.is_err(), Ordering::Relaxed);
+        loaded
+    }
+
+    async fn try_load_if_changed(&self, state: &mut FileState) -> Result<(), BoxError> {
         let contents = tokio::fs::read(&self.file_path).await?;
         let digest = sha256::digest(contents.as_slice());
         if digest == state.digest {
@@ -323,6 +336,10 @@ impl TrustRecordRepository for FileStorage {
     ) -> Result<Option<TrustRecord>, RepositoryError> {
         let records = self.inner.records.read().await;
         Ok(records.get(&TrustRecordKey::from_query(&query)).cloned())
+    }
+
+    fn is_stale(&self) -> bool {
+        self.inner.stale.load(Ordering::Relaxed)
     }
 }
 
@@ -805,6 +822,57 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         sleep(Duration::from_millis(1500)).await;
         assert!(storage.find_by_query(query("e1")).await.unwrap().is_some());
+    }
+
+    /// The records in use are then older than the file, and only `/health` tells
+    /// an operator who does not read the log.
+    #[tokio::test]
+    async fn health_is_degraded_while_the_file_does_not_load() {
+        let (_dir, path) = empty_registry();
+        let storage = FileStorage::try_new(&path, 3600).await.unwrap();
+        storage.create(record("kept")).await.unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let health = crate::health::RegistryHealth::new(false);
+        health.attach_storage(Arc::new(storage.clone()));
+        let reload = async || {
+            let mut state = storage.inner.sync.lock().await;
+            storage.inner.load_if_changed(&mut state).await
+        };
+        let ok = serde_json::json!({ "status": "OK", "writes": "disabled", "storage": "ok" });
+        assert_eq!(health.report().await, ok);
+
+        for broken in [Some("entity_id\nonly,two\n"), Some(""), None] {
+            match broken {
+                Some(contents) => std::fs::write(&path, contents).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            reload().await.unwrap_err();
+            let body = health.report().await;
+            assert_eq!(body["status"], "degraded", "{broken:?}: {body}");
+            assert_eq!(body["storage"], "stale");
+            // The last good records still answer, so the registry stays ready.
+            assert!(
+                storage
+                    .find_by_query(query("kept"))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(health.readiness().await.0);
+
+            // Put back as it was, the file is not a change to load.
+            std::fs::write(&path, &good).unwrap();
+            reload().await.unwrap();
+            assert_eq!(health.report().await, ok);
+        }
+
+        // A write that finds the file broken says so too, before the next reload.
+        std::fs::write(&path, "").unwrap();
+        storage.create(record("refused")).await.unwrap_err();
+        assert_eq!(health.report().await["storage"], "stale");
+        std::fs::write(&path, &good).unwrap();
+        storage.create(record("new")).await.unwrap();
+        assert_eq!(health.report().await, ok);
     }
 
     /// A file emptied after startup is not taken to mean "no records".

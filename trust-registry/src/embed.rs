@@ -597,9 +597,12 @@ impl TrustRegistryBuilder {
             )
             .into());
         }
-        if let Some(signer) = signer.as_ref().filter(|signer| signer.holds_keys()) {
+        // Without a DID there is no signer, and no reply to sign.
+        if let Some(signer) = &signer
+            && signer.holds_keys()
+        {
             signer.log_keys();
-        } else {
+        } else if signer.is_some() {
             warn!(
                 "the registry profile carries no key that signs a Data Integrity proof \
                  (Ed25519, P-256 or ML-DSA) for {}: replies will go out unsigned, and a \
@@ -1198,6 +1201,56 @@ mod tests {
             .build()
             .await
             .expect("a host-provided logger is the host's responsibility");
+    }
+
+    /// Only a registry with a DID can lack the key that signs its replies. One
+    /// without, such as a REST-only registry, signs none by design.
+    #[tokio::test]
+    async fn only_a_registry_with_a_did_warns_that_it_has_no_signing_key() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // With one subscriber, tracing asks the thread that first reaches a log
+        // line whether to keep it, and another test's thread says no for all.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        for (did, warns) in [("", false), ("did:example:registry", true)] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let mut config = TrustRegistryConfig::embedded("/tmp/tr-embed-test");
+            if !did.is_empty() {
+                config.didcomm_config.profile_config.did = did.to_string();
+                // This DID does not resolve, so its document is given.
+                config.didcomm_config.did_document = Some(serde_json::json!({ "id": did }));
+            }
+            let repository: Arc<dyn TrustRecordAdminRepository> = Arc::new(LocalStorage::new());
+            TrustRegistry::builder(config)
+                .repository(repository)
+                .capability_store(Box::new(MemoryCapabilityStore::default()))
+                .build()
+                .await
+                .expect("it builds");
+            let lines = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                lines.contains("carries no key that signs"),
+                warns,
+                "{lines}"
+            );
+        }
     }
 
     /// An Ed25519 `did:key` whose secret id is its own verification method.
