@@ -1,14 +1,14 @@
 //! Verifiable Trust Agent (VTA) as the Trust Registry's identity source.
 //!
 //! Feature-gated behind `vta`. When configured, the Trust Registry fetches its
-//! DID and private keys from a VTA at startup via
-//! [`vta_sdk::integration::startup`], instead of loading them from an inline
-//! `PROFILE_CONFIG` or a secret-store bundle. The VTA performs remote key custody
-//! (BIP-32 derivation); `startup` authenticates, pulls a [`DidSecretsBundle`],
-//! and caches it so the Trust Registry survives the VTA being briefly offline.
+//! DID and private keys from a VTA at startup, instead of loading them from an
+//! inline `PROFILE_CONFIG` or a secret-store bundle. The VTA performs remote key
+//! custody (BIP-32 derivation); [`startup_profile`] authenticates, asks for the
+//! keys, and caches them so the Trust Registry survives the VTA being briefly
+//! offline. While it runs it asks again for a key it misses
+//! (`crate::key_fetch`).
 //!
-//! The offline cache is implemented as a [`SecretCache`] over the same pluggable
-//! secret-store backends as the rest of the Trust Registry (see
+//! The offline cache ([`VtaSecretCache`]) uses the same pluggable secret-store backends as the rest of the Trust Registry (see
 //! [`crate::configs::secret_store`]): AWS/GCP/Azure/Vault/K8s/keyring/plaintext.
 //!
 //! ## Mediator connection keys
@@ -51,30 +51,47 @@
 //! a `--features vta` build has no keyring; without either, startup warns that
 //! there is no offline cache.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use affinidi_tdk::secrets_resolver::secrets::Secret;
-use tracing::{info, warn};
-use vta_sdk::client::{SurfaceTransport, VtaClient};
+use tokio::sync::OwnedMutexGuard;
+use tracing::{error, info, warn};
+use vta_sdk::client::{ContextSecretsRelease, SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
-use vta_sdk::did_key::secret_from_entry;
-use vta_sdk::did_secrets::DidSecretsBundle;
-use vta_sdk::integration::{
-    AllowedTransports, FallbackReason, SecretCache, TransportPreference, VtaServiceConfig,
-    startup_with_reason,
-};
+use vta_sdk::integration::{AllowedTransports, TransportPreference, VtaServiceConfig};
 use vta_sdk::protocol::matching::Protocol;
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
 
+mod kept;
+mod release;
 mod rotation;
 
+pub(crate) use kept::{KeptKey, KeptKeys, ReleasedBy};
+pub use release::VtaKeys;
 pub use rotation::{RotateError, rotate_did};
+
+/// Wait for the turn to connect to a VTA with the credential of `did`, and keep it
+/// as long as the result is kept. The mediator allows one connection for each DID:
+/// a second would push out the first.
+async fn turn_to_connect(did: &str) -> OwnedMutexGuard<()> {
+    static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.entry(did.to_string()).or_default().clone()
+    };
+    turn.lock_owned().await
+}
 
 use super::ProfileConfig;
 use super::loaders::{environment::non_empty_env, load_setting};
 use super::secret_store;
 
-use crate::BoxError;
+use crate::held_keys::Listed;
+use crate::key_fetch::{FetchError, KeySource as _};
+use crate::own_did::{listed_now, proves_versions};
+use crate::trust_tasks::own_document::ListedKeys;
 
 /// Appended to the configured secret name (Vault path, `Secret` name, keyring
 /// service) to make the VTA cache's own slot.
@@ -82,6 +99,9 @@ pub const VTA_CACHE_SUFFIX: &str = "-vta-cache";
 
 /// Subdirectory of the data directory the plaintext-file cache is kept in.
 pub const VTA_CACHE_DIR: &str = "vta-cache";
+
+/// Where the older cache keeps keys that are not used and have no recorded source.
+const LOCKED_AWAY: &str = "lockedAway";
 
 const DEFAULT_ALIAS: &str = "Trust Registry";
 
@@ -286,95 +306,220 @@ impl VtaSecretCache {
     }
 }
 
-impl SecretCache for VtaSecretCache {
-    async fn store(&self, bundle: &DidSecretsBundle) -> Result<(), BoxError> {
+impl VtaSecretCache {
+    /// The keys kept, if there are any that can be used.
+    async fn load(&self) -> Option<KeptKeys> {
+        if self.read_only() {
+            return None;
+        }
+        let (cfg, dir) = self.slot();
+        let own = match secret_store::read_profile(&cfg, &dir).await {
+            Ok(Some(json)) => KeptKeys::from_json(&json).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match own {
+            Ok(Some(kept)) => return Some(kept),
+            Ok(None) => {}
+            // With the VTA unreachable the older place may be the only way to
+            // start.
+            Err(e) => warn!(
+                "the VTA offline cache cannot be used ({e}); trying the profile bundle's slot, \
+                 where releases before it kept the cache"
+            ),
+        }
+        let (_, kept) = self.in_older_place().await?;
+        warn!(
+            "using the VTA offline cache found in the profile bundle's slot; the next keys the \
+             VTA gives are written to its own slot, and it is emptied"
+        );
+        Some(kept)
+    }
+
+    /// The cache that releases before it had its own slot wrote where the profile
+    /// bundle lives, as it is there and read. Anything else there, such as a
+    /// provisioned profile, is not one.
+    async fn in_older_place(&self) -> Option<(serde_json::Value, KeptKeys)> {
+        let json = secret_store::read_profile(&self.store, &self.data_dir).await;
+        let json = json.ok()??;
+        let kept = KeptKeys::from_json(&json).ok()?;
+        let json = serde_json::from_str(&json).ok()?;
+        (!kept.keys().is_empty()).then_some((json, kept))
+    }
+
+    /// Keep `keys`, and only these: a cache in the older place would bring back a
+    /// key that went.
+    async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
         if self.read_only() {
             return Err("the TR_SECRETS_SEED store is read-only; no VTA cache written".into());
         }
-        // `DidSecretsBundle` has no encode()/decode(); serialise with serde_json.
-        let json = serde_json::to_string(bundle).map_err(|e| Box::new(e) as BoxError)?;
         let (cfg, dir) = self.slot();
-        secret_store::write_profile(&cfg, &dir, &json)
-            .await
-            .map_err(BoxError::from)
+        secret_store::write_profile(&cfg, &dir, &keys.to_json()?).await?;
+        // The keys are kept all the same, and the next time tries it again.
+        if let Err(e) = self.empty_older_place(keys).await {
+            error!(
+                "an older VTA cache in the profile bundle's slot could not be emptied, so keys \
+                 that are no longer in use can still be there: {e}"
+            );
+        }
+        Ok(())
     }
 
-    async fn load(&self) -> Result<Option<DidSecretsBundle>, BoxError> {
-        if self.read_only() {
-            return Ok(None);
+    /// Have no release find a key in the older place, now that `keys` are in the
+    /// cache's own.
+    ///
+    /// The older place does not say who gave its keys. So one that is not among
+    /// `keys` is not destroyed, which nobody could undo, but locked away: it stays
+    /// there, under a name no release reads.
+    async fn empty_older_place(&self, keys: &KeptKeys) -> Result<(), String> {
+        let Some((json, older)) = self.in_older_place().await else {
+            return Ok(());
+        };
+        let extra: Vec<&KeptKey> = older
+            .keys()
+            .iter()
+            .filter(|key| !keys.has(key.held().public()))
+            .collect();
+        let mut locked = json[LOCKED_AWAY].as_array().cloned().unwrap_or_default();
+        for key in &extra {
+            locked.push(key.to_value()?);
         }
-        let (cfg, dir) = self.slot();
-        match secret_store::read_profile(&cfg, &dir).await {
-            Ok(Some(json)) => {
-                return Ok(Some(
-                    serde_json::from_str(&json).map_err(|e| Box::new(e) as BoxError)?,
-                ));
-            }
-            Ok(None) => {}
-            // The legacy slot below may still hold a usable cache, and with
-            // the VTA unreachable it is the only way to boot; so a failed read
-            // here is reported, not returned.
-            Err(e) => warn!(
-                "could not read the VTA offline cache from its own slot ({e}); trying the \
-                 profile bundle's slot, where releases before it kept the cache"
-            ),
+        let mut emptied = serde_json::json!({ "did": older.did(), "secrets": [] });
+        if !locked.is_empty() {
+            emptied[LOCKED_AWAY] = locked.into();
         }
-        // Releases before the cache had its own slot wrote it where the
-        // profile bundle lives. Read a cache found there, so an upgrade while
-        // the VTA is down still boots; anything else there (a provisioned
-        // profile) is left alone and never overwritten.
-        match secret_store::read_profile(&self.store, &self.data_dir).await {
-            Ok(Some(json)) => match serde_json::from_str::<DidSecretsBundle>(&json) {
-                Ok(bundle) => {
-                    warn!(
-                        "using the VTA offline cache found in the profile bundle's slot, which \
-                         is no longer refreshed: the next successful VTA fetch writes the cache \
-                         to its own slot"
-                    );
-                    Ok(Some(bundle))
-                }
-                Err(_) => Ok(None),
-            },
-            Ok(None) | Err(_) => Ok(None),
+        secret_store::write_profile(&self.store, &self.data_dir, &emptied.to_string()).await?;
+        if !extra.is_empty() {
+            let ids: Vec<&str> = extra.iter().map(|key| key.held().id()).collect();
+            warn!(
+                did = older.did(),
+                keys = ?ids,
+                "an older VTA cache in the profile bundle's slot has keys the registry no longer \
+                 uses, without a record of who gave them. They are not destroyed but locked away \
+                 there, under `{LOCKED_AWAY}`, where no release reads them. Erase them once you \
+                 know that they are not needed"
+            );
         }
+        Ok(())
     }
 }
 
-/// Every key in a VTA bundle, decoded by the key type it declares.
-///
-/// `vta_sdk::did_key::secrets_from_bundle` leaves out the ML-DSA keys, which
-/// are no use to a messaging session; the registry signs its replies to
-/// ML-DSA-signed requests with them
-/// ([`ReplySigner`](crate::trust_tasks::reply::ReplySigner)), so it loads each
-/// entry itself. One key that does not decode refuses the bundle, naming the
-/// key: starting without it would leave the registry unable to open messages
-/// sealed to a key its DID publishes.
-fn bundle_secrets(bundle: &DidSecretsBundle) -> Result<Vec<Secret>, String> {
-    bundle
-        .secrets
-        .iter()
-        .map(|entry| {
-            secret_from_entry(entry).map_err(|e| {
-                format!(
-                    "failed to decode key {} of the VTA secrets bundle: {e}",
-                    entry.key_id
-                )
-            })
-        })
-        .collect()
-}
-
-/// Why the VTA gave no keys. Nothing the VTA sent is in it.
-fn no_new_keys(reason: Option<FallbackReason>) -> &'static str {
-    match reason {
-        Some(FallbackReason::AuthDenied) => {
+/// Why the VTA gave no keys.
+fn no_new_keys(why: &FetchError) -> String {
+    match why {
+        FetchError::Withdrawn => "the VTA says that the registry's keys are withdrawn: its \
+             context has no DID whose keys may be used"
+            .to_string(),
+        FetchError::Refused(e) => format!(
             "the VTA refused the registry's credential or its access to the context; check \
-             TR_VTA_CREDENTIAL and the registry's role at the VTA"
+             TR_VTA_CREDENTIAL and the registry's rights at the VTA ({e})"
+        ),
+        FetchError::Failed(e) => {
+            format!("the VTA was not reached, or gave no keys that can be used ({e})")
         }
-        Some(FallbackReason::Timeout) => "the VTA did not answer in time",
-        // The SDK does not tell these apart.
-        _ => "the VTA was not reached, or answered with an error",
     }
+}
+
+/// What the DID document lists, at the start, when `release` lacks a key held
+/// `before`. Only for a DID the registry will not follow: any other's is compared
+/// once it does, with a proven version of its document.
+async fn document_at_start(
+    release: &ContextSecretsRelease,
+    before: &KeptKeys,
+    by: &ReleasedBy,
+) -> Option<ListedKeys> {
+    let did = release.did();
+    let lacks = |after: kept::After| !after.missing.is_empty();
+    if proves_versions(did)
+        || before.did() != did
+        || !before.after(release, by, None).is_ok_and(lacks)
+    {
+        return None;
+    }
+    listed_now(did)
+        .await
+        .inspect_err(|e| warn!(did, "the registry's DID document could not be read: {e}"))
+        .ok()
+}
+
+/// What a release makes of the kept keys, at the start.
+fn at_the_start(after: kept::After) -> Result<KeptKeys, String> {
+    let ids = |keys: &[KeptKey]| -> Vec<String> {
+        keys.iter().map(|k| k.held().id().to_string()).collect()
+    };
+    let did = after.kept.did();
+    // The document says which of the two it is. It is not followed yet.
+    let mut used = std::collections::HashSet::new();
+    let active = after.kept.active();
+    if let Some(key) = active.iter().find(|key| !used.insert(&key.id)) {
+        return Err(format!(
+            "it gave another key the id {}, which is checked against the DID document first",
+            key.id
+        ));
+    }
+    if !after.missing.is_empty() {
+        warn!(
+            did,
+            keys = ?ids(&after.missing),
+            "the VTA did not release keys the registry holds, and it is not known that the DID \
+             document lists them no more: every key is kept, and the VTA is asked again"
+        );
+    }
+    if !after.destroyed.is_empty() {
+        warn!(
+            did,
+            keys = ?ids(&after.destroyed),
+            "the VTA no longer releases these keys, and the DID document does not list them: they \
+             are destroyed"
+        );
+    }
+    Ok(after.kept)
+}
+
+/// The keys to start with, out of what the VTA gave and those kept `before`.
+fn starting_with(
+    given: release::Given,
+    before: Option<&KeptKeys>,
+    by: &ReleasedBy,
+    document: Option<&dyn Listed>,
+) -> Result<KeptKeys, FetchError> {
+    let start = match given {
+        release::Given::Bundle(bundle) => KeptKeys::of_bundle(&bundle, Some(by.clone())),
+        release::Given::Release(release) => {
+            let before = before
+                .filter(|before| before.did() == release.did())
+                .cloned();
+            let before = before.unwrap_or_else(|| KeptKeys::none(release.did(), by.clone()));
+            before.after(&release, by, document).and_then(at_the_start)
+        }
+    }
+    .map_err(FetchError::Failed)?;
+    // A release that lacks all keys of one use is incomplete, not a decision.
+    let incomplete = before
+        .filter(|before| before.did() == start.did())
+        .is_some_and(|before| {
+            let uses = |kept: &KeptKeys, decrypts| {
+                let mut keys = kept.keys().iter();
+                keys.any(|key| key.is_active() && key.held().decrypts() == decrypts)
+            };
+            [true, false]
+                .iter()
+                .any(|decrypts| uses(before, *decrypts) && !uses(&start, *decrypts))
+        });
+    if incomplete {
+        return Err(FetchError::Failed(
+            "it released no key to sign with, or none to decrypt with, which the registry had \
+             before"
+                .to_string(),
+        ));
+    }
+    if start.active().is_empty() {
+        return Err(FetchError::Failed(format!(
+            "the VTA context '{}' gave no key in use; give its DID keys at the VTA",
+            by.context
+        )));
+    }
+    Ok(start)
 }
 
 /// Authenticate to the configured VTA and pull the Trust Registry's identity.
@@ -385,41 +530,70 @@ fn no_new_keys(reason: Option<FallbackReason>) -> &'static str {
 ///
 /// `cache` is the offline cache, built from the secret-store settings loaded
 /// with the rest of the configuration. Propagates an error when neither the
-/// live fetch nor the offline cache yields a bundle — the caller must not
+/// live fetch nor the offline cache yields keys — the caller must not
 /// silently fall back to a different identity.
+///
+/// The [`VtaKeys`] go into
+/// [`DidcommConfig::vta_keys`](super::didcomm::DidcommConfig::vta_keys), so that
+/// the registry takes up new keys while it runs.
 pub async fn startup_profile(
     vta: &VtaConfig,
-    cache: &VtaSecretCache,
-) -> Result<ProfileConfig, String> {
-    if let Err(e) = cache.check() {
+    cache: VtaSecretCache,
+) -> Result<(ProfileConfig, VtaKeys), String> {
+    let cached = cache.check();
+    if let Err(e) = &cached {
         warn!(
             "VTA offline cache unavailable, so the registry cannot start while the VTA is \
              unreachable: {e}"
         );
     }
-    let started = startup_with_reason(&vta.service_config(), cache).await;
-    let (result, kept) = started.map_err(|e| {
-        format!(
-            "VTA startup failed (transports allowed by TR_VTA_TRANSPORTS: {}): {e}",
-            vta.transports
-        )
-    })?;
-
-    match &result.client {
-        Some(client) => log_transport("the registry's keys", client, vta.transports),
-        None => warn!(
-            target: VTA_TRANSPORT_TARGET,
-            allowed = %vta.transports,
-            "{}: the registry starts on the keys kept from an earlier start",
-            no_new_keys(kept)
-        ),
-    }
-
-    Ok(ProfileConfig {
-        secrets: bundle_secrets(&result.bundle)?,
+    let by = vta.released_by();
+    let before = cache.load().await;
+    let sealed_before = before.as_ref().is_some_and(|b| b.sealed_by(&by));
+    let given = release::at_start(vta, sealed_before).await;
+    let withdrawn = matches!(given, Err(FetchError::Withdrawn));
+    let document = match (&given, &before) {
+        (Ok(release::Given::Release(release)), Some(before)) => {
+            document_at_start(release, before, &by).await
+        }
+        _ => None,
+    };
+    let document = document.as_ref().map(|listed| listed as &dyn Listed);
+    let start = given.and_then(|given| starting_with(given, before.as_ref(), &by, document));
+    let (start, fresh) = match start {
+        Ok(start) => {
+            if cached.is_ok()
+                && let Err(e) = cache.save(&start).await
+            {
+                warn!("the VTA offline cache could not be written: {e}");
+            }
+            (start, true)
+        }
+        Err(e) => {
+            let e = no_new_keys(&e);
+            let Some(before) = before.filter(|before| !before.active().is_empty()) else {
+                return Err(format!(
+                    "VTA startup failed (transports allowed by TR_VTA_TRANSPORTS: {}): {e}",
+                    vta.transports
+                ));
+            };
+            if withdrawn {
+                error!(security_alert = true, did = before.did(), "{e}");
+            }
+            warn!(
+                target: VTA_TRANSPORT_TARGET,
+                allowed = %vta.transports,
+                "{e}: the registry starts on the keys kept from an earlier start"
+            );
+            (before, false)
+        }
+    };
+    let profile = ProfileConfig {
+        secrets: start.active(),
         alias: vta.alias.clone(),
-        did: result.did,
-    })
+        did: start.did().to_string(),
+    };
+    Ok((profile, VtaKeys::new(cache, start, fresh, withdrawn)))
 }
 
 #[cfg(test)]
@@ -428,8 +602,9 @@ pub async fn startup_profile(
 mod tests {
     use super::*;
     use crate::trust_tasks::reply::ReplySigner;
-    use affinidi_tdk::secrets_resolver::secrets::KeyType;
+    use affinidi_tdk::secrets_resolver::secrets::{KeyType, Secret};
     use serial_test::serial;
+    use vta_sdk::did_secrets::DidSecretsBundle;
 
     fn clear_vta_env() {
         for k in [
@@ -445,10 +620,10 @@ mod tests {
 
     #[test]
     fn a_refusal_is_not_logged_as_an_unreachable_vta() {
-        let refused = no_new_keys(Some(FallbackReason::AuthDenied));
+        let refused = no_new_keys(&FetchError::Refused("no".to_string()));
         assert!(refused.contains("refused") && !refused.contains("reached"));
-        assert!(no_new_keys(Some(FallbackReason::Unreachable)).contains("not reached"));
-        assert!(no_new_keys(Some(FallbackReason::Timeout)).contains("in time"));
+        assert!(no_new_keys(&FetchError::Failed("no".to_string())).contains("not reached"));
+        assert!(no_new_keys(&FetchError::Withdrawn).contains("withdrawn"));
     }
 
     #[test]
@@ -639,7 +814,7 @@ mod tests {
             .expect_err("no VTA answers")
         };
 
-        startup_profile(&vta, &cache).await.expect_err("no VTA");
+        startup_profile(&vta, cache).await.expect_err("no VTA");
         let err = rotate(vta.clone()).await;
         assert!(!err.transient, "it offers only REST: {err}");
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -754,11 +929,24 @@ mod tests {
         assert!(!err.contains(&short), "{err}");
     }
 
-    fn bundle() -> DidSecretsBundle {
-        DidSecretsBundle {
-            did: "did:webvh:QmCache:example.com".to_string(),
-            secrets: Vec::new(),
-        }
+    fn bundle_secrets(bundle: &DidSecretsBundle) -> Result<Vec<Secret>, String> {
+        KeptKeys::of_bundle(bundle, None).map(|kept| kept.active())
+    }
+
+    fn bundle(seed: u8) -> DidSecretsBundle {
+        let key = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        bundle_of(vec![entry("key-0", "ed25519", exported(&key))])
+    }
+
+    fn kept(seed: u8) -> KeptKeys {
+        KeptKeys::of_bundle(&bundle(seed), None).expect("it decodes")
+    }
+
+    fn same_keys(a: &KeptKeys, b: &KeptKeys) -> bool {
+        let publics = |kept: &KeptKeys| -> Vec<String> {
+            kept.held().iter().map(|k| k.public().to_string()).collect()
+        };
+        a.did() == b.did() && publics(a) == publics(b)
     }
 
     /// With the documented development cache (plaintext under the data dir)
@@ -775,9 +963,9 @@ mod tests {
 
         let cache = VtaSecretCache::new(store.clone(), dir.path().to_path_buf());
         cache.check().expect("cache store available");
-        cache.store(&bundle()).await.expect("stored");
-        let loaded = cache.load().await.expect("loads").expect("cached");
-        assert_eq!(loaded.did, bundle().did);
+        cache.save(&kept(1)).await.expect("stored");
+        let loaded = cache.load().await.expect("cached");
+        assert!(same_keys(&loaded, &kept(1)));
 
         assert_eq!(
             secret_store::read_profile(&store, dir.path())
@@ -796,20 +984,210 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = plaintext_store();
         let cache = VtaSecretCache::new(store.clone(), dir.path().to_path_buf());
-        assert!(cache.load().await.expect("empty").is_none());
+        assert!(cache.load().await.is_none());
 
-        let profile = r#"{"alias":"TR","did":"did:example:tr","secrets":[{"id":"k"}]}"#;
-        secret_store::write_profile(&store, dir.path(), profile)
-            .await
-            .expect("written");
-        assert!(cache.load().await.expect("not a cache").is_none());
+        let key = Secret::generate_ed25519(Some("did:example:tr#k"), Some(&[1; 32]));
+        let profile = ProfileConfig {
+            alias: "TR".to_string(),
+            did: "did:example:tr".to_string(),
+            secrets: vec![key],
+        };
+        for profile in [
+            serde_json::to_string(&profile).expect("json"),
+            r#"{"alias":"TR","did":"did:example:tr","secrets":[]}"#.to_string(),
+        ] {
+            secret_store::write_profile(&store, dir.path(), &profile)
+                .await
+                .expect("written");
+            assert!(cache.load().await.is_none(), "not a cache");
+            cache.save(&kept(1)).await.expect("stored");
+            let after = secret_store::read_profile(&store, dir.path()).await;
+            assert_eq!(after.expect("read"), Some(profile), "left alone");
+            std::fs::remove_dir_all(dir.path().join(VTA_CACHE_DIR)).expect("removed");
+        }
 
-        let legacy = serde_json::to_string(&bundle()).expect("json");
+        let legacy = serde_json::to_string(&bundle(2)).expect("json");
         secret_store::write_profile(&store, dir.path(), &legacy)
             .await
             .expect("written");
-        let loaded = cache.load().await.expect("loads").expect("legacy cache");
-        assert_eq!(loaded.did, bundle().did);
+        let loaded = cache.load().await.expect("legacy cache");
+        assert!(same_keys(&loaded, &kept(2)));
+
+        // Once the cache has its own slot, no key comes back from the older one,
+        // even when that slot is lost. A key that is not kept is locked away there;
+        // one that is kept leaves nothing.
+        let in_place = async || {
+            let read = secret_store::read_profile(&store, dir.path()).await;
+            read.expect("read").expect("something")
+        };
+        let private = &bundle(2).secrets[0].private_key_multibase;
+        cache.save(&kept(2)).await.expect("stored");
+        assert!(!in_place().await.contains(private.as_str()));
+        secret_store::write_profile(&store, dir.path(), &legacy)
+            .await
+            .expect("written");
+        for _ in 0..2 {
+            cache.save(&kept(1)).await.expect("stored");
+            let place: serde_json::Value = serde_json::from_str(&in_place().await).expect("json");
+            assert_eq!(place["secrets"], serde_json::json!([]));
+            let locked = &place[LOCKED_AWAY][0]["private_key_multibase"];
+            assert_eq!(locked, &serde_json::json!(private));
+        }
+        std::fs::remove_dir_all(dir.path().join(VTA_CACHE_DIR)).expect("removed");
+        assert!(cache.load().await.is_none());
+    }
+
+    /// The file keeps the state of each key. An older release reads only the keys
+    /// in use from it, and what that one writes is read here.
+    #[test]
+    fn the_cache_keeps_states_and_an_older_release_reads_it() {
+        let ml_kem = Secret::generate_ml_kem_1024(None, Some(&[7; 64]));
+        let private = exported(&ml_kem);
+        let release = serde_json::json!({
+            "did": "did:webvh:QmTr:example.com",
+            "bundleVersion": 7,
+            "secrets": [
+                { "keyId": "did:webvh:QmTr:example.com#a", "keyType": "ed25519",
+                  "privateKeyMultibase": exported(&Secret::generate_ed25519(None, Some(&[1; 32]))),
+                  "state": "active" },
+                { "keyId": "did:webvh:QmTr:example.com#b", "keyType": "ed25519",
+                  "privateKeyMultibase": exported(&Secret::generate_ed25519(None, Some(&[2; 32]))),
+                  "state": "staged" },
+                { "keyId": "did:webvh:QmTr:example.com#c", "keyType": "mlkem1024",
+                  "privateKeyMultibase": private, "state": "retiring",
+                  "holdUntil": "2099-01-01T00:00:00Z" },
+            ],
+        });
+        let release = vta_sdk::client::ContextSecretsRelease::from_cleartext_for_tests(
+            serde_json::from_value(release).expect("a bundle"),
+        )
+        .expect("a release");
+        let by = ReleasedBy {
+            vta: "did:web:vta".to_string(),
+            context: "ctx-1".to_string(),
+        };
+        let start =
+            starting_with(release::Given::Release(release), None, &by, None).expect("starts");
+        assert_eq!(start.active().len(), 1);
+        assert!(!format!("{start:?}").contains(&private));
+
+        let json = start.to_json().expect("json");
+        let read = KeptKeys::from_json(&json).expect("read");
+        assert!(read.same(&start));
+        assert_eq!(read.version_by(&by), Some(7));
+        let other = ReleasedBy {
+            context: "ctx-2".to_string(),
+            ..by
+        };
+        assert_eq!(read.version_by(&other), None);
+
+        let older: DidSecretsBundle = serde_json::from_str(&json).expect("an older release");
+        assert_eq!(older.secrets.len(), 1);
+        assert_eq!(older.secrets[0].key_id, "did:webvh:QmTr:example.com#a");
+        let theirs = serde_json::to_string(&older).expect("json");
+        let read = KeptKeys::from_json(&theirs).expect("read");
+        assert_eq!(read.held().len(), 1);
+    }
+
+    /// At the start no document says whether a key a release leaves out is still
+    /// used: it is kept, and compared again. One whose id went to another key keeps
+    /// the registry on the kept keys. For a DID whose document never is of a proven
+    /// version it is read at the start.
+    #[test]
+    fn a_start_keeps_a_key_the_release_leaves_out() {
+        let by = ReleasedBy {
+            vta: "did:web:vta".to_string(),
+            context: "ctx-1".to_string(),
+        };
+        let key = |did: &str, name: &str, seed: u8| {
+            Secret::generate_ed25519(Some(&format!("{did}#{name}")), Some(&[seed; 32]))
+        };
+        let listing = |did: &str, name: &str, seed: u8| {
+            let key = key(did, name, seed);
+            ListedKeys::of(&crate::trust_tasks::own_document::fixtures::document(
+                did,
+                &[&key],
+                None,
+            ))
+        };
+        let start = |did: &str,
+                     before: Option<&KeptKeys>,
+                     version: u32,
+                     name: &str,
+                     seed: u8,
+                     document: Option<&dyn Listed>| {
+            let key = key(did, name, seed);
+            let bundle = serde_json::json!({
+                "did": did, "bundleVersion": version,
+                "secrets": [{
+                    "keyId": format!("{did}#{name}"), "keyType": "ed25519",
+                    "privateKeyMultibase": exported(&key), "state": "active",
+                }],
+            });
+            let bundle = serde_json::from_value(bundle).expect("a bundle");
+            let release = vta_sdk::client::ContextSecretsRelease::from_cleartext_for_tests(bundle);
+            let given = release::Given::Release(release.expect("a release"));
+            starting_with(given, before, &by, document)
+        };
+        let ids = |kept: &KeptKeys| {
+            kept.active()
+                .iter()
+                .map(|k| k.id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let did = "did:webvh:QmTr:example.com";
+        let before = start(did, None, 1, "a", 1, None).expect("starts");
+        let after = start(did, Some(&before), 2, "b", 2, None).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#a"), format!("{did}#b")]);
+        assert_eq!(
+            after.version_by(&by),
+            Some(1),
+            "it does not count as loaded"
+        );
+        assert!(after.incomplete());
+        let kept = KeptKeys::from_json(&after.to_json().expect("json")).expect("read");
+        assert!(kept.incomplete(), "also after a restart");
+        assert!(start(did, Some(&before), 2, "a", 2, None).is_err());
+        let later = start(did, None, 3, "a", 1, None).expect("starts");
+        assert!(start(did, Some(&later), 2, "a", 1, None).is_err(), "older");
+
+        let did = "did:web:example.com";
+        let before = start(did, None, 1, "a", 1, None).expect("starts");
+        let unread = start(did, Some(&before), 2, "b", 2, None).expect("starts");
+        assert_eq!(ids(&unread), [format!("{did}#a"), format!("{did}#b")]);
+        let new = listing(did, "b", 2);
+        let after = start(did, Some(&before), 2, "b", 2, Some(&new)).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#b")]);
+        // Also the one kept while the document could not be read.
+        let after = start(did, Some(&unread), 2, "b", 2, Some(&new)).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#b")]);
+        // It still lists the old one, and the new one not yet.
+        let old = listing(did, "a", 1);
+        let after = start(did, Some(&before), 2, "b", 2, Some(&old)).expect("starts");
+        assert_eq!(ids(&after), [format!("{did}#a"), format!("{did}#b")]);
+    }
+
+    /// A bundle without any key that signs, or none that decrypts, is no reason to
+    /// start without what the registry had.
+    #[test]
+    fn an_incomplete_bundle_does_not_replace_the_kept_keys() {
+        let by = ReleasedBy {
+            vta: "did:web:vta".to_string(),
+            context: "ctx-1".to_string(),
+        };
+        let x25519 = Secret::generate_x25519(None, Some(&[2; 32])).expect("x25519");
+        let mut both = bundle(1);
+        both.secrets
+            .extend(bundle_of(vec![entry("key-1", "x25519", exported(&x25519))]).secrets);
+        let before = KeptKeys::of_bundle(&both, None).expect("decodes");
+        let start = |bundle: DidSecretsBundle, before: Option<&KeptKeys>| {
+            starting_with(release::Given::Bundle(bundle), before, &by, None)
+        };
+        assert!(start(bundle(3), Some(&before)).is_err());
+        assert!(start(bundle_of(Vec::new()), None).is_err());
+        assert!(start(bundle(3), None).is_ok(), "a first start");
+        assert!(start(both, Some(&before)).is_ok());
     }
 
     /// A cache slot that cannot be read is no reason to skip the legacy slot:
@@ -819,7 +1197,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = plaintext_store();
         let cache = VtaSecretCache::new(store.clone(), dir.path().to_path_buf());
-        cache.store(&bundle()).await.expect("stored");
+        cache.save(&kept(1)).await.expect("stored");
         // Corrupt every file in the cache's own slot.
         let slot_dir = dir.path().join(VTA_CACHE_DIR);
         for entry in std::fs::read_dir(&slot_dir).expect("cache slot exists") {
@@ -835,16 +1213,12 @@ mod tests {
             "the cache slot is unreadable"
         );
 
-        let legacy = serde_json::to_string(&bundle()).expect("json");
+        let legacy = serde_json::to_string(&bundle(2)).expect("json");
         secret_store::write_profile(&store, dir.path(), &legacy)
             .await
             .expect("written");
-        let loaded = cache
-            .load()
-            .await
-            .expect("an unreadable slot is not fatal")
-            .expect("legacy cache");
-        assert_eq!(loaded.did, bundle().did);
+        let loaded = cache.load().await.expect("legacy cache");
+        assert!(same_keys(&loaded, &kept(2)));
     }
 
     /// Without a backend or the plaintext opt-in, the cache cannot be kept,

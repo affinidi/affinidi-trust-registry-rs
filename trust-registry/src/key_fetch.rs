@@ -1,0 +1,519 @@
+//! Taking up new private keys from the VTA while the registry runs.
+//!
+//! The registry asks its VTA for its keys when its DID document lists one it does
+//! not hold, or holds only as staged, and when it started on the keys of an earlier
+//! start. A release is used only after
+//!
+//! 1. the DID document was read again, and every active key of the release is the
+//!    one it lists: whoever publishes the document may have changed it since, and one
+//!    that cannot be read says nothing about a key;
+//! 2. it was seen that the registry still has what the document promises
+//!    ([`HeldKeys::check`]);
+//! 3. it was saved, so that a restart finds the same keys.
+//!
+//! A step that fails leaves the keys, and the file, as they were.
+//!
+//! # How often it asks
+//!
+//! Whoever publishes the document must not be able to drive requests to the VTA:
+//! see [`Pace`]. What fails after the answer is tried again without asking again,
+//! for an hour.
+//!
+//! # Keys that go
+//!
+//! What a release takes away, and when it is incomplete and takes nothing, is
+//! [`KeptKeys::after`]'s to say. A replaced key decrypts until the date the VTA
+//! gave, then it is destroyed.
+//!
+//! Nothing else takes a key away: not a refusal, not an empty release, and not one
+//! older than the last.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use affinidi_did_common::scid::same_reference;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+use vta_sdk::client::ContextSecretsRelease;
+
+use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy};
+use crate::health::RegistryHealth;
+use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
+use crate::own_did::{Followed, OwnDocument, proves_versions};
+
+/// The shortest time between two requests to the VTA, and the longest.
+const ASK_AGAIN_FIRST: Duration = Duration::from_secs(60);
+const ASK_AGAIN_MAX: Duration = Duration::from_secs(60 * 60);
+/// The longest while no key of a type the document lists is in use.
+const ASK_AGAIN_URGENT: Duration = Duration::from_secs(5 * 60);
+/// The same for another attempt to save or load what the VTA gave.
+const APPLY_AGAIN_FIRST: Duration = Duration::from_secs(1);
+const APPLY_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
+/// How long to try it, before the VTA is asked for what it has now.
+const APPLY_FOR: Duration = Duration::from_secs(60 * 60);
+/// Longest to wait until the signer and the connections use changed keys.
+const TAKEN_UP_WITHIN: Duration = Duration::from_secs(10);
+/// Longest between two looks at the clock: it can be set, and a wait cannot.
+const LOOK_AT_THE_CLOCK: Duration = Duration::from_secs(60 * 60);
+
+/// Why the VTA gave no keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FetchError {
+    /// It says, with its proof, that the context has no DID whose keys may be
+    /// used.
+    Withdrawn,
+    /// It refuses the credential, or its access to the context.
+    Refused(String),
+    /// Anything else. It says nothing about the keys.
+    Failed(String),
+}
+
+/// Where the keys come from.
+#[async_trait]
+pub(crate) trait KeySource: Send + Sync {
+    /// The VTA and the context it asks.
+    fn released_by(&self) -> ReleasedBy;
+
+    /// The keys of `did`, which has to be the context's.
+    async fn fetch(&self, did: &str) -> Result<ContextSecretsRelease, FetchError>;
+}
+
+/// Where they are kept over a restart.
+#[async_trait]
+pub(crate) trait KeyStore: Send + Sync {
+    async fn save(&self, keys: &KeptKeys) -> Result<(), String>;
+}
+
+/// When the VTA may be asked: at once, then after a minute, and each time after
+/// twice as long, up to an hour. An hour in which it could have been asked and was
+/// not starts it again.
+#[derive(Debug)]
+struct Pace {
+    next: Instant,
+    wait: Duration,
+    last: Option<Instant>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            next: Instant::now(),
+            wait: ASK_AGAIN_FIRST,
+            last: None,
+        }
+    }
+
+    fn next(&self, urgent: bool) -> Instant {
+        match self.last {
+            Some(last) if urgent => self.next.min(last + ASK_AGAIN_URGENT),
+            _ => self.next,
+        }
+    }
+
+    fn asked(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.next) >= ASK_AGAIN_MAX {
+            self.wait = ASK_AGAIN_FIRST;
+        }
+        self.last = Some(now);
+        self.next = now + self.wait;
+        self.wait = (self.wait * 2).min(ASK_AGAIN_MAX);
+    }
+}
+
+/// Why a release was not taken up.
+enum NotTaken {
+    /// It is not one to use. Another may be.
+    Refused(String),
+    /// It could not be saved or loaded, and can be tried again.
+    Failed(String),
+}
+
+/// Whether the document lists a key the registry holds and does not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    No,
+    /// Beside another of its type that is in use.
+    Beside,
+    /// And no other of its type is in use.
+    WithoutAKey,
+}
+
+/// Keeps the held keys those the VTA and the DID document say.
+pub(crate) struct KeyFetch {
+    keys: HeldKeys,
+    document: OwnDocument,
+    source: Arc<dyn KeySource>,
+    store: Arc<dyn KeyStore>,
+    health: Arc<RegistryHealth>,
+    kept: KeptKeys,
+    /// Whether to ask though no key is missing: the start had no answer.
+    refresh: bool,
+    /// A release still to be saved and loaded, and when to try again.
+    pending: Option<(ContextSecretsRelease, Instant)>,
+    /// Since when it is.
+    pending_since: Option<Instant>,
+    apply_again: Duration,
+    /// The keys last reported as missing in a release.
+    reported: Vec<String>,
+}
+
+impl KeyFetch {
+    /// `kept`: the keys `keys` was made with; `fresh`: the VTA gave them at this
+    /// start.
+    pub(crate) fn new(
+        keys: HeldKeys,
+        document: OwnDocument,
+        source: Arc<dyn KeySource>,
+        store: Arc<dyn KeyStore>,
+        health: Arc<RegistryHealth>,
+        kept: KeptKeys,
+        fresh: bool,
+    ) -> Self {
+        Self {
+            refresh: !fresh || kept.incomplete(),
+            keys,
+            document,
+            source,
+            store,
+            health,
+            kept,
+            pending: None,
+            pending_since: None,
+            apply_again: APPLY_AGAIN_FIRST,
+            reported: Vec::new(),
+        }
+    }
+
+    pub(crate) fn spawn(self, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(self.run(shutdown))
+    }
+
+    async fn run(mut self, shutdown: CancellationToken) {
+        let mut document = self.document.subscribe();
+        let mut pace = Pace::new();
+        loop {
+            self.drop_expired().await;
+            let followed = document.borrow_and_update().clone();
+            let waits = self.waits_for_a_release(&followed);
+            // Without a document of a proven version no release can be checked.
+            let wants = followed.document.is_some()
+                && self.pending.is_none()
+                && (self.refresh || waits != Waits::No || !followed.missing_keys.is_empty());
+            let next = pace.next(waits == Waits::WithoutAKey);
+            let mut wake = Instant::now() + self.until_next_expiry();
+            if let Some((_, again)) = &self.pending {
+                wake = wake.min(*again);
+            } else if wants {
+                wake = wake.min(next);
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                changed = document.changed() => match changed {
+                    Ok(()) => continue,
+                    Err(_) => return,
+                },
+                _ = tokio::time::sleep_until(wake) => {}
+            }
+            if let Some((release, _)) = self.pending.take_if(|(_, at)| *at <= Instant::now()) {
+                self.take_up(release).await;
+            } else if wants && next <= Instant::now() {
+                pace.asked();
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    fetched = self.source.fetch(self.kept.did()) => self.answered(fetched).await,
+                }
+            }
+        }
+    }
+
+    async fn answered(&mut self, fetched: Result<ContextSecretsRelease, FetchError>) {
+        match fetched {
+            Ok(release) => self.take_up(release).await,
+            Err(FetchError::Withdrawn) => {
+                // Until a release is used: no failure to ask again takes it back.
+                self.health.set_keys_withdrawn(true);
+                error!(
+                    security_alert = true,
+                    did = self.kept.did(),
+                    "the VTA says that the registry's keys are withdrawn: its context has no DID \
+                     whose keys may be used. The registry goes on with the keys it holds. Stop \
+                     it, or give the context's DID new keys at the VTA"
+                );
+            }
+            Err(FetchError::Refused(e) | FetchError::Failed(e)) => {
+                let missing = &self.document.current().missing_keys;
+                if missing.is_empty() {
+                    info!(
+                        "the VTA gave no keys. None is missing, so the registry goes on with \
+                         those of an earlier start; the VTA is asked again: {e}"
+                    );
+                } else {
+                    warn!(
+                        ?missing,
+                        "the registry's DID document lists keys the registry does not hold, and \
+                         the VTA did not give them; it is asked again: {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the document lists a key that the registry holds without using it.
+    /// Only a release says that it may.
+    fn waits_for_a_release(&self, followed: &Followed) -> Waits {
+        let Some(listed) = followed.listed_keys() else {
+            return Waits::No;
+        };
+        let held = self.kept.held();
+        let lists = |key: &&HeldKey| listed.lists(key.secret());
+        let (used, unused): (Vec<_>, Vec<_>) = held
+            .iter()
+            .filter(lists)
+            .partition(|key| key.state() == KeyState::Active);
+        let kind = |key: &HeldKey| key.secret().get_key_type();
+        let alone = |key: &&HeldKey| !used.iter().any(|other| kind(other) == kind(key));
+        if unused.iter().any(alone) {
+            Waits::WithoutAKey
+        } else if unused.iter().any(|key| key.state() == KeyState::Staged) {
+            Waits::Beside
+        } else {
+            Waits::No
+        }
+    }
+
+    async fn take_up(&mut self, release: ContextSecretsRelease) {
+        let since = *self.pending_since.get_or_insert_with(Instant::now);
+        let applied = self.apply(&release).await;
+        if !matches!(applied, Err(NotTaken::Failed(_))) {
+            self.pending_since = None;
+            self.apply_again = APPLY_AGAIN_FIRST;
+        }
+        match applied {
+            Ok(()) => {
+                self.health.set_keys_withdrawn(false);
+                self.refresh = self.kept.incomplete();
+            }
+            Err(NotTaken::Refused(e)) => {
+                error!(
+                    did = self.kept.did(),
+                    version = release.bundle_version(),
+                    "the keys the VTA released are not used, and the registry goes on with \
+                     those it holds: {e}"
+                );
+            }
+            Err(NotTaken::Failed(e)) if since.elapsed() >= APPLY_FOR => {
+                error!(
+                    did = self.kept.did(),
+                    "the keys the VTA released could not be used for {APPLY_FOR:?}; it is asked \
+                     for those it has now: {e}"
+                );
+                self.pending_since = None;
+                self.apply_again = APPLY_AGAIN_FIRST;
+                self.refresh = true;
+            }
+            Err(NotTaken::Failed(e)) => {
+                error!(
+                    did = self.kept.did(),
+                    "the keys the VTA released are not used yet; trying again in {:?}: {e}",
+                    self.apply_again
+                );
+                self.pending = Some((release, Instant::now() + self.apply_again));
+                self.apply_again = (self.apply_again * 2).min(APPLY_AGAIN_MAX);
+            }
+        }
+    }
+
+    async fn apply(&mut self, release: &ContextSecretsRelease) -> Result<(), NotTaken> {
+        if release.is_empty() {
+            self.refresh = true;
+            return Err(NotTaken::Refused(
+                "the release has no keys, and the VTA is asked again".to_string(),
+            ));
+        }
+        self.document.read_again().await.map_err(|e| {
+            NotTaken::Failed(format!(
+                "the DID document they are checked against could not be read: {e}"
+            ))
+        })?;
+        let followed = self.document.current();
+        let (Some(document), Some(listed)) = (&followed.document, followed.listed_keys()) else {
+            return Err(NotTaken::Refused(
+                "no DID document of a proven version was read".to_string(),
+            ));
+        };
+        let document = under(document, release.did());
+        release.check_against(&document).map_err(|e| {
+            let version = followed.version.as_ref().map(|v| v.id.as_str());
+            NotTaken::Refused(format!(
+                "they are not those of version {} of the DID document: {e}",
+                version.unwrap_or_default()
+            ))
+        })?;
+        let after = self
+            .kept
+            .after(release, &self.source.released_by(), Some(&listed))
+            .map_err(NotTaken::Refused)?;
+        self.keys
+            .check(&listed, &after.kept.held())
+            .map_err(NotTaken::Refused)?;
+        self.report_missing(&after.missing);
+        for key in &after.destroyed {
+            warn!(
+                key = key.held().id(),
+                public = key.held().public(),
+                "the VTA no longer releases this key, and the DID document does not list it: it \
+                 is destroyed"
+            );
+        }
+        self.change(after.kept, &listed).await
+    }
+
+    /// Once for each set of them.
+    fn report_missing(&mut self, missing: &[KeptKey]) {
+        let ids: Vec<String> = missing.iter().map(|k| k.held().id().to_string()).collect();
+        if !ids.is_empty() && ids != self.reported {
+            warn!(
+                did = self.kept.did(),
+                keys = ?ids,
+                "the VTA did not release keys that the registry's DID document lists. The \
+                 registry keeps every key until the document drops them or the VTA releases \
+                 them, and asks the VTA again"
+            );
+        }
+        self.reported = ids;
+    }
+
+    /// Save `after`, then hold it.
+    async fn change(&mut self, after: KeptKeys, listed: &dyn Listed) -> Result<(), NotTaken> {
+        if after.same(&self.kept) {
+            return Ok(());
+        }
+        self.store.save(&after).await.map_err(|e| {
+            NotTaken::Failed(format!("they could not be saved for the next start: {e}"))
+        })?;
+        if let Err(e) = self.keys.change(listed, |_| after.held()).await {
+            // The next start is to find what is held now.
+            if let Err(e) = self.store.save(&self.kept).await {
+                error!("the keys held could not be saved again: {e}");
+            }
+            return Err(NotTaken::Failed(e.to_string()));
+        }
+        let ids = |keys: &KeptKeys| -> Vec<String> {
+            let ids = keys.keys().iter().map(|key| key.held().id().to_string());
+            ids.collect()
+        };
+        info!(
+            did = self.kept.did(),
+            before = ?ids(&self.kept),
+            now = ?ids(&after),
+            "the registry's private keys changed"
+        );
+        self.kept = after;
+        // Which keys are missing is known again once the follower has seen these.
+        if tokio::time::timeout(TAKEN_UP_WITHIN, self.keys.taken_up())
+            .await
+            .is_err()
+        {
+            warn!("a mediator connection has not taken up the registry's changed keys yet");
+        }
+        Ok(())
+    }
+
+    /// Destroy the replaced keys whose date has passed, once the document no
+    /// longer lists them.
+    async fn drop_expired(&mut self) {
+        if !self.kept.keys().iter().any(KeptKey::expired) {
+            return;
+        }
+        // Nothing proves the document of another method, which the registry does not
+        // follow: the VTA's date is all there is.
+        if !proves_versions(self.kept.did()) {
+            let after = self.kept.without(KeptKey::expired);
+            return self.drop_to(after, &NothingListed).await;
+        }
+        let Some(listed) = self.document.current().listed_keys() else {
+            return;
+        };
+        let over = |key: &KeptKey, listed: &dyn Listed| {
+            key.expired() && !listed.lists_for_any_use(key.held().secret())
+        };
+        if !self.kept.keys().iter().any(|key| over(key, &listed)) {
+            return;
+        }
+        if let Err(e) = self.document.read_again().await {
+            warn!(
+                "a key whose time is over is still held, since the DID document could not be \
+                 read to see that it is not listed: {e}"
+            );
+            return;
+        }
+        let Some(listed) = self.document.current().listed_keys() else {
+            return;
+        };
+        let after = self.kept.without(|key| over(key, &listed));
+        self.drop_to(after, &listed).await;
+    }
+
+    async fn drop_to(&mut self, after: KeptKeys, listed: &dyn Listed) {
+        if let Err(NotTaken::Refused(e) | NotTaken::Failed(e)) = self.change(after, listed).await {
+            warn!("a key whose time is over is still held: {e}");
+        }
+    }
+
+    fn until_next_expiry(&self) -> Duration {
+        let now = SystemTime::now();
+        let ends = self.kept.keys().iter().filter_map(KeptKey::hold_until);
+        ends.filter_map(|until| until.duration_since(now).ok())
+            .min()
+            .map_or(LOOK_AT_THE_CLOCK, |until| until.min(LOOK_AT_THE_CLOCK))
+    }
+}
+
+/// For a DID whose document the registry does not follow.
+struct NothingListed;
+
+impl Listed for NothingListed {
+    fn lists(&self, _: &Secret) -> bool {
+        false
+    }
+    fn may_list(&self, _: &Secret) -> bool {
+        false
+    }
+}
+
+/// `document` with its DID written as `did`. A `did:scid` can carry the place its
+/// log is read from (`?src=`), which the document leaves out and the ids of the
+/// released keys may not.
+fn under<'d>(document: &'d Value, did: &str) -> Cow<'d, Value> {
+    fn rename(value: &mut Value, old: &str, new: &str) {
+        match value {
+            Value::String(s) => {
+                if let Some(rest) = s.strip_prefix(old)
+                    && (rest.is_empty() || rest.starts_with('#'))
+                {
+                    *s = format!("{new}{rest}");
+                }
+            }
+            Value::Array(all) => all.iter_mut().for_each(|v| rename(v, old, new)),
+            Value::Object(all) => all.values_mut().for_each(|v| rename(v, old, new)),
+            _ => {}
+        }
+    }
+    match document["id"].as_str() {
+        Some(id) if id != did && same_reference(id, did) => {
+            let mut renamed = document.clone();
+            rename(&mut renamed, id, did);
+            Cow::Owned(renamed)
+        }
+        _ => Cow::Borrowed(document),
+    }
+}
+
+#[cfg(test)]
+mod tests;

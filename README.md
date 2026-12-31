@@ -403,7 +403,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `didDocument` | `ok`, `unverified`, `unreadable`, `refused`, `deactivated` | The last read of the registry's own published DID document. `unverified`: read, but its DID method (`did:web`, say) proves no version, so only the posture and the choice of signing key follow it, and the transports it advertises are checked. `unreadable`: the registry goes on with the last good one; degraded when that lasts over an hour. `refused` (degraded): the published document is older than one read before, or of another history, and the registry goes on with the last good one; the log gives the versions. `deactivated` (degraded): the DID is, for a `did:webvh`; a deactivated `did:scid` is `unreadable`. Absent when the registry has no DID, and until the first read. |
 | `didDocumentKeys` | `ok`, `missing` | Whether the registry holds every key its followed DID document lists for signing and key agreement; the log names those it lacks. Degraded when one is for key agreement, since messages sealed to it cannot be opened. Absent until a document with a proven version was read. |
 | `mediators` | a list | Only while the registry receives at more than one mediator ([Moving to another mediator](#moving-to-another-mediator)): the `did` of each, its `role` (`current`, `next` or `leaving`), its own `writes`, and `until` for one it is leaving. `writes` at the top level is then that of the `current` ones. |
-| `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are loaded only at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
+| `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are fetched from the VTA, or, without one, loaded at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
 | `tspRelationships` | `ok`, `full` | See `TR_TSP_MAX_RELATIONSHIPS`. |
 | `givenUpMessages` | number | Messages the DIDComm listener deleted from the mediator after they failed to be handled five times over at least ten minutes, since start. Present while the pickup listener runs. |
 
@@ -1206,13 +1206,54 @@ cache needs a configured backend** — or, for development only,
 these variables, and the registry cannot start while the VTA is unreachable.
 `TR_SECRETS_SEED` is read-only and cannot hold the cache.
 
+Releases before 0.32 kept the cache in the profile bundle's slot. It is emptied once the
+new one is written. A key there that the registry no longer uses is not destroyed, since
+the older cache does not say who gave it, but locked away under `lockedAway`, where no
+release reads it; the log names it. Erase it once you know that it is not needed.
+
 The registry's DID is a VTA-managed `did:webvh`; its keys can be rotated in place
 via the `registry/did/rotate` admin Trust Task (admin-DID + proof gated, by an
-admin that `ADMIN_AUTHORITIES` lists for the registry's own DID). The running
-registry keeps the keys it loaded at startup, so **restart it after any
-rotation**, wherever it was made. A current VTA refuses the task
-(`heldElsewhere`) because the registry holds the keys outside the VTA: rotate at
-the VTA instead, then restart the registry.
+admin that `ADMIN_AUTHORITIES` lists for the registry's own DID). A current VTA
+refuses the task (`heldElsewhere`) because the registry holds the keys outside the
+VTA: rotate at the VTA instead.
+
+**New keys need no restart.** When a new version of the registry's DID document
+lists a key the registry does not hold, or that the VTA released only ahead of the
+change, it asks the VTA for its keys. It uses them once it has read the document again,
+checked them against it and written them to the offline cache.
+It asks at once, then after a minute, two, four and so on, and at most once an hour
+from then on; every five minutes while it has no key in use of a type the document
+lists and holds one that waits. A replaced key goes on decrypting until the date the
+VTA gives, and is then destroyed. A key that a newer release leaves out and the
+document does not list is destroyed at once.
+
+When a release leaves out a key the document still lists, it is incomplete: the
+registry destroys nothing, uses the new keys beside the old ones, and only decrypts
+with a missing key that has been given a replacement. The log names the missing keys,
+and the VTA is asked again until the document drops them or the VTA gives them. A
+release older than the last one, as a VTA restored from a backup gives, is not used
+and logged as an error. To accept it, stop the registry, delete its offline cache
+([above](#identity-from-a-vta-vta)) and start it while the VTA can be reached; keys
+that only the cache has are then lost.
+
+When the VTA cannot be reached, refuses, or gives nothing
+or keys that do not fit the document, the registry keeps what it has. When the VTA
+says that the keys are withdrawn, `/health` is `degraded` until it releases keys again,
+and the log has a `security_alert`.
+
+A restart is still needed, after the change, when
+
+- the VTA does not serve `vta/contexts/secrets/2.0`;
+- the registry's DID is not a `did:webvh` or `did:scid`: no other method proves the
+  version of a document. The registry then reads the document at the start, when the
+  release leaves a key out, to see whether it is still listed;
+- the keys come from `PROFILE_CONFIG` or a secret store, not from a VTA.
+
+**What the registry may do at its VTA.** To fetch its keys, at startup and later, it
+needs only the right `context-secrets-release` for its context, over TSP or DIDComm;
+an administrator entry of the context with `key-export` serves as before. A VTA that
+does not serve `vta/contexts/secrets/2.0` is asked with 1.0, at startup only, and
+that needs `key-export`. `registry/did/rotate` needs an administrator entry.
 
 The registry reaches the VTA, at startup and for `registry/did/rotate`, over TSP,
 then DIDComm, then REST: TSP and DIDComm when the VTA's DID document names a
@@ -1779,8 +1820,9 @@ out unsigned and `/health` is `degraded`. Going on with the previous document
 instead would sign with keys that document's controller has taken out.
 
 Keys the document lists and the registry does not hold never sign. The log names
-them and `/health` reports `"didDocumentKeys": "missing"`. Restart the registry
-once its key store holds them.
+them and `/health` reports `"didDocumentKeys": "missing"`. A registry with a VTA
+[asks it for them](#identity-from-a-vta-vta); restart any other once its key store
+holds them.
 
 Give a new key an id of its own. A mediator connection finds a key by its id alone,
 over DIDComm and TSP, so of two keys with one id only one opens messages, and those
@@ -1849,8 +1891,9 @@ also warns at each start while the document names another mediator than
 The registry's own DID document decides which of its keys sign Trust Task
 replies, and with how many algorithms. The registry reads the published
 document at startup and every five minutes, so a changed posture, or a key
-taken out of the document, is followed without a restart. (New private keys
-still need one.)
+taken out of the document, is followed without a restart. New private keys are
+fetched from the VTA, if [the registry has one](#identity-from-a-vta-vta); others
+need a restart.
 
 - **By role.** A key signs only when the document lists it under
   `authentication`, and under `keyRoles.operational` when the document has

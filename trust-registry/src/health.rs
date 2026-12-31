@@ -239,6 +239,7 @@ struct DidDocument {
     holds_keys: Option<bool>,
     cannot_decrypt: bool,
     unsaved: bool,
+    keys_withdrawn: bool,
 }
 
 #[derive(Default)]
@@ -490,6 +491,12 @@ impl RegistryHealth {
         write(&self.did_document).unsaved = unsaved;
     }
 
+    /// Record whether the VTA says that the registry's keys may no longer be used.
+    #[cfg(feature = "vta")]
+    pub(crate) fn set_keys_withdrawn(&self, withdrawn: bool) {
+        write(&self.did_document).keys_withdrawn = withdrawn;
+    }
+
     /// Current write-path status, as `/health` reports it.
     #[must_use]
     pub fn write_status(&self) -> WriteStatus {
@@ -690,6 +697,9 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
     let stale = document
         .read_at
         .is_some_and(|at| at.elapsed() > DID_DOCUMENT_STALE_AFTER);
+    if document.keys_withdrawn {
+        return Some("the VTA says the registry's keys are withdrawn; see the registry's log");
+    }
     match document.state? {
         DidDocumentState::Refused => Some(
             "the published DID document is older than one read before, or of another history; \

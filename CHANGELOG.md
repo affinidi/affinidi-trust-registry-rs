@@ -97,10 +97,25 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   restart; `HeldKeys::taken_up` waits until all have. A change that would leave the
   registry without a key its DID document lists is refused. Of two keys with one id
   a connection uses only one.
-  The registry itself does not change its keys yet.
+- **New private keys from the VTA need no restart** (`vta` feature, `did:webvh` and
+  `did:scid`). When the followed DID document lists a key the registry does not hold,
+  or holds only ahead of its use, the registry fetches its keys with
+  `vta/contexts/secrets/2.0`, reads the document again, checks them against it, writes
+  them to the offline cache and uses them. A replaced key decrypts until the date the
+  VTA gives. A release that lacks a key the document lists destroys nothing, and one
+  older than the last is not used. See
+  [Identity from a VTA](README.md#identity-from-a-vta-vta).
 
 ### Changed
 
+- **The startup fetch uses `vta/contexts/secrets/2.0`** when the VTA serves it, and
+  1.0 otherwise. With 2.0 the right `context-secrets-release` is enough; an
+  administrator entry with `key-export` serves as before. A start with an answer that
+  has no key to sign with, or none to decrypt with, goes on with the kept keys if they
+  have one. The offline cache keeps the state of each key, and a cache that an
+  earlier release left in the profile bundle's slot is no longer read once the new one
+  is written. A key there that the registry no longer uses is not destroyed but locked
+  away, under `lockedAway`; the log names it.
 - **Breaking:** `messaging::service::start_managed_delivery` and `build_messaging`
   take the relationship store ready made, opened by the new
   `messaging::service::SharedRelationships`, which also runs its maintenance:
@@ -181,8 +196,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 ### Breaking
 
 - `trust-registry`: `configs::vta::startup_profile_json` is replaced by
-  `startup_profile`, which returns a `ProfileConfig`. A hybrid TSP key has no
-  serialised private form, so a profile passed on as JSON lost it.
+  `startup_profile`, which takes the `VtaSecretCache` by value and returns a
+  `ProfileConfig` and the `VtaKeys` for the new field `DidcommConfig::vta_keys`. A
+  hybrid TSP key has no serialised private form, so a profile passed on as JSON lost
+  it. `VtaSecretCache` no longer implements `SecretCache`.
 - `trust-registry`: `configs::ServerConfig` has a new public field,
   `min_crypto_posture` (`Option<CryptoPosture>`, default `None`: the DID
   document alone decides). A host that lists every field adds it; one that uses

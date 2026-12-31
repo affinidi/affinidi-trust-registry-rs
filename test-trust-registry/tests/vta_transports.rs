@@ -1,7 +1,7 @@
 //! The registry's calls to its VTA over a mediator (`--features vta`, and `tsp`
 //! for those over TSP).
 //!
-//! A stand-in for the VTA answers `contexts/secrets/1.0` and `rotate-keys/1.0` on
+//! A stand-in for the VTA answers `contexts/secrets/1.0` or 2.0 and `rotate-keys/1.0` on
 //! a test mediator, and the registry's own `startup_profile` and `rotate_did`
 //! reach it there. The stand-in's DID document names the mediator, which is all
 //! the registry has to find it by.
@@ -10,7 +10,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use affinidi_messaging_sdk::messages::fetch::FetchOptions;
@@ -22,6 +22,7 @@ use trust_registry::configs::vta::{RotateError, VtaConfig, rotate_did};
 use trust_tasks_didcomm::ENVELOPE_TYPE;
 use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 use trust_tasks_rs::{ErrorPayload, RejectReason, TrustTask};
+use vta_sdk::trust_tasks::{TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0};
 
 /// The DID whose keys the stand-in holds.
 const REGISTRY: &str = "did:webvh:QmRegistry:example.com";
@@ -30,7 +31,16 @@ const REGISTRY: &str = "did:webvh:QmRegistry:example.com";
 async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviour) -> Value {
     let refusal = behaviour.refusal;
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    let reply = if request.type_uri.to_string().contains("/contexts/secrets/") {
+    let sealed = behaviour.sealed.load(SeqCst);
+    let task = request.type_uri.to_string();
+    let reply = if sealed && task.contains("/trust-task-discovery/") {
+        serde_json::to_value(request.respond_with(
+            id,
+            json!({ "supportedTypes": [TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0] }),
+        ))
+    } else if sealed && task == TASK_CONTEXTS_SECRETS_2_0 {
+        serde_json::to_value(request.respond_with(id, sealed_keys(vta, request).await))
+    } else if task == TASK_CONTEXTS_SECRETS_1_0 {
         // The keys of the context's DID: here, the registry's one signing key.
         let key = Secret::generate_ed25519(None, Some(&[42; 32]));
         serde_json::to_value(request.respond_with(
@@ -44,7 +54,7 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
                 }],
             }),
         ))
-    } else if !request.type_uri.to_string().contains("/rotate-keys/") {
+    } else if !task.contains("/rotate-keys/") {
         // The reachability check: any answer will do.
         serde_json::to_value(request.reject_with(
             id,
@@ -95,9 +105,55 @@ async fn answer(vta: &TestUser, request: &TrustTask<Value>, behaviour: &Behaviou
     .expect("sign the reply")
 }
 
-/// What the stand-in does with a rotation.
+/// The registry's keys, one of them staged, sealed as `vta/contexts/secrets/2.0`
+/// has them.
+async fn sealed_keys(vta: &TestUser, request: &TrustTask<Value>) -> Value {
+    use vta_sdk::sealed_transfer::{
+        AssertionProof, ContextSecretsSealed, InMemoryNonceStore, MlKem1024PublicKey,
+        ProducerAssertion, Recipient, SealedPayloadV1, armor, seal_payload_to,
+    };
+    let key = |name: &str, seed: u8, state: &str| {
+        let key = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        json!({
+            "keyId": format!("{REGISTRY}#{name}"),
+            "keyType": "ed25519",
+            "privateKeyMultibase": key.get_private_keymultibase().unwrap(),
+            "state": state,
+        })
+    };
+    let keys = json!({
+        "did": REGISTRY,
+        "bundleVersion": 3,
+        "secrets": [key("key-0", 42, "active"), key("key-1", 43, "staged")],
+    });
+    let keys = ContextSecretsSealed::new(serde_json::from_value(keys).expect("a bundle"));
+    let digest = keys.bundle_digest().expect("a digest");
+    let sealing_key = request.payload["sealingKey"].as_str().expect("a key");
+    let sealed = seal_payload_to(
+        &Recipient::MlKem1024(MlKem1024PublicKey::from_multibase(sealing_key).unwrap()),
+        *uuid::Uuid::new_v4().as_bytes(),
+        ProducerAssertion {
+            producer_did: vta.did.clone(),
+            proof: AssertionProof::PinnedOnly,
+        },
+        &SealedPayloadV1::ContextSecrets(Box::new(keys)),
+        &InMemoryNonceStore::new(),
+    )
+    .await
+    .expect("sealed");
+    json!({
+        "did": REGISTRY,
+        "bundleVersion": 3,
+        "bundleDigest": digest,
+        "sealedSecrets": armor::encode(&sealed),
+    })
+}
+
+/// What the stand-in does.
 #[derive(Default)]
 struct Behaviour {
+    /// It serves `vta/contexts/secrets/2.0` too, and says so when asked.
+    sealed: AtomicBool,
     refusal: Option<&'static str>,
     /// It rotates, fails afterwards, and says so.
     fails_after_rotating: bool,
@@ -140,14 +196,18 @@ const NEVER: u64 = u64::MAX;
 
 /// Answer every Trust Task sent to `vta`, each once.
 async fn serve(env: Arc<TestEnvironment>, vta: TestUser, behaviour: Arc<Behaviour>) {
-    // Fetching does not delete.
+    // Fetching does not delete, and gives ten by default.
+    let everything = FetchOptions {
+        limit: 100,
+        ..Default::default()
+    };
     #[cfg(feature = "tsp")]
     let mut frames = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     loop {
         let fetched = env
             .atm
-            .fetch_messages(&vta.profile, &FetchOptions::default())
+            .fetch_messages(&vta.profile, &everything)
             .await
             .expect("fetch messages");
         for item in fetched.success {
@@ -575,9 +635,9 @@ async fn a_vta_that_offers_tsp_is_reached_over_tsp() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store = secret_store::secrets_config_from_env().expect("no secret store configured");
-    let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
     for _ in 0..2 {
-        let profile = vta::startup_profile(&s.config, &cache)
+        let cache = vta::VtaSecretCache::new(store.clone(), dir.path().to_path_buf());
+        let (profile, _) = vta::startup_profile(&s.config, cache)
             .await
             .expect("the keys");
         assert_eq!(profile.did, REGISTRY);
@@ -587,7 +647,43 @@ async fn a_vta_that_offers_tsp_is_reached_over_tsp() {
     assert_eq!(did, REGISTRY);
 
     let seen = s.behaviour.over_tsp.lock().unwrap().clone();
-    assert_eq!(seen.len(), 3, "{seen:?}");
+    // Each start asks what the VTA serves, then for the keys.
+    assert_eq!(seen.len(), 5, "{seen:?}");
     assert!(seen.iter().all(|(_, tsp)| *tsp), "{seen:?}");
+    s.end().await;
+}
+
+/// A VTA that serves `vta/contexts/secrets/2.0` is asked with nothing else, at the
+/// first start and at one after it stopped serving 2.0: that one goes on with the
+/// kept keys. A staged key is not among those that sign.
+#[cfg(feature = "tsp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "routed round-trip through the mediator; run with --ignored"]
+async fn the_keys_come_sealed_and_are_never_asked_for_in_the_old_way_again() {
+    use trust_registry::configs::{secret_store, vta};
+
+    let behaviour = Behaviour::default();
+    behaviour.sealed.store(true, SeqCst);
+    let env = TestEnvironment::spawn().await.expect("spawn test mediator");
+    let user = env.add_user("vta").await.expect("add the VTA");
+    let s = setup_with(env, user, 17, "didcomm", behaviour).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let start = async || {
+        let mut store = secret_store::secrets_config_from_env().expect("none configured");
+        store.allow_plaintext = true;
+        let cache = vta::VtaSecretCache::new(store, dir.path().to_path_buf());
+        let (profile, _) = vta::startup_profile(&s.config, cache).await.expect("keys");
+        let ids = profile.secrets.iter().map(|key| key.id.clone());
+        ids.collect::<Vec<_>>()
+    };
+    let active = [format!("{REGISTRY}#key-0")];
+    assert_eq!(start().await, active);
+    s.behaviour.sealed.store(false, SeqCst);
+    assert_eq!(start().await, active);
+
+    let seen = s.behaviour.over_tsp.lock().unwrap().clone();
+    let asked = |uri: &str| seen.iter().filter(|(task, _)| task == uri).count();
+    assert_eq!(asked(TASK_CONTEXTS_SECRETS_2_0), 2, "{seen:?}");
+    assert_eq!(asked(TASK_CONTEXTS_SECRETS_1_0), 0, "{seen:?}");
     s.end().await;
 }

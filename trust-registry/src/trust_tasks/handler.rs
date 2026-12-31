@@ -377,6 +377,8 @@ pub struct TaskHandler {
     /// The VTA `did/rotate` rotates through, loaded with the configuration.
     #[cfg(feature = "vta")]
     vta: Option<Arc<crate::configs::vta::VtaConfig>>,
+    #[cfg(feature = "vta")]
+    own_document: Option<crate::own_did::OwnDocument>,
 }
 
 impl TaskHandler {
@@ -410,6 +412,8 @@ impl TaskHandler {
             reply_signer: None,
             #[cfg(feature = "vta")]
             vta: None,
+            #[cfg(feature = "vta")]
+            own_document: None,
         }
     }
 
@@ -418,6 +422,17 @@ impl TaskHandler {
     #[cfg(feature = "vta")]
     pub fn with_vta(mut self, vta: Option<Arc<crate::configs::vta::VtaConfig>>) -> Self {
         self.vta = vta;
+        self
+    }
+
+    /// Read the registry's DID document at once after `did/rotate`, which
+    /// publishes a new one.
+    #[cfg(feature = "vta")]
+    pub(crate) fn with_own_document(
+        mut self,
+        own_document: Option<crate::own_did::OwnDocument>,
+    ) -> Self {
+        self.own_document = own_document;
         self
     }
 
@@ -1205,6 +1220,9 @@ impl TaskHandler {
                             .with_retryable(failure.transient);
                         doc.reject_with(new_id(), payload)
                     })?;
+                    if let Some(own_document) = &self.own_document {
+                        own_document.refresh();
+                    }
                     let response: Result<$resp, _> = <$resp>::builder()
                         .did(did)
                         .new_scid(new_scid)

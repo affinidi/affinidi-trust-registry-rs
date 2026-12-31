@@ -32,7 +32,7 @@
 //!
 //! Nothing here depends on the rest of the registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -122,11 +122,16 @@ impl std::fmt::Debug for HeldKey {
 
 /// What the identity's DID document lists. Only one whose version is proven may
 /// allow a key to go.
-pub trait Listed {
+pub trait Listed: Sync {
     /// Whether the document lists `key` for the use it has, with its public key.
     fn lists(&self, key: &Secret) -> bool;
     /// Whether it may: also when it lists the id with a key that cannot be read.
     fn may_list(&self, key: &Secret) -> bool;
+    /// The same for every use a document can list a key for, also one the identity
+    /// does not have. A key listed for any is not out of use.
+    fn lists_for_any_use(&self, key: &Secret) -> bool {
+        self.may_list(key)
+    }
 }
 
 /// Why the keys did not change.
@@ -221,6 +226,14 @@ impl HeldKeys {
 
     /// Hold `keys` as they were before a restart.
     pub fn with_states(keys: Vec<HeldKey>) -> Self {
+        for id in shared_ids(&keys) {
+            warn!(
+                key = id,
+                "the key store holds two active keys with this id. The reply signer and the \
+                 mediator connections can use different ones, and no key can be changed until \
+                 one of the two is gone"
+            );
+        }
         Self {
             current: Arc::new(watch::Sender::new(Numbered {
                 change: 1,
@@ -313,6 +326,14 @@ impl HeldKeys {
         Ok(resolver)
     }
 
+    /// Whether [`change`](Self::change) would accept `after`.
+    ///
+    /// # Errors
+    /// Why not.
+    pub fn check(&self, document: &dyn Listed, after: &[HeldKey]) -> Result<(), String> {
+        keeps_what_is_needed(&self.current(), after, document)
+    }
+
     /// Hold what `edit` makes of the keys held now. `document` is the one of the
     /// newest proven version: read it just before.
     ///
@@ -372,6 +393,16 @@ impl HeldKeys {
     }
 }
 
+/// The ids that more than one active key has.
+fn shared_ids(keys: &[HeldKey]) -> Vec<&str> {
+    let active = keys.iter().filter(|key| key.state == KeyState::Active);
+    let mut seen = HashSet::new();
+    active
+        .map(HeldKey::id)
+        .filter(|id| !seen.insert(*id))
+        .collect()
+}
+
 /// The keys a connection gets. It knows a key by its id alone, so of two keys
 /// with the same id it gets one: the active one, else the later.
 fn by_id(keys: &[HeldKey]) -> HashMap<&str, &HeldKey> {
@@ -423,15 +454,16 @@ fn keeps_what_is_needed(
         if others.iter().any(|other| other.public == key.public) {
             return Err(format!("it holds {} twice", key.id()));
         }
-        // The connections would have one of them, and the signer perhaps the other.
-        let same_id = |other: &HeldKey| other.id() == key.id();
-        if is_active(&key) && others.iter().filter(is_active).any(same_id) {
-            return Err(format!("two active keys have the id {}", key.id()));
-        }
+    }
+    // The connections would have one of them, and the signer perhaps the other.
+    if let Some(id) = shared_ids(after).first() {
+        return Err(format!("two active keys have the id {id}"));
     }
     let stays: Vec<&HeldKey> = after.iter().filter(is_active).collect();
     for gone in before.iter().filter(is_active) {
-        if stays.iter().any(|key| key.public == gone.public) || !document.may_list(&gone.secret) {
+        // Under another id it does not answer to the one the document lists.
+        let same = |key: &&HeldKey| key.public == gone.public && key.id() == gone.id();
+        if stays.iter().any(same) || !document.may_list(&gone.secret) {
             continue;
         }
         let replaces = |key: &&HeldKey| {
@@ -769,6 +801,47 @@ mod tests {
                 assert_ne!(loaded(&resolver, &id(kind)).await, Some(new.public.clone()));
             }
         }
+    }
+
+    /// The same key under another id is no longer the one the document lists.
+    #[tokio::test]
+    async fn a_listed_key_keeps_its_id() {
+        for (kind, make) in KINDS {
+            let mut all = one_of_each();
+            let keys = HeldKeys::new(&all);
+            let before = states(&keys);
+            let renamed = HeldKey::new(make(&id("renamed"), 1), Active);
+            let rename = |held: &[HeldKey]| -> Vec<HeldKey> {
+                let others = held.iter().filter(|k| k.id() != id(kind)).cloned();
+                others.chain([renamed.clone()]).collect()
+            };
+            let refused = keys.change(&Lists(all.clone()), rename).await;
+            assert!(matches!(refused, Err(ChangeError::Refused(_))), "{kind}");
+            assert_eq!(states(&keys), before);
+            // Once the document lists it under the new id, it is.
+            all.retain(|k| k.id != id(kind));
+            all.push(renamed.secret.clone());
+            keys.change(&Lists(all), rename).await.unwrap();
+        }
+    }
+
+    /// A key store can hold two active keys with one id.
+    #[test]
+    fn active_keys_that_share_an_id_are_found() {
+        let key = |name, seed, state| {
+            HeldKey::new(
+                Secret::generate_ed25519(Some(&id(name)), Some(&[seed; 32])),
+                state,
+            )
+        };
+        let keys = [
+            key("a", 1, Active),
+            key("a", 2, Staged),
+            key("b", 3, Active),
+            key("b", 4, Active),
+        ];
+        assert_eq!(shared_ids(&keys), [id("b")]);
+        assert!(shared_ids(&keys[..3]).is_empty());
     }
 
     /// Waiting for a change ends when each user of the keys has taken up that one,

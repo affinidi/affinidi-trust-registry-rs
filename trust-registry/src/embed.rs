@@ -712,7 +712,7 @@ impl TrustRegistryBuilder {
         if let Some(signer) = &signer {
             health.attach_reply_signer(signer.clone());
         }
-        let held_keys = HeldKeys::new(&self.config.didcomm_config.profile_config.secrets);
+        let held_keys = held_keys(&self.config.didcomm_config);
         // Before the verifier, which holds callers to the document's posture.
         let follower = signer
             .clone()
@@ -826,6 +826,28 @@ impl TrustRegistryBuilder {
             follower.spawn(shutdown.clone());
             own_document
         });
+        #[cfg(feature = "vta")]
+        if let Some(own_document) = &own_document
+            && self.config.didcomm_config.fetches_keys()
+            && let (Some(vta), Some(vta_keys)) = (
+                &self.config.didcomm_config.vta,
+                &self.config.didcomm_config.vta_keys,
+            )
+        {
+            if vta_keys.withdrawn() {
+                health.set_keys_withdrawn(true);
+            }
+            crate::key_fetch::KeyFetch::new(
+                held_keys.clone(),
+                own_document.clone(),
+                vta.clone(),
+                vta_keys.clone(),
+                health.clone(),
+                vta_keys.at_start().clone(),
+                vta_keys.fresh(),
+            )
+            .spawn(shutdown.clone());
+        }
 
         let tasks = write_task_handler(
             &self.config,
@@ -835,6 +857,8 @@ impl TrustRegistryBuilder {
             &audit,
             signer.as_ref(),
         );
+        #[cfg(feature = "vta")]
+        let tasks = tasks.with_own_document(own_document.clone());
         let query_tasks = query_task_handler(
             &self.config,
             &capabilities,
@@ -859,6 +883,18 @@ impl TrustRegistryBuilder {
             mediators,
         })
     }
+}
+
+/// The keys to start with: those of the profile, or, when the VTA gave them, with
+/// the state it gave each.
+fn held_keys(config: &crate::configs::DidcommConfig) -> HeldKeys {
+    #[cfg(feature = "vta")]
+    if config.fetches_keys()
+        && let Some(keys) = &config.vta_keys
+    {
+        return HeldKeys::with_states(keys.at_start().held());
+    }
+    HeldKeys::new(&config.profile_config.secrets)
 }
 
 /// The capabilities the standalone service compiles in.

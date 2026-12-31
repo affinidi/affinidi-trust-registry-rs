@@ -1,0 +1,271 @@
+//! Asking the VTA for the registry's keys, at the start and while it runs, and
+//! keeping them.
+//!
+//! With `vta/contexts/secrets/2.0`, whose answer is sealed to this request and
+//! says the state of each key. It needs no more at the VTA than the right
+//! `context-secrets-release` for the one context; an administrator's
+//! `key-export` serves too. Version 1.0 is asked for only at the start, and only
+//! of a VTA that does not serve 2.0 and never gave this context's keys with it:
+//! after any answer to 2.0, a refusal included, the same keys must not be asked
+//! for with less protection (2.0, producer item 2).
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::OwnedMutexGuard;
+use tracing::{info, warn};
+use vta_sdk::client::{ContextSecretsRelease, VtaClient};
+use vta_sdk::did_secrets::DidSecretsBundle;
+use vta_sdk::error::VtaError;
+use vta_sdk::integration::authenticate;
+use vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
+
+use super::kept::ReleasedBy;
+use super::{KeptKeys, VtaConfig, VtaSecretCache, log_transport, turn_to_connect};
+use crate::key_fetch::{FetchError, KeySource, KeyStore};
+
+/// Longest to reach the VTA while the registry runs. The connect divides it among
+/// the transports.
+const CONNECT_WITHIN: Duration = Duration::from_secs(15);
+/// The same at the start, which has nothing else to do.
+const CONNECT_AT_START_WITHIN: Duration = Duration::from_secs(30);
+/// Longest to wait for the connection to close, after the answer.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+
+/// The registry's one connection to its VTA.
+struct Connection {
+    client: VtaClient,
+    _turn: OwnedMutexGuard<()>,
+}
+
+impl Connection {
+    async fn open(vta: &VtaConfig, within: Duration) -> Result<Self, FetchError> {
+        let turn = turn_to_connect(&vta.credential.did).await;
+        let mut config = vta.service_config();
+        config.auth.timeout = Some(within);
+        let client = authenticate(&config).await.map_err(failed)?;
+        log_transport("the registry's keys", &client, vta.transports);
+        Ok(Self {
+            client,
+            _turn: turn,
+        })
+    }
+
+    async fn close(self) {
+        let client = self.client;
+        let closing = tokio::spawn(async move { client.shutdown().await });
+        if tokio::time::timeout(CLOSE_WITHIN, closing).await.is_err() {
+            warn!("the connection to the VTA was not closed within {CLOSE_WITHIN:?}");
+        }
+    }
+}
+
+fn failed(e: VtaError) -> FetchError {
+    match e {
+        // The SDK makes it only from a refusal whose proof is the VTA's.
+        VtaError::ContextKeysWithdrawn(_) => FetchError::Withdrawn,
+        e if e.is_auth() => FetchError::Refused(e.to_string()),
+        e => FetchError::Failed(e.to_string()),
+    }
+}
+
+/// Run `asking` to its end in a task of its own: given up half-way, the
+/// connection would stay open and push out the next one.
+async fn finish<T: Send + 'static>(
+    asking: impl Future<Output = Result<T, FetchError>> + Send + 'static,
+) -> Result<T, FetchError> {
+    tokio::spawn(asking)
+        .await
+        .unwrap_or_else(|e| Err(FetchError::Failed(e.to_string())))
+}
+
+#[async_trait]
+impl KeySource for VtaConfig {
+    fn released_by(&self) -> ReleasedBy {
+        ReleasedBy {
+            vta: self.credential.vta_did.clone(),
+            context: self.context_id.clone(),
+        }
+    }
+
+    async fn fetch(&self, did: &str) -> Result<ContextSecretsRelease, FetchError> {
+        let (vta, did) = (self.clone(), did.to_string());
+        finish(async move {
+            let connection = Connection::open(&vta, CONNECT_WITHIN).await?;
+            let answer = connection
+                .client
+                .fetch_context_secrets_sealed(&vta.context_id, Some(&did))
+                .await;
+            connection.close().await;
+            answer.map_err(failed)
+        })
+        .await
+    }
+}
+
+/// What the VTA gives at the start.
+pub(super) enum Given {
+    Release(ContextSecretsRelease),
+    /// By `vta/contexts/secrets/1.0`.
+    Bundle(DidSecretsBundle),
+}
+
+/// Ask for the keys of whichever DID the context has. `sealed_before`: they were
+/// given with 2.0 before.
+pub(super) async fn at_start(vta: &VtaConfig, sealed_before: bool) -> Result<Given, FetchError> {
+    let vta = vta.clone();
+    finish(async move {
+        let connection = Connection::open(&vta, CONNECT_AT_START_WITHIN).await?;
+        let given = ask_at_start(&connection.client, &vta.context_id, sealed_before).await;
+        connection.close().await;
+        given.map_err(failed)
+    })
+    .await
+}
+
+async fn ask_at_start(
+    client: &VtaClient,
+    context: &str,
+    sealed_before: bool,
+) -> Result<Given, VtaError> {
+    // Found out without asking for keys.
+    let sealed = sealed_before || {
+        match client
+            .supported_trust_tasks(&["vta/contexts/secrets/*"])
+            .await
+        {
+            Ok(served) => {
+                let mut served = served.supported_types.iter();
+                served.any(|uri| uri == TASK_CONTEXTS_SECRETS_2_0)
+            }
+            // An older VTA, that cannot say either.
+            Err(VtaError::UnsupportedTaskType { .. }) => false,
+            Err(e) => return Err(e),
+        }
+    };
+    if sealed {
+        let release = client.fetch_context_secrets_sealed(context, None).await;
+        return release.map(Given::Release);
+    }
+    info!("the VTA does not serve vta/contexts/secrets/2.0; asking with 1.0");
+    let bundle = client.fetch_did_secrets_bundle(context).await;
+    bundle.map(Given::Bundle)
+}
+
+/// The keys the registry started with, and where it keeps them.
+pub struct VtaKeys {
+    cache: VtaSecretCache,
+    start: KeptKeys,
+    /// Whether the VTA gave them at this start; else they are from the cache.
+    fresh: bool,
+    /// Whether it said, with its proof, that they are withdrawn.
+    withdrawn: bool,
+}
+
+impl std::fmt::Debug for VtaKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VtaKeys")
+            .field("start", &self.start)
+            .field("fresh", &self.fresh)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VtaKeys {
+    pub(super) fn new(
+        cache: VtaSecretCache,
+        start: KeptKeys,
+        fresh: bool,
+        withdrawn: bool,
+    ) -> Self {
+        Self {
+            cache,
+            start,
+            fresh,
+            withdrawn,
+        }
+    }
+
+    pub(crate) fn at_start(&self) -> &KeptKeys {
+        &self.start
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.withdrawn
+    }
+}
+
+#[async_trait]
+impl KeyStore for VtaKeys {
+    async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
+        // Warned about at the start: the next start asks the VTA again.
+        if self.cache.check().is_err() {
+            return Ok(());
+        }
+        self.cache.save(keys).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+    use vta_sdk::client::loopback::LoopbackSink;
+    use vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_1_0;
+
+    use super::*;
+
+    /// A VTA that serves these versions; `None`: it does not say which.
+    struct Vta {
+        serves: Option<Vec<&'static str>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl LoopbackSink for Vta {
+        fn dispatch(&self, uri: &str, _: &Value) -> Result<Value, VtaError> {
+            self.asked.lock().unwrap().push(uri.to_string());
+            if uri == TASK_CONTEXTS_SECRETS_1_0 {
+                return Ok(json!({ "did": "did:web:registry.example", "secrets": [] }));
+            }
+            match &self.serves {
+                Some(serves) => Ok(json!({ "supportedTypes": serves })),
+                None => Err(VtaError::UnsupportedTaskType {
+                    type_uri: uri.to_string(),
+                    served_versions: Vec::new(),
+                }),
+            }
+        }
+    }
+
+    /// Whether keys were given with 1.0, and whether it was asked for them.
+    async fn start(serves: Option<Vec<&'static str>>, sealed_before: bool) -> (bool, bool) {
+        let vta = Arc::new(Vta {
+            serves,
+            asked: Mutex::default(),
+        });
+        let client = VtaClient::loopback(vta.clone() as Arc<dyn LoopbackSink>);
+        let given = ask_at_start(&client, "registry", sealed_before).await;
+        let asked = vta.asked.lock().unwrap();
+        let classical = asked.iter().any(|uri| uri == TASK_CONTEXTS_SECRETS_1_0);
+        (matches!(given, Ok(Given::Bundle(_))), classical)
+    }
+
+    /// 1.0 is asked only of a VTA that serves no other and never gave the keys with
+    /// 2.0. That the request with 2.0 fails here, for want of an identity to sign
+    /// with, makes no difference.
+    #[tokio::test]
+    async fn keys_are_asked_with_1_0_only_when_2_0_is_not_served() {
+        let both = || Some(vec![TASK_CONTEXTS_SECRETS_1_0, TASK_CONTEXTS_SECRETS_2_0]);
+        let old = || Some(vec![TASK_CONTEXTS_SECRETS_1_0]);
+        assert_eq!(start(both(), false).await, (false, false));
+        assert_eq!(start(old(), true).await, (false, false));
+        assert_eq!(start(None, true).await, (false, false));
+        assert_eq!(start(old(), false).await, (true, true));
+        assert_eq!(start(None, false).await, (true, true));
+    }
+}
