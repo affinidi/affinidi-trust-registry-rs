@@ -107,6 +107,20 @@ Online, the same flags work with `pnm contexts create`.
 - The context must not already have a DID. To provision again, create a fresh
   context or delete this one.
 
+**A VTA at key assurance level 2** refuses that grant, because at level 2 only an
+administrator of the whole VTA may create the registry's DID and its administrator. Make
+the setup key one, for the time of the setup only:
+
+```bash
+pnm contexts create --id trust-registry --name "Trust Registry"
+pnm acl create --did <setup DID> --role admin --claim-by 1h
+```
+
+The entry names no context, so it is valid for all of them: it lapses after the hour, and
+phase 2 replaces it with an administrator of this one context. Check that afterwards with
+`pnm acl list`. The setup key can do anything at the VTA until then, so keep it on the
+machine that runs phase 2.
+
 ### H3 — Registry: provision (VTA running)
 
 Write the phase-2 file. A commented copy is in
@@ -164,6 +178,39 @@ phase-1 setup key is spent: delete it.
 
 Load `vta.env` (or set the same variables) and start `trust-registry`. Part B
 covers the remaining options, such as the offline cache.
+
+### H5 — Raise the registry's DID to key assurance level 2 (optional)
+
+At level 2 the VTA changes the registry's keys step by step, and a running registry
+follows without a restart. It takes a registry of 0.33 or later. Do this in the order
+given, once, and plan a short interruption for step 2.
+
+```bash
+# 1. Let the credential read this context's keys and no more, then restart the registry.
+pnm acl update <admin DID> --capabilities memory-read,context-secrets-release
+
+# 2. Raise the DID, and restart the registry at once.
+pnm did-mgmt dids upgrade --did <registry DID> --previous-keys keep \
+  --acknowledge-holder-break
+
+# 3. From now on: change a key.
+pnm did-mgmt key-changes rotate --did <registry DID> operational
+pnm did-mgmt key-changes list
+```
+
+- **Step 1** comes first because the VTA refuses to change keys that the registry last
+  loaded with the wider right (`vta/dids:heldElsewhere`), until it has loaded them again.
+  `<admin DID>` is the `admin_did` that `setup` printed. Use step 3 from
+  then on, not `registry/did/rotate`.
+- **Step 2** gives the DID new keys at once, and the VTA does not tell the registry.
+  Restarted right away, the registry could be reached again after about one second in our
+  trial. Left running, it takes the new keys by itself, but only when it next reads its DID
+  document: almost five minutes in the same trial. Until then it answers over REST, and
+  messages do not reach it. `--acknowledge-holder-break` says that you accept this.
+- **Step 3** waits 24 hours between publishing the new key and using it. The registry
+  needs nothing from you in that time.
+- To go back to 0.32, give the credential the wider right again first
+  (`--capabilities-all`). Without it, 0.32 starts only on the keys in its cache.
 
 ### In a VTA farm pipeline
 
@@ -476,6 +523,7 @@ refused with `permissionDenied`.
 |---|---|
 | Headless, phase 1: setup key | `trust-registry setup --setup-key-out setup-key.json --context <ctx>` |
 | Headless, VTA grant (offline) | `vta contexts create --id <ctx> --name "Trust Registry" --admin-did <setup DID> --admin-expires 1h --admin-handoff` |
+| Headless, grant at a VTA at level 2 | `pnm contexts create --id <ctx> --name "Trust Registry"`, then `pnm acl create --did <setup DID> --role admin --claim-by 1h` |
 | Headless, phase 2: provision | `trust-registry setup --from vta-setup.toml` |
 | Point PNM at a VTA | `export VTA_URL=https://vta.example.com` |
 | TR operator: make recipient request | `pnm bootstrap request --out tr-request.json --label trust-registry` |
