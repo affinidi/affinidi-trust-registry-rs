@@ -273,7 +273,7 @@ impl KeptKeys {
             did: self.did.clone(),
             by: self.by.clone(),
             version: self.version,
-            incomplete: None,
+            incomplete: self.incomplete.clone(),
             keys: Vec::new(),
             withdrawn,
             revoked: self.revoked.clone(),
@@ -387,8 +387,13 @@ impl KeptKeys {
                  A VTA restored from a backup gives such a one"
             ));
         }
-        let released = loaded(release)?;
+        let mut released = loaded(release)?;
         self.refuses(&released)?;
+        // One whose date has passed is not taken again, though the VTA still has it.
+        released.retain(|key| {
+            let over = |d: &dyn Listed| key.expired() && !d.lists_for_any_use(key.held.secret());
+            !document.is_some_and(over) || self.keys.iter().any(|held| held.same_key(key))
+        });
         let newer = before.is_none_or(|before| version > before);
         let holder = release.shows_holder_of_record();
         let withdraws = |key: &KeptKey| newer && (key.is_active() || holder);

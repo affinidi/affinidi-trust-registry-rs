@@ -350,9 +350,8 @@ impl VtaSecretCache {
     /// Keep `keys`, and only these: a cache in the older place would bring back a
     /// key that went.
     ///
-    /// The older place does not say which VTA gave its keys. When `keys` were
-    /// withdrawn, those there are therefore not destroyed, which nobody could
-    /// undo, but locked away: where they are, under a name no release reads.
+    /// # Errors
+    /// They could not be written, or withdrawn ones are still in the older place.
     async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
         if self.read_only() {
             return Err("the TR_SECRETS_SEED store is read-only; no VTA cache written".into());
@@ -606,7 +605,8 @@ pub async fn startup_profile(
                     security_alert = true,
                     did = kept.did(),
                     keys = ?ids,
-                    "the VTA has withdrawn the registry's keys. They are destroyed"
+                    "the VTA has withdrawn the registry's keys. They are destroyed, except in \
+                     an older cache that does not say who gave them"
                 );
                 *kept = kept.withdraw();
                 if let Err(e) = cache.save(kept).await {
@@ -959,12 +959,12 @@ mod tests {
         assert!(now.is_withdrawn());
 
         let given = release::Given::Bundle(bundle);
-        let again = starting_with(given, Some(&now), &vta.released_by());
+        let again = starting_with(given, Some(&now), &vta.released_by(), None);
         assert!(matches!(again, Err(FetchError::Failed(e)) if e.contains("withdrawn")));
         let new = Secret::generate_ed25519(None, Some(&[2; 32]));
         let given = bundle_of(vec![entry("key-1", "ed25519", exported(&new))]);
         let given = release::Given::Bundle(given);
-        let back = starting_with(given, Some(&now), &vta.released_by()).expect("new keys");
+        let back = starting_with(given, Some(&now), &vta.released_by(), None).expect("new keys");
         assert!(!back.is_withdrawn());
     }
 

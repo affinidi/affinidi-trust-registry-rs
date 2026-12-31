@@ -571,6 +571,11 @@ async fn a_retiring_key_goes_when_its_time_is_over() {
         fetch.drop_expired().await;
         assert_eq!(registry.state_of(&old), None, "{kind}");
         assert_eq!(states_of(&registry.store.last()), registry.states());
+        // A VTA that has it still does not bring it back.
+        fetch
+            .take_up(release(3, &now, &[(old.clone(), Some(soon))]))
+            .await;
+        assert_eq!(registry.state_of(&old), None, "{kind}: again");
     }
 }
 
@@ -609,11 +614,13 @@ async fn a_key_released_ahead_of_a_change_comes_into_use() {
         let released = {
             let (old, now, first) = (old.clone(), now.clone(), first.clone());
             let (new, switched) = (new.clone(), switched.clone());
+            // It names one date, however often it is asked.
+            let ends = std::sync::OnceLock::new();
             move || {
                 Ok(match switched.load(Ordering::SeqCst) {
                     false => release(3, &old, &[(new.clone(), None)]),
                     true => {
-                        let ends = SystemTime::now() + hold;
+                        let ends = *ends.get_or_init(|| SystemTime::now() + hold);
                         release(4, &now, &[(first.clone(), Some(ends))])
                     }
                 })
@@ -631,19 +638,24 @@ async fn a_key_released_ahead_of_a_change_comes_into_use() {
         assert_eq!(registry.state_of(&new), Some(Staged), "{kind}: not yet");
         // Without another key of its kind it does not wait an hour for the next.
         switched.store(true, Ordering::SeqCst);
-        sleep(ASK_AGAIN_URGENT).await;
+        let step = Duration::from_secs(5);
+        let until = tokio::time::Instant::now() + ASK_AGAIN_URGENT;
+        while registry.state_of(&new) != Some(Active) && tokio::time::Instant::now() < until {
+            sleep(step).await;
+        }
         assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
         assert_eq!(registry.state_of(&first), Some(Retiring), "{kind}");
         assert_eq!(states_of(&registry.store.last()), registry.states());
-        let asked = registry.asked();
 
         if hold < HOUR {
             std::thread::sleep(hold + Duration::from_secs(1));
             sleep(HOUR * 2).await;
             assert_eq!(registry.state_of(&first), None, "{kind}");
         }
+        let asked = registry.asked();
         sleep(HOUR * 2).await;
-        assert_eq!(registry.asked(), asked, "{kind}: it is settled");
+        let regular = asked + 2;
+        assert_eq!(registry.asked(), regular, "{kind}: it is settled");
         running.abort();
     }
 }

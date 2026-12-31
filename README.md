@@ -1255,9 +1255,9 @@ then
   `TR_MIN_CRYPTO_POSTURE` asks for more than a classical posture;
 - logs a `security_alert`, and `/health` is `degraded`.
 
-A cache that a release before 0.32 left in the profile bundle's slot does not say who
-gave its keys. It is not destroyed but locked away there, under `lockedAway`, where no
-release reads it; the log names the keys. Erase it once you know that it is not needed.
+Keys in a cache that a release before 0.32 left in the profile bundle's slot are not
+destroyed but locked away there, as [above](#identity-from-a-vta-vta), since that cache
+does not say who gave them.
 
 The registry cannot erase other copies: earlier versions and backups that the secret store
 keeps, and what an operator put into `PROFILE_CONFIG` or a profile bundle. Destroy
@@ -1268,8 +1268,8 @@ most an hour apart, and comes back by itself once the DID document lists them; a
 restart asks at once. A DID other than a `did:webvh` or `did:scid` needs the restart.
 
 A key that the DID document marks as `revoked` is destroyed as soon as the registry
-follows that version, whatever the VTA releases, and is not used again. When that leaves
-no key in use, the registry stops as above.
+follows that version, whatever the VTA releases, and is not used again; in that older
+cache too. When that leaves no key in use, the registry stops as above.
 
 Only a context that gave the registry its keys, or that has its DID, can withdraw
 them. When another says so, `TR_VTA_CONTEXT_ID` or the credential is wrong: the
