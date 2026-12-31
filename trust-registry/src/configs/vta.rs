@@ -100,6 +100,9 @@ pub const VTA_CACHE_SUFFIX: &str = "-vta-cache";
 /// Subdirectory of the data directory the plaintext-file cache is kept in.
 pub const VTA_CACHE_DIR: &str = "vta-cache";
 
+/// Where the older cache keeps keys that are not used and have no recorded source.
+const LOCKED_AWAY: &str = "lockedAway";
+
 const DEFAULT_ALIAS: &str = "Trust Registry";
 
 /// The VTA settings, resolved once while the configuration loads.
@@ -325,7 +328,7 @@ impl VtaSecretCache {
                  where releases before it kept the cache"
             ),
         }
-        let kept = self.in_older_place().await?;
+        let (_, kept) = self.in_older_place().await?;
         warn!(
             "using the VTA offline cache found in the profile bundle's slot; the next keys the \
              VTA gives are written to its own slot, and it is emptied"
@@ -334,12 +337,14 @@ impl VtaSecretCache {
     }
 
     /// The cache that releases before it had its own slot wrote where the profile
-    /// bundle lives. Anything else there, such as a provisioned profile, is not
-    /// one.
-    async fn in_older_place(&self) -> Option<KeptKeys> {
+    /// bundle lives, as it is there and read. Anything else there, such as a
+    /// provisioned profile, is not one.
+    async fn in_older_place(&self) -> Option<(serde_json::Value, KeptKeys)> {
         let json = secret_store::read_profile(&self.store, &self.data_dir).await;
-        let kept = KeptKeys::from_json(&json.ok()??).ok()?;
-        (!kept.keys().is_empty()).then_some(kept)
+        let json = json.ok()??;
+        let kept = KeptKeys::from_json(&json).ok()?;
+        let json = serde_json::from_str(&json).ok()?;
+        (!kept.keys().is_empty()).then_some((json, kept))
     }
 
     /// Keep `keys`, and only these: a cache in the older place would bring back a
@@ -350,15 +355,49 @@ impl VtaSecretCache {
         }
         let (cfg, dir) = self.slot();
         secret_store::write_profile(&cfg, &dir, &keys.to_json()?).await?;
-        let Some(older) = self.in_older_place().await else {
-            return Ok(());
-        };
-        let empty = serde_json::json!({ "did": older.did(), "secrets": [] }).to_string();
         // The keys are kept all the same, and the next time tries it again.
-        if let Err(e) = secret_store::write_profile(&self.store, &self.data_dir, &empty).await {
+        if let Err(e) = self.empty_older_place(keys).await {
             error!(
                 "an older VTA cache in the profile bundle's slot could not be emptied, so keys \
                  that are no longer in use can still be there: {e}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Have no release find a key in the older place, now that `keys` are in the
+    /// cache's own.
+    ///
+    /// The older place does not say who gave its keys. So one that is not among
+    /// `keys` is not destroyed, which nobody could undo, but locked away: it stays
+    /// there, under a name no release reads.
+    async fn empty_older_place(&self, keys: &KeptKeys) -> Result<(), String> {
+        let Some((json, older)) = self.in_older_place().await else {
+            return Ok(());
+        };
+        let extra: Vec<&KeptKey> = older
+            .keys()
+            .iter()
+            .filter(|key| !keys.has(key.held().public()))
+            .collect();
+        let mut locked = json[LOCKED_AWAY].as_array().cloned().unwrap_or_default();
+        for key in &extra {
+            locked.push(key.to_value()?);
+        }
+        let mut emptied = serde_json::json!({ "did": older.did(), "secrets": [] });
+        if !locked.is_empty() {
+            emptied[LOCKED_AWAY] = locked.into();
+        }
+        secret_store::write_profile(&self.store, &self.data_dir, &emptied.to_string()).await?;
+        if !extra.is_empty() {
+            let ids: Vec<&str> = extra.iter().map(|key| key.held().id()).collect();
+            warn!(
+                did = older.did(),
+                keys = ?ids,
+                "an older VTA cache in the profile bundle's slot has keys the registry no longer \
+                 uses, without a record of who gave them. They are not destroyed but locked away \
+                 there, under `{LOCKED_AWAY}`, where no release reads them. Erase them once you \
+                 know that they are not needed"
             );
         }
         Ok(())
@@ -975,8 +1014,25 @@ mod tests {
         assert!(same_keys(&loaded, &kept(2)));
 
         // Once the cache has its own slot, no key comes back from the older one,
-        // even when that slot is lost.
-        cache.save(&kept(1)).await.expect("stored");
+        // even when that slot is lost. A key that is not kept is locked away there;
+        // one that is kept leaves nothing.
+        let in_place = async || {
+            let read = secret_store::read_profile(&store, dir.path()).await;
+            read.expect("read").expect("something")
+        };
+        let private = &bundle(2).secrets[0].private_key_multibase;
+        cache.save(&kept(2)).await.expect("stored");
+        assert!(!in_place().await.contains(private.as_str()));
+        secret_store::write_profile(&store, dir.path(), &legacy)
+            .await
+            .expect("written");
+        for _ in 0..2 {
+            cache.save(&kept(1)).await.expect("stored");
+            let place: serde_json::Value = serde_json::from_str(&in_place().await).expect("json");
+            assert_eq!(place["secrets"], serde_json::json!([]));
+            let locked = &place[LOCKED_AWAY][0]["private_key_multibase"];
+            assert_eq!(locked, &serde_json::json!(private));
+        }
         std::fs::remove_dir_all(dir.path().join(VTA_CACHE_DIR)).expect("removed");
         assert!(cache.load().await.is_none());
     }

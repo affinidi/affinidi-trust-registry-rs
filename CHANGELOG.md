@@ -112,8 +112,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   1.0 otherwise. With 2.0 the right `context-secrets-release` is enough; an
   administrator entry with `key-export` serves as before. A start with an answer that
   has no key to sign with, or none to decrypt with, goes on with the kept keys if they
-  have one. The offline cache keeps the state of each key and empties a cache that
-  an earlier release left in the profile bundle's slot.
+  have one. The offline cache keeps the state of each key, and a cache that an
+  earlier release left in the profile bundle's slot is no longer read once the new one
+  is written. A key there that the registry no longer uses is not destroyed but locked
+  away, under `lockedAway`; the log names it.
 - **Breaking:** `messaging::service::start_managed_delivery` and `build_messaging`
   take the relationship store ready made, opened by the new
   `messaging::service::SharedRelationships`, which also runs its maintenance:

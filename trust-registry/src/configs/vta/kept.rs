@@ -61,6 +61,11 @@ impl KeptKey {
         &self.held
     }
 
+    /// As a cache keeps it.
+    pub(super) fn to_value(&self) -> Result<serde_json::Value, String> {
+        serde_json::to_value(&self.entry).map_err(|e| e.to_string())
+    }
+
     /// Whether it retires and its hold is over.
     pub(crate) fn expired(&self) -> bool {
         !self.state.keep_at(SystemTime::now())
@@ -250,6 +255,10 @@ impl KeptKeys {
 
     pub(crate) fn keys(&self) -> &[KeptKey] {
         &self.keys
+    }
+
+    pub(super) fn has(&self, public: &str) -> bool {
+        self.keys.iter().any(|key| key.held.public() == public)
     }
 
     pub(crate) fn held(&self) -> Vec<HeldKey> {
