@@ -36,7 +36,7 @@ use vta_sdk::error::VtaError;
 use vta_sdk::integration::authenticate;
 use vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody;
 
-use super::{CONNECTION, VtaConfig, log_transport};
+use super::{VtaConfig, log_transport, turn_to_connect};
 
 /// How long a request waits for its rotation. Inside the DIDComm and TSP
 /// handlers' limit (30 s), so that the answer is given, and recorded, by us.
@@ -253,7 +253,7 @@ impl Rotation {
         config.auth.timeout = Some(CONNECT_WITHIN);
         let reach = async {
             let webvh_did = webvh_log_did(&self.did).await?;
-            let turn = CONNECTION.lock().await;
+            let turn = turn_to_connect(&vta.credential.did).await;
             let client = authenticate(&config).await.map_err(|e| not_reached(&e))?;
             Ok((webvh_did, client, turn))
         };

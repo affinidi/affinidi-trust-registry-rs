@@ -6666,6 +6666,7 @@ dependencies = [
  "trust-tasks-rs",
  "trust-tasks-tsp",
  "uuid",
+ "vta-sdk",
 ]
 
 [[package]]

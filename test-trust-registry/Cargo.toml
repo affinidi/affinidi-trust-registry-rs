@@ -61,6 +61,8 @@ trust-tasks-didcomm.workspace = true
 trust-tasks-tsp.workspace = true
 trust-tasks-proof.workspace = true
 affinidi-time.workspace = true
+# The stand-in for a VTA seals the keys it gives, as a VTA does.
+vta-sdk = { workspace = true, features = ["sealed-transfer"] }
 # A source of the registry's own DID document, for the mediator move tests.
 async-trait.workspace = true
 uuid.workspace = true

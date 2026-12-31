@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::MutexGuard;
+use tokio::sync::OwnedMutexGuard;
 use tracing::{info, warn};
 use vta_sdk::client::{ContextSecretsRelease, VtaClient};
 use vta_sdk::did_secrets::DidSecretsBundle;
@@ -21,7 +21,7 @@ use vta_sdk::integration::authenticate;
 use vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
 
 use super::kept::ReleasedBy;
-use super::{CONNECTION, KeptKeys, VtaConfig, VtaSecretCache, log_transport};
+use super::{KeptKeys, VtaConfig, VtaSecretCache, log_transport, turn_to_connect};
 use crate::key_fetch::{FetchError, KeySource, KeyStore};
 
 /// Longest to reach the VTA while the registry runs. The connect divides it among
@@ -35,12 +35,12 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// The registry's one connection to its VTA.
 struct Connection {
     client: VtaClient,
-    _turn: MutexGuard<'static, ()>,
+    _turn: OwnedMutexGuard<()>,
 }
 
 impl Connection {
     async fn open(vta: &VtaConfig, within: Duration) -> Result<Self, FetchError> {
-        let turn = CONNECTION.lock().await;
+        let turn = turn_to_connect(&vta.credential.did).await;
         let mut config = vta.service_config();
         config.auth.timeout = Some(within);
         let client = authenticate(&config).await.map_err(failed)?;
