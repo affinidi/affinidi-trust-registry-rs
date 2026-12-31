@@ -411,7 +411,8 @@ impl KeptKeys {
             }
             let revoked = |change: &Change| change.revokes(&key.held);
             let why = match self.why_given_up(public) {
-                None if self.change.as_ref().is_some_and(revoked) => {
+                // Its id is not proof for good: a later key can have it.
+                None | Some(Why::Withdrawn) if self.change.as_ref().is_some_and(revoked) => {
                     "the VTA has said that it is revoked"
                 }
                 None => return true,

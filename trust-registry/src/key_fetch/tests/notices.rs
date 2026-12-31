@@ -709,3 +709,63 @@ async fn a_notice_that_cannot_be_read_brings_the_keys() {
     assert_eq!(registry.answers(), [""; 0]);
     stop.cancel();
 }
+
+/// Keys come back after a withdrawal when the document lists them, but not one that the
+/// VTA has revoked since, though it was not held any more when the notice came.
+#[tokio::test(start_paused = true)]
+async fn a_key_revoked_after_a_withdrawal_does_not_come_back() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let revoked = make(kind, kind, 1);
+        let (vta, answer) = given(Err(FetchError::Withdrawn));
+        let (registry, mut fetch) = Registry::new(&all, true, answer);
+        *registry.vta.context_did.lock().unwrap() = Ok(None);
+        fetch.answered(Err(FetchError::Withdrawn)).await;
+        assert!(registry.states().is_empty(), "{kind}");
+        let stop = registry.hearing(fetch).await;
+        *vta.lock().unwrap() = Ok(release(4, &all, &[]));
+        let revoke = json!({ "changeId": OTHER, "phase": "revoke", "revoke": [revoked.id] });
+        registry.is_told(revoke).await;
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&revoked), None, "{kind}");
+        assert_eq!(registry.states().len(), all.len() - 1, "{kind}");
+        assert_eq!(registry.answers(), ["revoked"], "{kind}");
+        stop.cancel();
+    }
+}
+
+/// A new key takes the place of a signing key only when the document lists it for
+/// signing. Until then the old one stays, also when the release lacks it.
+#[tokio::test(start_paused = true)]
+async fn a_new_key_not_listed_for_signing_replaces_none() {
+    for kind in ["signing", "pq-signing"] {
+        for old_signs in [true, false] {
+            let all = one_of_each();
+            let (old, new) = (make(kind, kind, 1), make(kind, "new", 2));
+            let now = replaced(&all, kind, &new);
+            let ahead = [(new.clone(), None)];
+            let (vta, answer) = given(Ok(release(3, &all, &ahead)));
+            let (registry, mut fetch) = Registry::new(&all, true, answer);
+            fetch.take_up(release(3, &all, &ahead)).await;
+            let stop = registry.hearing(fetch).await;
+            let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
+            let mut document = document(&both);
+            let signs = document["authentication"].as_array_mut().unwrap();
+            signs.retain(|id| *id != json!(new.id) && (old_signs || *id != json!(old.id)));
+            document["assertionMethod"] = json!([old.id]);
+            registry.document.follow(Followed {
+                document: Some(Arc::new(document)),
+                version: Some(DocumentVersion {
+                    number: 2,
+                    id: "2-Qm".to_string(),
+                }),
+                missing_keys: Vec::new(),
+            });
+            *vta.lock().unwrap() = Ok(release(4, &now, &[]));
+            registry.is_told(switch(&new)).await;
+            assert_eq!(registry.state_of(&old), Some(Active), "{kind} {old_signs}");
+            assert_eq!(registry.answers(), [""; 0], "{kind} {old_signs}");
+            stop.cancel();
+        }
+    }
+}
