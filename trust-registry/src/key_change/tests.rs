@@ -60,6 +60,7 @@ fn unsigned(did: &str, issued_at: u64, with: Value) -> Value {
     })
 }
 
+/// By `key`, under its own DID as the issuer.
 async fn signed(document: &Value, key: &Secret) -> Value {
     sign_trust_task(document, key, SignOptions::new())
         .await
@@ -132,9 +133,14 @@ async fn only_the_vtas_word_about_these_keys_counts() {
             .is_ok()
     );
 
-    let mut cases = vec![good.clone(), signed(&good, &vta_key(2)).await];
+    // Another's word, under its own name or the VTA's.
+    let mut others = good.clone();
+    others["issuer"] = json!(vta_key(2).id.split_once('#').unwrap().0);
+    let others = signed(&others, &vta_key(2)).await;
+    let mut renamed = others.clone();
+    renamed["issuer"] = json!(vta_did());
+    let mut cases = vec![good.clone(), others, renamed];
     for (at, value) in [
-        ("/issuer", json!("did:web:other.example")),
         ("/recipient", json!("did:web:other.example")),
         ("/type", json!(ADOPTED)),
         ("/payload/did", json!("did:webvh:QmB:other.example")),
@@ -145,7 +151,7 @@ async fn only_the_vtas_word_about_these_keys_counts() {
         *other.pointer_mut(at).unwrap() = value;
         cases.push(signed(&other, &vta_key(1)).await);
     }
-    // Another key's word under the VTA's name.
+    // Changed on the way.
     let mut forged = signed(&good, &vta_key(1)).await;
     forged["payload"]["retire"] = json!([format!("{DID}#new")]);
     cases.push(forged);
@@ -232,7 +238,7 @@ async fn a_challenge_is_answered_with_each_kind_of_key() {
             Secret::generate_ed25519(Some(&id("a")), Some(&[seed; 32])),
             Secret::generate_ml_dsa_65(Some(&id("b")), Some(&[seed; 32])),
             Secret::generate_x25519(Some(&id("c")), Some(&[seed; 32])).unwrap(),
-            Secret::generate_ml_kem_1024(Some(&id("d")), Some(&[seed; 64])),
+            Secret::generate_mlkem768_x25519(Some(&id("d")), Some(&[seed; 32])),
         ]
     };
     let keys = make(1);
@@ -282,6 +288,15 @@ async fn a_challenge_is_answered_with_each_kind_of_key() {
             .await
             .is_err()
     );
+
+    // Not yet: the SDK opens a challenge only with the seed of such a key.
+    let kem = Secret::generate_ml_kem_1024(Some(&id("e")), Some(&[1; 64]));
+    let with = json!({
+        "phase": "deliver", "add": [kem.id], "challenges": [challenge(CHANGE, &kem)],
+    });
+    let change = follow(notice(DID, now(), with).await).await;
+    let why = change.answer(DID, "digest", &held(&[kem])).await;
+    assert!(why.unwrap_err().contains("expanded form"));
 }
 
 /// Which signing keys a `switch` replaces is noted once, when it is first heard, and

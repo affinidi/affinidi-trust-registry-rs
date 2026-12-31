@@ -524,9 +524,13 @@ fn open(
         KeyType::MlKem768X25519 => open(OpeningKey::XWing(&XWingSecret::from_bytes(*exactly(
             bytes,
         )?))),
-        KeyType::MlKem1024 => open(OpeningKey::MlKem1024(&MlKem1024Secret::from_bytes(
-            *exactly(bytes)?,
-        ))),
+        KeyType::MlKem1024 => {
+            // The VTA releases the expanded key, and the SDK opens only with the seed.
+            let seed: &[u8; 64] = bytes.try_into().map_err(|_| {
+                "this release cannot prove an ML-KEM-1024 key in its expanded form".to_string()
+            })?;
+            open(OpeningKey::MlKem1024(&MlKem1024Secret::from_bytes(*seed)))
+        }
         _ => Err("nothing can be sealed to a key of this type".to_string()),
     }
 }

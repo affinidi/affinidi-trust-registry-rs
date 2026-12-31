@@ -524,6 +524,14 @@ impl KeptKeys {
         for key in &mut released {
             self.hold_as_long_as_said(key);
         }
+        // A signing key that retired was destroyed, and does not come back.
+        released.retain(|key| {
+            let retired = |change: &Change| change.takes_away(&key.held);
+            key.hold_until().is_none()
+                || key.held.decrypts()
+                || self.keys.iter().any(|held| held.same_key(key))
+                || !self.change.as_ref().is_some_and(retired)
+        });
         let taken = released.clone();
         // One whose date has passed is not taken again, though the VTA still has it.
         released.retain(|key| {

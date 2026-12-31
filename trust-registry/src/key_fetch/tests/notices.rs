@@ -63,6 +63,14 @@ impl Registry {
     }
 }
 
+/// What the VTA hears once the new key is held. The SDK cannot prove an ML-KEM-1024 key.
+fn loaded(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "pq-agreement" => &[],
+        _ => &["loaded"],
+    }
+}
+
 fn deliver(new: &Secret) -> Value {
     json!({ "phase": "deliver", "add": [new.id], "challenges": [challenge(CHANGE, new)] })
 }
@@ -100,18 +108,19 @@ async fn a_change_is_followed_and_answered_step_by_step() {
 
         registry.is_told(deliver(&new)).await;
         assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
-        let loaded = registry.vta.answers.lock().unwrap()[0].clone();
-        assert_eq!(loaded["changeId"], CHANGE);
-        let digest = vta
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .bundle_digest()
-            .to_string();
-        assert_eq!(loaded["bundleDigest"], json!(digest));
-        assert_eq!(loaded["proofs"].as_array().unwrap().len(), 1);
-        assert_eq!(registry.answers(), ["loaded"], "{kind}");
+        if let Some(loaded) = registry.vta.answers.lock().unwrap().first() {
+            let digest = vta
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bundle_digest()
+                .to_string();
+            assert_eq!(loaded["changeId"], CHANGE);
+            assert_eq!(loaded["bundleDigest"], json!(digest));
+            assert_eq!(loaded["proofs"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(registry.answers(), loaded(kind), "{kind}");
 
         let hold = in_an_hour();
         registry.publishes(2, &both);
@@ -181,7 +190,7 @@ async fn nothing_is_answered_before_it_is_true() {
             *vta.lock().unwrap() = Ok(release(4, &all, &ahead));
             sleep(HOUR * 2).await;
             assert_eq!(registry.state_of(&new), Some(Staged), "{kind} {case}");
-            assert_eq!(registry.answers(), ["loaded"], "{kind} {case}");
+            assert_eq!(registry.answers(), loaded(kind), "{kind} {case}");
             stop.cancel();
         }
     }
@@ -205,7 +214,7 @@ async fn a_restart_goes_on_with_the_change() {
         let (registry, fetch) = restarted(&registry);
         let stop = registry.hearing(fetch).await;
         sleep(SOON).await;
-        assert_eq!(registry.answers(), ["loaded"], "{kind}");
+        assert_eq!(registry.answers(), loaded(kind), "{kind}");
         assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
         stop.cancel();
     }
@@ -293,13 +302,16 @@ async fn only_a_replaced_signing_key_may_be_missing() {
             let (old, new) = (make(kind, kind, 1), make(kind, "new", 2));
             let now = replaced(&all, kind, &new);
             let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
-            let (_, answer) = given(Ok(release(4, &now, &[])));
+            let ahead = [(new.clone(), None)];
+            let (vta, answer) = given(Ok(release(3, &all, &ahead)));
             let (registry, mut fetch) = Registry::new(&all, true, answer);
             fetch
                 .take_up(release(3, &all, &[(new.clone(), None)]))
                 .await;
             let stop = registry.hearing(fetch).await;
             registry.publishes(2, &both);
+            sleep(SOON).await;
+            *vta.lock().unwrap() = Ok(release(4, &now, &[]));
             if told {
                 registry.is_told(switch(&new)).await;
             } else {
@@ -325,7 +337,7 @@ async fn an_answer_is_sent_until_it_is_settled() {
     for (says, again) in [
         (Ok(Answered::Recorded), false),
         (refused("unknownChange"), false),
-        (refused("staleBundle"), true),
+        (refused("bundleMismatch"), true),
         (Err("down".to_string()), true),
     ] {
         let (_, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
