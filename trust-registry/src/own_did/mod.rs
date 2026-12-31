@@ -310,7 +310,10 @@ impl Follower {
             };
             let read = read.and_then(|published| self.take(published));
             for answer in waiting {
-                let _ = answer.send(read.as_ref().map(|()| ()).map_err(ToString::to_string));
+                let _ = answer.send(match &read {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                });
             }
             let delay = match read {
                 Ok(()) => {
