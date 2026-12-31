@@ -109,6 +109,21 @@ impl OwnDocument {
     }
 }
 
+#[cfg(test)]
+impl OwnDocument {
+    /// One that nothing but [`follow`](Self::follow) changes.
+    pub(crate) fn fixed(followed: Followed) -> Self {
+        Self {
+            current: Arc::new(watch::Sender::new(Arc::new(followed))),
+            wake: Arc::default(),
+        }
+    }
+
+    pub(crate) fn follow(&self, followed: Followed) {
+        self.current.send_replace(Arc::new(followed));
+    }
+}
+
 /// Reads the document and has the registry act on it. The only writer of
 /// everything it changes.
 pub(crate) struct Follower {
@@ -116,6 +131,8 @@ pub(crate) struct Follower {
     source: Arc<dyn DocumentSource>,
     signer: ReplySigner,
     keys: HeldKeys,
+    /// Whether the registry asks its VTA for a key it misses.
+    fetches_keys: bool,
     /// For [`run`](Self::run), from the beginning: a host can change the keys
     /// before the task first runs.
     user: Option<User>,
@@ -164,6 +181,10 @@ impl Follower {
             source: source.unwrap_or_else(|| Arc::new(read::Network::default())),
             signer,
             keys,
+            #[cfg(feature = "vta")]
+            fetches_keys: config.didcomm_config.fetches_keys(),
+            #[cfg(not(feature = "vta"))]
+            fetches_keys: false,
             user: Some(user),
             document: None,
             health,
@@ -528,12 +549,16 @@ impl Follower {
             return;
         }
         if !followed.missing_keys.is_empty() {
+            let next = if self.fetches_keys {
+                "The VTA is asked for them"
+            } else {
+                "Restart the registry once its key store holds them"
+            };
             warn!(
                 did = self.signer.did(),
                 keys = ?followed.missing_keys,
                 "the registry's DID document lists keys the registry does not hold: it does not \
-                 sign with them and cannot open messages sealed to them. Restart the registry \
-                 once its key store holds them"
+                 sign with them and cannot open messages sealed to them. {next}"
             );
         }
         self.health

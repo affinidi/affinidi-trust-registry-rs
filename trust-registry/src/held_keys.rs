@@ -122,7 +122,7 @@ impl std::fmt::Debug for HeldKey {
 
 /// What the identity's DID document lists. Only one whose version is proven may
 /// allow a key to go.
-pub trait Listed {
+pub trait Listed: Sync {
     /// Whether the document lists `key` for the use it has, with its public key.
     fn lists(&self, key: &Secret) -> bool;
     /// Whether it may: also when it lists the id with a key that cannot be read.
@@ -319,6 +319,14 @@ impl HeldKeys {
         resolver.try_insert_vec(&secrets).await?;
         *slot = Some(resolver.clone());
         Ok(resolver)
+    }
+
+    /// Whether [`change`](Self::change) would accept `after`.
+    ///
+    /// # Errors
+    /// Why not.
+    pub fn check(&self, document: &dyn Listed, after: &[HeldKey]) -> Result<(), String> {
+        keeps_what_is_needed(&self.current(), after, document)
     }
 
     /// Hold what `edit` makes of the keys held now. `document` is the one of the

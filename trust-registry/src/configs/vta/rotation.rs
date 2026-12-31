@@ -36,7 +36,7 @@ use vta_sdk::error::VtaError;
 use vta_sdk::integration::authenticate;
 use vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody;
 
-use super::{VtaConfig, log_transport};
+use super::{CONNECTION, VtaConfig, log_transport};
 
 /// How long a request waits for its rotation. Inside the DIDComm and TSP
 /// handlers' limit (30 s), so that the answer is given, and recorded, by us.
@@ -214,8 +214,8 @@ impl Rotation {
         }
         match &outcome {
             Ok(_) => warn!(
-                "the keys of {} were rotated at the VTA; restart the registry, which still \
-                 decrypts and signs with the old ones",
+                "the keys of {} were rotated at the VTA; the registry takes them up when it has \
+                 read the new DID document",
                 self.did
             ),
             Err(e) if e.outcome_unknown => error!(
@@ -253,11 +253,12 @@ impl Rotation {
         config.auth.timeout = Some(CONNECT_WITHIN);
         let reach = async {
             let webvh_did = webvh_log_did(&self.did).await?;
+            let turn = CONNECTION.lock().await;
             let client = authenticate(&config).await.map_err(|e| not_reached(&e))?;
-            Ok((webvh_did, client))
+            Ok((webvh_did, client, turn))
         };
         // Dropped part way, a connect closes what it opened.
-        let (webvh_did, client) = tokio::select! {
+        let (webvh_did, client, _turn) = tokio::select! {
             () = self.cancel.cancelled() => return,
             reached = reach => match reached {
                 Ok(reached) => reached,

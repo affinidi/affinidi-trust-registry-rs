@@ -85,20 +85,41 @@ impl fmt::Display for ProfileSource {
 async fn load_profile(
     #[cfg(feature = "vta")] vta: Option<&super::vta::VtaConfig>,
     #[cfg(feature = "secrets")] secrets: &SecretStoreSettings,
-) -> Result<ProfileConfig, String> {
+) -> Result<LoadedProfile, String> {
     #[cfg(feature = "vta")]
     if let Some(vta) = vta {
         let cache =
             super::vta::VtaSecretCache::new(secrets.config.clone(), secrets.data_dir.clone());
-        return super::vta::startup_profile(vta, &cache).await;
+        let (profile, keys) = super::vta::startup_profile(vta, cache).await?;
+        return Ok(LoadedProfile {
+            profile,
+            vta_keys: Some(std::sync::Arc::new(keys)),
+        });
     }
     #[cfg(feature = "secrets")]
     if let Some(bundle) = load_profile_from_secret_store(secrets).await? {
-        return parse_profile(&bundle, ProfileSource::SecretStore);
+        return parse_profile(&bundle, ProfileSource::SecretStore).map(LoadedProfile::local);
     }
     let profile_configs_uri = didcomm_required_env("PROFILE_CONFIG")?;
     let bundle = load_setting("PROFILE_CONFIG", &profile_configs_uri).await?;
-    parse_profile(&bundle, ProfileSource::ProfileConfig)
+    parse_profile(&bundle, ProfileSource::ProfileConfig).map(LoadedProfile::local)
+}
+
+struct LoadedProfile {
+    profile: ProfileConfig,
+    #[cfg(feature = "vta")]
+    vta_keys: Option<std::sync::Arc<super::vta::VtaKeys>>,
+}
+
+impl LoadedProfile {
+    /// One whose keys come from nowhere but the store or file it was read from.
+    fn local(profile: ProfileConfig) -> Self {
+        Self {
+            profile,
+            #[cfg(feature = "vta")]
+            vta_keys: None,
+        }
+    }
 }
 
 fn parse_profile(bundle: &str, source: ProfileSource) -> Result<ProfileConfig, String> {
@@ -307,6 +328,11 @@ pub struct DidcommConfig {
     /// through. `None` when the identity is not VTA-managed.
     #[cfg(feature = "vta")]
     pub vta: Option<std::sync::Arc<super::vta::VtaConfig>>,
+    /// The keys the VTA gave at startup. With them, and with
+    /// [`vta`](Self::vta), the registry fetches a key its DID document lists and
+    /// it does not hold. `None`: it does not.
+    #[cfg(feature = "vta")]
+    pub vta_keys: Option<std::sync::Arc<super::vta::VtaKeys>>,
 }
 
 /// The default base of the TSP messaging store.
@@ -454,6 +480,18 @@ pub fn transport_flags_from_env() -> Result<TransportFlags, String> {
     Ok(flags)
 }
 
+impl DidcommConfig {
+    /// Whether the registry asks its VTA for keys while it runs: it has one, and
+    /// started on that one's keys.
+    #[cfg(feature = "vta")]
+    pub(crate) fn fetches_keys(&self) -> bool {
+        let own = |keys: &std::sync::Arc<super::vta::VtaKeys>| {
+            keys.at_start().did() == self.profile_config.did
+        };
+        self.vta.is_some() && self.vta_keys.as_ref().is_some_and(own)
+    }
+}
+
 #[async_trait::async_trait]
 impl Configs for DidcommConfig {
     async fn load() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -501,13 +539,14 @@ impl Configs for DidcommConfig {
             .await?
             .map(std::sync::Arc::new);
 
-        let profile_config = load_profile(
+        let loaded = load_profile(
             #[cfg(feature = "vta")]
             vta.as_deref(),
             #[cfg(feature = "secrets")]
             &secret_store,
         )
         .await?;
+        let profile_config = loaded.profile;
 
         // Externally reachable base URL for the REST/TRQP surface. Absent =>
         // no `TRQPRest` service entry, so the registry never advertises a
@@ -567,6 +606,8 @@ impl Configs for DidcommConfig {
                 crate::messaging::relationship_store::RelationshipLimits::from_env()?,
             #[cfg(feature = "vta")]
             vta,
+            #[cfg(feature = "vta")]
+            vta_keys: loaded.vta_keys,
         })
     }
 }
