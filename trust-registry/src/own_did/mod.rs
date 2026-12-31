@@ -48,7 +48,7 @@ mod record;
 use crate::configs::TrustRegistryConfig;
 use crate::didcomm::transport_capability::AdvertisedCheck;
 use crate::health::{DidDocumentState, RegistryHealth};
-use crate::held_keys::{HeldKeys, Listed};
+use crate::held_keys::{HeldKeys, Listed, User};
 use crate::trust_tasks::own_document::{ListedKeys, key_agreement_methods, operational_methods};
 use crate::trust_tasks::reply::{OwnPosture, ReplySigner};
 use mediators::{MediatorInUse, named_in};
@@ -116,6 +116,9 @@ pub(crate) struct Follower {
     source: Arc<dyn DocumentSource>,
     signer: ReplySigner,
     keys: HeldKeys,
+    /// For [`run`](Self::run), from the beginning: a host can change the keys
+    /// before the task first runs.
+    user: Option<User>,
     /// The last good document, to choose among other keys by.
     document: Option<Document>,
     health: Arc<RegistryHealth>,
@@ -150,6 +153,9 @@ impl Follower {
     ) -> Result<Self, String> {
         let path = config.server_config.own_document_state_path();
         let record = Record::load(&path, signer.did())?;
+        // `signer` was made with the keys there are now.
+        let user = keys.user();
+        user.has_taken_up();
         let mut follower = Self {
             own: OwnDocument {
                 current: Arc::new(watch::Sender::default()),
@@ -158,6 +164,7 @@ impl Follower {
             source: source.unwrap_or_else(|| Arc::new(read::Network::default())),
             signer,
             keys,
+            user: Some(user),
             document: None,
             health,
             advertised: AdvertisedCheck::new(&config.didcomm_config),
@@ -222,16 +229,19 @@ impl Follower {
         let mut save_retry = RETRY_INITIAL;
         // Kept over the reads, so that none of them puts it off.
         let mut next_save = None;
-        let mut keys = self.keys.subscribe();
+        let Some(mut keys) = self.user.take() else {
+            return;
+        };
         loop {
             let read = loop {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => return,
-                    Ok(()) = keys.changed() => {}
+                    true = keys.changed() => {}
                     read = self.read() => break read,
                 }
-                self.take_up_keys();
+                self.take_up_keys().await;
+                keys.has_taken_up();
             };
             let delay = match read.and_then(|published| self.take(published)) {
                 Ok(()) => {
@@ -259,7 +269,10 @@ impl Follower {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = self.own.wake.notified() => break,
-                    Ok(()) = keys.changed() => self.take_up_keys(),
+                    true = keys.changed() => {
+                        self.take_up_keys().await;
+                        keys.has_taken_up();
+                    }
                     _ = tokio::time::sleep_until(next_read) => break,
                     _ = tokio::time::sleep_until(save_at), if self.unsaved => {
                         self.save();
@@ -421,8 +434,9 @@ impl Follower {
         Ok(())
     }
 
-    /// Sign with the keys held now, and say which are missing.
-    fn take_up_keys(&mut self) {
+    /// Sign with the keys held now, and say which are missing. When it returns, no
+    /// reply is signed with another key any more.
+    async fn take_up_keys(&mut self) {
         match self
             .signer
             .hold(&self.keys.active(), self.document.as_ref())
@@ -436,6 +450,7 @@ impl Follower {
         {
             self.publish(&proven, &document);
         }
+        self.signer.settled().await;
     }
 
     /// Let the document choose the signing keys and the posture.

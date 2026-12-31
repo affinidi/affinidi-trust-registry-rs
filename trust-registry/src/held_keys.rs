@@ -6,11 +6,15 @@
 //!
 //! # What a key may do
 //!
-//! | State | Signs, or names the sender | Decrypts |
+//! | State | Signs | Decrypts |
 //! |---|---|---|
 //! | [`Staged`](KeyState::Staged): held before the DID document lists it | no | yes |
 //! | [`Active`](KeyState::Active) | when the document lists it | yes |
 //! | [`Retiring`](KeyState::Retiring): kept for messages still on their way | no | yes |
+//!
+//! Which key-agreement key names the sender of a DIDComm message is not decided
+//! here: the messaging SDK takes the first one the document lists and the registry
+//! holds, whatever its state.
 //!
 //! # Changing the keys
 //!
@@ -19,10 +23,18 @@
 //! same id. A change that would leave the identity without a key its DID document
 //! promises is refused before anything is touched ([`Listed`]).
 //!
+//! The connections find a key by its id alone. So two keys can be active only
+//! under different ids, and of two others with one id a connection has one.
+//!
+//! The connections' resolver has the new keys when `change` returns. The signer
+//! and the connections take up the rest a moment later;
+//! [`HeldKeys::taken_up`] waits for them.
+//!
 //! Nothing here depends on the rest of the registry.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use affinidi_tdk::secrets_resolver::ThreadedSecretsResolver;
 use affinidi_tdk::secrets_resolver::errors::SecretsResolverError;
@@ -113,11 +125,11 @@ impl std::fmt::Debug for HeldKey {
 pub trait Listed {
     /// Whether the document lists `key` for the use it has, with its public key.
     fn lists(&self, key: &Secret) -> bool;
-    /// Whether it lists any key of the type of `key` for that use.
-    fn lists_type_of(&self, key: &Secret) -> bool;
+    /// Whether it may: also when it lists the id with a key that cannot be read.
+    fn may_list(&self, key: &Secret) -> bool;
 }
 
-/// Why the keys did not change. They are as they were before.
+/// Why the keys did not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeError {
     /// It would leave the identity without a key its document lists, or it makes
@@ -141,10 +153,54 @@ impl std::error::Error for ChangeError {}
 /// The keys of one identity. Clones share them.
 #[derive(Clone)]
 pub struct HeldKeys {
-    current: Arc<watch::Sender<Arc<[HeldKey]>>>,
+    current: Arc<watch::Sender<Numbered>>,
+    /// The number of the last change each user has taken up.
+    users: Arc<watch::Sender<HashMap<u64, u64>>>,
     /// Made when the first connection asks for it. Locked for the whole of a
     /// change, so there is one at a time.
     resolver: Arc<Mutex<Option<ThreadedSecretsResolver>>>,
+}
+
+/// The keys, and how many changes led to them.
+#[derive(Clone)]
+struct Numbered {
+    change: u64,
+    keys: Arc<[HeldKey]>,
+}
+
+/// Something that works with the keys and has to act on each change of them,
+/// until it is dropped. See [`HeldKeys::taken_up`].
+pub struct User {
+    id: u64,
+    users: Arc<watch::Sender<HashMap<u64, u64>>>,
+    changes: watch::Receiver<Numbered>,
+    /// The change it is acting on.
+    acting_on: u64,
+}
+
+impl User {
+    /// Wait for the next change. `false` when there will be none.
+    pub async fn changed(&mut self) -> bool {
+        let changed = self.changes.changed().await.is_ok();
+        self.acting_on = self.changes.borrow_and_update().change;
+        changed
+    }
+
+    /// The change [`changed`](Self::changed) last returned for, or the keys
+    /// there were at first, are in use now, and nothing before them.
+    pub fn has_taken_up(&self) {
+        self.users.send_modify(|users| {
+            users.insert(self.id, self.acting_on);
+        });
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        self.users.send_modify(|users| {
+            users.remove(&self.id);
+        });
+    }
 }
 
 impl std::fmt::Debug for HeldKeys {
@@ -166,18 +222,50 @@ impl HeldKeys {
     /// Hold `keys` as they were before a restart.
     pub fn with_states(keys: Vec<HeldKey>) -> Self {
         Self {
-            current: Arc::new(watch::Sender::new(keys.into())),
+            current: Arc::new(watch::Sender::new(Numbered {
+                change: 1,
+                keys: keys.into(),
+            })),
+            users: Arc::default(),
             resolver: Arc::default(),
         }
     }
 
     pub fn current(&self) -> Arc<[HeldKey]> {
-        self.current.borrow().clone()
+        self.current.borrow().keys.clone()
     }
 
-    /// Be told of every change from now on.
-    pub fn subscribe(&self) -> watch::Receiver<Arc<[HeldKey]>> {
-        self.current.subscribe()
+    /// Be told of every change from now on, and be waited for: say with
+    /// [`User::has_taken_up`] when the keys there are now are in use, and after
+    /// each change.
+    pub fn user(&self) -> User {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut changes = self.current.subscribe();
+        let acting_on = changes.borrow_and_update().change;
+        self.users.send_modify(|users| {
+            users.insert(id, 0);
+        });
+        User {
+            id,
+            users: self.users.clone(),
+            changes,
+            acting_on,
+        }
+    }
+
+    /// Wait until everything that uses the keys uses those held now: the signer,
+    /// with the replies it had begun, and every open connection. No answer to
+    /// the VTA that a key is loaded, or gone, is true before.
+    ///
+    /// Waits for as long as one does not. Set a limit.
+    pub async fn taken_up(&self) {
+        let now = self.current.borrow().change;
+        let mut users = self.users.subscribe();
+        // Fails only without a sender, and `self` has one.
+        let _ = users
+            .wait_for(|users| users.values().all(|taken| *taken >= now))
+            .await;
     }
 
     /// The secrets of the active keys.
@@ -189,13 +277,15 @@ impl HeldKeys {
             .collect()
     }
 
-    /// The ids of the keys that decrypt although the document need not list
-    /// them. A TSP connection has to be told of these.
-    pub fn unlisted_decryption_ids(&self) -> Vec<String> {
+    /// The ids of all keys that decrypt. A TSP connection has to be told: by
+    /// itself it tries those the document lists, and deletes a message none of
+    /// them opens. All of them, since the document can drop a key before the
+    /// registry hears that it retires.
+    pub fn decryption_ids(&self) -> Vec<String> {
         let current = self.current();
         let mut ids: Vec<String> = by_id(&current)
             .into_values()
-            .filter(|key| key.state != KeyState::Active)
+            .filter(|key| key.decrypts())
             .map(|key| key.id().to_string())
             .collect();
         ids.sort();
@@ -224,16 +314,17 @@ impl HeldKeys {
     }
 
     /// Hold what `edit` makes of the keys held now. `document` is the one of the
-    /// newest proven version.
+    /// newest proven version: read it just before.
     ///
-    /// Done when it returns: the connections have the new keys and no longer the
-    /// ones that went. Once it has begun it is finished, also when the caller
-    /// stops waiting. Only the ids of those the document need not list
-    /// ([`unlisted_decryption_ids`](Self::unlisted_decryption_ids)) reach a TSP
-    /// connection a moment later. On an error every key held before is still held and used.
+    /// When it returns, every connection finds the new keys and no longer the ones
+    /// that went. Until [`taken_up`](Self::taken_up) returns too, a reply can still
+    /// be signed with a key that went, and a TSP connection does not try a new one.
+    /// Once a change has begun it is finished, also when the caller stops waiting.
     ///
     /// # Errors
-    /// See [`ChangeError`].
+    /// See [`ChangeError`]. The keys held and the signer are then as before. So are
+    /// the connections, unless giving them the old keys back failed too, which is
+    /// logged as an error.
     pub async fn change(
         &self,
         document: &dyn Listed,
@@ -243,6 +334,17 @@ impl HeldKeys {
         let before = self.current();
         let after = edit(&before);
         keeps_what_is_needed(&before, &after, document).map_err(ChangeError::Refused)?;
+        let connected = by_id(&after);
+        for key in after.iter().filter(|key| key.decrypts()) {
+            if connected.get(key.id()).map(|other| &other.public) != Some(&key.public) {
+                warn!(
+                    key = key.id(),
+                    "another held key has the same id: messages sealed to this one cannot be \
+                     opened"
+                );
+            }
+        }
+        drop(connected);
         let current = self.current.clone();
         // A task of its own: dropped half-way, the connections would have other
         // keys than the signer.
@@ -258,7 +360,10 @@ impl HeldKeys {
                 }
                 return Err(ChangeError::Failed(e.to_string()));
             }
-            current.send_replace(after.into());
+            current.send_modify(|current| {
+                current.change += 1;
+                current.keys = after.into();
+            });
             Ok(())
         });
         changing
@@ -303,47 +408,39 @@ async fn load(
 /// Whether a change from `before` to `after` leaves the identity able to do what
 /// its document promises.
 ///
-/// Of each type of which an active key goes, one that the document lists must
-/// stay active, unless the document lists none of that type; and so must one key
-/// that signs, or decrypts, whatever the type.
+/// An active key that the document lists goes only when another active one of its
+/// type stays that the document lists too. One it does not list promises nothing
+/// and can always go, also when the one listed in its place is not held yet: it
+/// may have been revoked.
 fn keeps_what_is_needed(
     before: &[HeldKey],
     after: &[HeldKey],
     document: &dyn Listed,
 ) -> Result<(), String> {
+    let is_active = |key: &&HeldKey| key.state == KeyState::Active;
     for (i, key) in after.iter().enumerate() {
-        if after[..i].iter().any(|other| other.public == key.public) {
+        let others = &after[..i];
+        if others.iter().any(|other| other.public == key.public) {
             return Err(format!("it holds {} twice", key.id()));
         }
+        // The connections would have one of them, and the signer perhaps the other.
+        let same_id = |other: &HeldKey| other.id() == key.id();
+        if is_active(&key) && others.iter().filter(is_active).any(same_id) {
+            return Err(format!("two active keys have the id {}", key.id()));
+        }
     }
-    let active = |keys: &[HeldKey]| -> Vec<HeldKey> {
-        let keys = keys.iter().filter(|key| key.state == KeyState::Active);
-        keys.cloned().collect()
-    };
-    let stays = active(after);
-    let connected = by_id(after);
-    let usable: Vec<&HeldKey> = stays
-        .iter()
-        .filter(|key| document.lists(&key.secret))
-        // The connections know one key by an id.
-        .filter(|key| connected.get(key.id()).map(|k| &k.public) == Some(&key.public))
-        .collect();
-    for gone in active(before) {
-        if stays.iter().any(|key| key.public == gone.public) {
+    let stays: Vec<&HeldKey> = after.iter().filter(is_active).collect();
+    for gone in before.iter().filter(is_active) {
+        if stays.iter().any(|key| key.public == gone.public) || !document.may_list(&gone.secret) {
             continue;
         }
-        let of_type = |key: &&&HeldKey| key.secret.get_key_type() == gone.secret.get_key_type();
-        let what = if gone.decrypts() { "decrypts" } else { "signs" };
-        if document.lists_type_of(&gone.secret) && !usable.iter().any(|key| of_type(&key)) {
+        let replaces = |key: &&HeldKey| {
+            key.secret.get_key_type() == gone.secret.get_key_type() && document.lists(&key.secret)
+        };
+        if !stays.iter().any(replaces) {
             return Err(format!(
                 "without {} the registry holds no other key of its type that its DID document \
                  lists",
-                gone.id()
-            ));
-        }
-        if !usable.iter().any(|key| key.decrypts() == gone.decrypts()) {
-            return Err(format!(
-                "without {} the registry holds no key that {what} and that its DID document lists",
                 gone.id()
             ));
         }
@@ -392,10 +489,8 @@ mod tests {
                 .iter()
                 .any(|l| l.id == key.id && public(l) == public(key))
         }
-        fn lists_type_of(&self, key: &Secret) -> bool {
-            self.0
-                .iter()
-                .any(|l| l.get_key_type() == key.get_key_type())
+        fn may_list(&self, key: &Secret) -> bool {
+            self.lists(key)
         }
     }
 
@@ -441,8 +536,9 @@ mod tests {
             .unwrap();
             assert_eq!(loaded(&resolver, &id("new")).await.is_some(), decrypts);
             assert_eq!(keys.active().len(), all.len(), "{kind}: staged");
-            let unlisted = keys.unlisted_decryption_ids();
-            assert_eq!(unlisted.contains(&id("new")), decrypts);
+            let named = keys.decryption_ids();
+            assert_eq!(named.contains(&id("new")), decrypts);
+            assert_eq!(named.contains(&id(kind)), decrypts, "active");
 
             let to = |public: String, state| {
                 move |held: &[HeldKey]| -> Vec<HeldKey> {
@@ -605,38 +701,106 @@ mod tests {
         let new = Secret::generate_ed25519(Some(&id("new")), Some(&[9; 32]));
         all.push(new.clone());
         let listed = Lists(all);
-        let mut changed = keys.subscribe();
+        let mut user = keys.user();
         let change = keys.change(&listed, |held| {
             let new = HeldKey::new(new.clone(), Active);
             held.iter().cloned().chain([new]).collect()
         });
         assert!(futures::FutureExt::now_or_never(change).is_none());
-        changed.changed().await.unwrap();
+        assert!(user.changed().await);
         assert!(resolver.try_get_secret(&new.id).await.unwrap().is_some());
         assert!(keys.current().iter().any(|k| k.id() == new.id));
     }
 
-    /// A document that no longer lists a type of key lets the last one go, as
-    /// long as another still does its work.
+    /// A key the document no longer lists can go, whatever its kind, also while the
+    /// one listed in its place is missing: it may have been revoked. Not when the
+    /// document lists its id with a key that cannot be read.
     #[tokio::test]
-    async fn a_type_the_document_gave_up_can_go() {
+    async fn a_key_the_document_dropped_can_go_without_a_replacement() {
+        struct Unreadable(Lists);
+        impl Listed for Unreadable {
+            fn lists(&self, key: &Secret) -> bool {
+                self.0.lists(key)
+            }
+            fn may_list(&self, _: &Secret) -> bool {
+                true
+            }
+        }
+        for (kind, make) in KINDS {
+            let mut all = one_of_each();
+            let keys = HeldKeys::new(&all);
+            let resolver = keys.resolver().await.unwrap();
+            all.retain(|k| k.id != id(kind));
+            all.push(make(&id("missing"), 2));
+            let without = |held: &[HeldKey]| -> Vec<HeldKey> {
+                held.iter()
+                    .filter(|k| k.id() != id(kind))
+                    .cloned()
+                    .collect()
+            };
+            let unreadable = Unreadable(Lists(all.clone()));
+            let refused = keys.change(&unreadable, without).await;
+            assert!(matches!(refused, Err(ChangeError::Refused(_))), "{kind}");
+            keys.change(&Lists(all), without).await.unwrap();
+            assert_eq!(loaded(&resolver, &id(kind)).await, None, "{kind}");
+        }
+    }
+
+    /// Signer and connections could choose differently among two active keys with
+    /// one id, so there are never two, in whatever order they come.
+    #[tokio::test]
+    async fn two_active_keys_never_have_the_same_id() {
+        for (kind, make) in KINDS {
+            let all = one_of_each();
+            let keys = HeldKeys::new(&all);
+            let resolver = keys.resolver().await.unwrap();
+            let before = states(&keys);
+            let new = HeldKey::new(make(&id(kind), 2), Active);
+            let listed = Lists(all);
+            for first in [true, false] {
+                let change = keys.change(&listed, |held| {
+                    let mut held = held.to_vec();
+                    held.insert(if first { 0 } else { held.len() }, new.clone());
+                    held
+                });
+                let e = change.await.unwrap_err();
+                assert!(matches!(e, ChangeError::Refused(_)), "{kind}: {e}");
+                assert_eq!(states(&keys), before);
+                assert_ne!(loaded(&resolver, &id(kind)).await, Some(new.public.clone()));
+            }
+        }
+    }
+
+    /// Waiting for a change ends when each user of the keys has taken up that one,
+    /// or is gone.
+    #[tokio::test]
+    async fn a_change_is_taken_up_when_every_user_says_so() {
+        use futures::FutureExt;
         let all = one_of_each();
         let keys = HeldKeys::new(&all);
-        let without = |kind: &str| {
-            let kind = id(kind);
-            move |held: &[HeldKey]| -> Vec<HeldKey> {
-                held.iter().filter(|k| k.id() != kind).cloned().collect()
-            }
+        let (mut signer, connection) = (keys.user(), keys.user());
+        assert!(keys.taken_up().now_or_never().is_none(), "none has begun");
+        signer.has_taken_up();
+        connection.has_taken_up();
+        assert!(keys.taken_up().now_or_never().is_some());
+
+        let listed = Lists(all);
+        let add = |seed: u8| {
+            let name = id(&format!("n{seed}"));
+            let new = Secret::generate_ed25519(Some(&name), Some(&[seed; 32]));
+            let new = HeldKey::new(new, Staged);
+            move |held: &[HeldKey]| -> Vec<HeldKey> { held.iter().cloned().chain([new]).collect() }
         };
-        let listed = |kind: &str| Lists(all.iter().filter(|k| k.id != id(kind)).cloned().collect());
-        for kind in ["post-quantum signing", "key agreement"] {
-            keys.change(&listed(kind), without(kind)).await.unwrap();
-        }
-        // Now each that is left is the last that signs, or decrypts.
-        for kind in ["signing", "post-quantum key agreement"] {
-            let gone = keys.change(&listed(kind), without(kind)).await;
-            assert!(matches!(gone, Err(ChangeError::Refused(_))), "{kind}");
-        }
+        keys.change(&listed, add(7)).await.unwrap();
+        assert!(signer.changed().await);
+        keys.change(&listed, add(8)).await.unwrap();
+        signer.has_taken_up();
+        drop(connection);
+        assert!(keys.taken_up().now_or_never().is_none(), "the one before");
+        assert!(signer.changed().await);
+        assert!(keys.taken_up().now_or_never().is_none(), "not yet");
+        signer.has_taken_up();
+        assert!(keys.taken_up().now_or_never().is_some());
     }
 
     #[test]

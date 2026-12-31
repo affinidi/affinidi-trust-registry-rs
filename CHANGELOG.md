@@ -93,8 +93,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 - **A host can change the registry's private keys while it runs**, with
   `TrustRegistry::held_keys` and the new module `held_keys`. The reply signer and
-  the mediator connections the registry opened use the change at once. A change
-  that would leave the registry without a key its DID document lists is refused.
+  the mediator connections the registry opened take up the change without a
+  restart; `HeldKeys::taken_up` waits until all have. A change that would leave the
+  registry without a key its DID document lists is refused. Of two keys with one id
+  a connection uses only one.
   The registry itself does not change its keys yet.
 
 ### Changed

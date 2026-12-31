@@ -40,10 +40,8 @@ impl Listed for Original {
     fn lists(&self, key: &Secret) -> bool {
         self.0.iter().any(|k| k.id == key.id)
     }
-    fn lists_type_of(&self, key: &Secret) -> bool {
-        self.0
-            .iter()
-            .any(|k| k.get_key_type() == key.get_key_type())
+    fn may_list(&self, key: &Secret) -> bool {
+        self.lists(key)
     }
 }
 
@@ -162,8 +160,20 @@ async fn keys_change_under_an_open_connection(tsp: bool, over_tsp: bool) {
     })
     .await
     .unwrap();
+    keys.taken_up().await;
     // A peer that reads the new document before the registry does.
     identity.seal_to(&env, Some(&new)).await;
+    ask(&env, &client, &identity.did, over_tsp).await;
+    // Active in a document the registry follows no more: it does not say so to
+    // the connection, which must try the key all the same.
+    keys.change(&listed, |keys| {
+        let stays = keys.iter().filter(|key| key.public() != held.public());
+        let active = HeldKey::new(new.clone(), KeyState::Active);
+        stays.cloned().chain([active]).collect()
+    })
+    .await
+    .unwrap();
+    keys.taken_up().await;
     ask(&env, &client, &identity.did, over_tsp).await;
     // One that still has the old.
     identity.seal_to(&env, None).await;
@@ -176,6 +186,7 @@ async fn keys_change_under_an_open_connection(tsp: bool, over_tsp: bool) {
     })
     .await
     .unwrap();
+    keys.taken_up().await;
     identity.seal_to(&env, Some(&new)).await;
     let unopened = ask(&env, &client, &identity.did, over_tsp);
     tokio::time::timeout(Duration::from_secs(4), unopened)

@@ -165,14 +165,8 @@ impl crate::held_keys::Listed for ListedKeys {
         self.all().any(|method| method.is_exactly(key))
     }
 
-    fn lists_type_of(&self, key: &Secret) -> bool {
-        let codec = public_key(key).map(|(codec, _)| codec);
-        // A method whose key cannot be read may be of any type.
-        self.all().any(|m| {
-            m.key
-                .as_ref()
-                .is_none_or(|(listed, _)| Some(*listed) == codec)
-        })
+    fn may_list(&self, key: &Secret) -> bool {
+        self.all().any(|method| method.is(key))
     }
 }
 

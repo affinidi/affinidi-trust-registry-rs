@@ -313,9 +313,9 @@ impl TrustRegistry {
         self.own_document.as_ref()
     }
 
-    /// The registry's private keys. A change of them ([`HeldKeys::change`]) is
-    /// used at once by the reply signer and by the mediator connections the
-    /// registry opened. The keys of a connection the host lends are the host's to
+    /// The registry's private keys. The reply signer and the mediator connections
+    /// the registry opened take up a change of them ([`HeldKeys::change`]) a
+    /// moment later; [`HeldKeys::taken_up`] waits for that. The keys of a connection the host lends are the host's to
     /// change.
     pub fn held_keys(&self) -> &HeldKeys {
         &self.held_keys

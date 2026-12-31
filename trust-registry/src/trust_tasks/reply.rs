@@ -85,6 +85,8 @@ pub struct ReplySigner {
     /// ([`with_minimum_posture`](Self::with_minimum_posture)).
     /// `classical` when none is set: every document asks for that at least.
     minimum: CryptoPosture,
+    /// Read while a reply is being signed.
+    signing: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// The posture the registry acts on.
@@ -141,9 +143,13 @@ impl Choice {
         })
     }
 
-    /// The verification methods and suites, for comparing and logging.
+    /// The verification methods with their public keys and suites, for comparing
+    /// and logging. The id alone would not tell a key from its replacement.
     fn describe(&self) -> Vec<String> {
-        let name = |k: &SigningKey| format!("{} ({})", k.secret.id, k.suite);
+        let name = |k: &SigningKey| {
+            let public = k.secret.get_public_multikey().unwrap_or_default();
+            format!("{} ({}, {public})", k.secret.id, k.suite)
+        };
         match self {
             Self::One {
                 default,
@@ -373,6 +379,7 @@ impl ReplySigner {
                 choice,
             }))),
             minimum: CryptoPosture::Classical,
+            signing: Arc::default(),
         })
     }
 
@@ -389,6 +396,7 @@ impl ReplySigner {
                 choice: Choice::Nothing("the registry holds no signing key".to_string()),
             }))),
             minimum: CryptoPosture::Classical,
+            signing: Arc::default(),
         }
     }
 
@@ -654,6 +662,7 @@ impl ReplySigner {
         doc: &TrustTask<P>,
         request_cryptosuite: Option<&str>,
     ) -> Result<TrustTask<P>, String> {
+        let _signing = self.signing.read().await;
         let keys = self.keys_answering(request_cryptosuite)?;
         let signed = sign_with_all(&keys, doc).await?;
         debug!(
@@ -663,6 +672,11 @@ impl ReplySigner {
             "Trust Task reply signed"
         );
         Ok(signed)
+    }
+
+    /// Wait for the replies being signed with the keys there were before.
+    pub(crate) async fn settled(&self) {
+        drop(self.signing.write().await);
     }
 
     /// The keys that sign the reply to a request whose proof is under
@@ -1523,6 +1537,34 @@ mod tests {
             .hold(std::slice::from_ref(&a), Some(&lists_a_and_b))
             .unwrap();
         assert_eq!(signs(), Some(a.id.clone()));
+    }
+
+    /// A document that gives an id to another key moves the signer to that one.
+    #[test]
+    fn a_replacement_with_the_same_id_is_another_key() {
+        let (old, new) = (ed25519(DID, "a", 1), ed25519(DID, "a", 2));
+        let signer = ReplySigner::from_profile(DID, &[old.clone(), new.clone()]).unwrap();
+        signer.adopt(&document(DID, &[&old], None)).unwrap();
+        assert!(signer.adopt(&document(DID, &[&new], None)).unwrap());
+        let keys = signer.keys_answering(None).unwrap();
+        assert_eq!(
+            keys[0].secret.get_public_multikey().unwrap(),
+            new.get_public_multikey().unwrap()
+        );
+        let only = std::slice::from_ref(&old);
+        let changed = signer.hold(only, Some(&document(DID, &[&old], None)));
+        assert!(changed.unwrap(), "logged");
+    }
+
+    /// The signer has settled when no reply is being signed any more.
+    #[tokio::test]
+    async fn settled_waits_for_the_replies_being_signed() {
+        use futures::FutureExt;
+        let signer = ReplySigner::from_profile(DID, &[ed25519(DID, "a", 1)]).unwrap();
+        let signing = signer.signing.read().await;
+        assert!(signer.settled().now_or_never().is_none());
+        drop(signing);
+        assert!(signer.settled().now_or_never().is_some());
     }
 
     /// The document a configuration carries chooses the keys.

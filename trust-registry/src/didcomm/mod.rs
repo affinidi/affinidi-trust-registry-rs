@@ -91,11 +91,13 @@ pub(crate) struct KeptCurrent {
 }
 
 impl KeptCurrent {
-    /// Name the unlisted keys now, and go on until the guard is dropped.
+    /// Name the keys now, and go on until the guard is dropped.
     pub(crate) async fn start(self) -> DropGuard {
-        let mut keys = self.keys.subscribe();
+        let mut keys = self.keys.user();
         let mut document = self.own_document.as_ref().map(OwnDocument::subscribe);
-        self.name_unlisted_keys().await;
+        if self.name_keys().await {
+            keys.has_taken_up();
+        }
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         tokio::spawn(async move {
@@ -106,24 +108,28 @@ impl KeptCurrent {
                         None => std::future::pending().await,
                     }
                 };
-                tokio::select! {
+                let taken_up = tokio::select! {
                     _ = stopped.cancelled() => return,
-                    Ok(()) = keys.changed() => self.name_unlisted_keys().await,
-                    Ok(()) = changed => {}
+                    true = keys.changed() => self.name_keys().await,
+                    Ok(()) = changed => false,
                     else => return,
-                }
+                };
                 self.atm.profile_keys_changed(&self.profile).await;
+                if taken_up {
+                    keys.has_taken_up();
+                }
             }
         });
         stop.drop_guard()
     }
 
-    async fn name_unlisted_keys(&self) {
+    /// Tell a TSP connection which keys to try. Whether it knows.
+    async fn name_keys(&self) -> bool {
         #[cfg(feature = "tsp")]
         if self.opens_tsp {
             // Only keys of this DID, as the SDK demands.
             let own = format!("{}#", self.profile.inner.did);
-            let mut ids = self.keys.unlisted_decryption_ids();
+            let mut ids = self.keys.decryption_ids();
             ids.retain(|id| id.starts_with(&own));
             let named = self
                 .atm
@@ -133,10 +139,12 @@ impl KeptCurrent {
                 error!(
                     "TSP messages sealed to a key the DID document does not list stay closed: {e}"
                 );
+                return false;
             }
         }
         #[cfg(not(feature = "tsp"))]
         let _ = self.opens_tsp;
+        true
     }
 }
 
