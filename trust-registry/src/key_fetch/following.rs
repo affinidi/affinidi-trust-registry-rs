@@ -270,18 +270,20 @@ impl KeyFetch {
         let public = |key: &KeptKey| key.held().public().to_string();
         let named = |key: &&KeptKey| change.takes_away(key.held());
         // The key that takes the place of a revoked one can have its id, and be held
-        // already when the notice comes late.
-        let later = self.kept.change();
-        let later = later.filter(|c| c.id() == change.id() || change.is_older_than(c));
+        // already when the notice comes late or again.
+        let followed = self.kept.change();
+        let newer = followed.filter(|c| change.is_older_than(c));
         let shared =
-            |key: &&KeptKey| change.adds(key.held()) || later.is_some_and(|c| c.adds(key.held()));
-        // When the keys of this change, or of a later one, were taken up, it is that key.
+            |key: &&KeptKey| change.adds(key.held()) || newer.is_some_and(|c| c.adds(key.held()));
+        let same = followed.filter(|c| c.id() == change.id() && c.phase() == Phase::Revoke);
+        // When the keys of this revocation, or of a newer change, were taken up, it is that
+        // key.
         // Before, only the document can tell the two apart, and only when it is newer than
         // the one before the notice: that one could still list the revoked key.
         let number = |f: &Followed| f.version.as_ref().map(|version| version.number);
         let before = number(&self.document.current());
         let loaded = self.following.as_ref().is_some_and(|f| f.loaded.is_some());
-        let taken_up = later.is_some_and(|c| c.is_settled() || loaded);
+        let taken_up = newer.or(same).is_some_and(|c| c.is_settled() || loaded);
         let mut listed = None;
         if self
             .kept
