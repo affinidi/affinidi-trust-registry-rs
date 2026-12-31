@@ -46,9 +46,10 @@ impl KeptKey {
         })
     }
 
+    /// Changes nothing for one that is not active: it does not sign anyway.
     fn set_replaced(&mut self, replaced: bool) {
-        self.replaced = replaced;
         if self.is_active() {
+            self.replaced = replaced;
             let state = match replaced {
                 true => KeyState::Retiring,
                 false => KeyState::Active,
@@ -203,10 +204,10 @@ impl KeptKeys {
             kept.revoked = held.revoked;
             for key in held.keys {
                 let state = match key.hold_until {
-                    _ if key.replaced => ReleasedKeyState::Active,
                     Some(until) => ReleasedKeyState::Retiring {
                         hold_until: UNIX_EPOCH + Duration::from_secs(until),
                     },
+                    None if key.replaced => ReleasedKeyState::Active,
                     None => ReleasedKeyState::Staged,
                 };
                 let mut kept_key = KeptKey::new(key.entry, state)?;
