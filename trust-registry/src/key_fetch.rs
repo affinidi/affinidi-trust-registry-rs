@@ -34,7 +34,8 @@
 //! context has no DID whose keys may be used, with the VTA's proof
 //! ([`FetchError::Withdrawn`]). When it is about these keys ([`Withdrawal`]), the
 //! registry stops signing, closes its mediator connections, and destroys its keys
-//! in memory and in the offline cache, whatever its DID document lists. The VTA is
+//! in memory and in the offline cache, whatever its DID document lists. While it is
+//! not known whose keys the refusal is about, they are held and not used. The VTA is
 //! asked for keys from then on, and the registry comes back with these by itself.
 //!
 //! The VTA gives that answer also when the DID was only taken off its context, which
@@ -91,6 +92,8 @@ pub(crate) enum FetchError {
     Withdrawn,
     /// It refuses the credential, or its access to the context.
     Refused(String),
+    /// The same, or that these keys may leave it, in its answer to a request for them.
+    Denied(String),
     /// Anything else. It says nothing about the keys.
     Failed(String),
 }
@@ -213,7 +216,7 @@ impl KeyFetch {
         Self {
             refresh: !fresh || kept.incomplete(),
             // The start may not have been able to.
-            unsaved: kept.is_withdrawn().then(Instant::now),
+            unsaved: kept.is_stopped().then(Instant::now),
             regular: Instant::now() + ASK_AGAIN_MAX,
             keys,
             signer,
@@ -296,9 +299,9 @@ impl KeyFetch {
                 self.had_the_did = false;
                 if self.document.current().document.is_some() {
                     self.take_up(release).await;
-                } else if !release.is_empty() && !self.kept.is_withdrawn() {
+                } else if !release.is_empty() && !self.kept.is_stopped() {
                     self.health.set_keys_refused(None);
-                } else if self.kept.is_withdrawn() {
+                } else if self.kept.is_stopped() {
                     let then = match proves_versions(self.kept.did()) {
                         true => "it asks for them again once it has read its DID document",
                         false => {
@@ -316,32 +319,60 @@ impl KeyFetch {
                 info!("the registry's keys are still withdrawn; the VTA is asked again");
                 self.withdrawn_again().await;
             }
-            Err(FetchError::Withdrawn) => {
-                let withdrawal = Withdrawal::of(&self.kept, &*self.source).await;
-                if withdrawal.is_of_these_keys(&self.kept) {
-                    let after = self.kept.withdraw();
-                    self.give_up(after, "the VTA has withdrawn them").await;
-                } else {
-                    self.health
-                        .set_keys_refused(Some(KeysRefused::OfAnotherContext));
+            Err(FetchError::Withdrawn) => self.refused().await,
+            Err(FetchError::Denied(e)) => {
+                // Not to be asked for with less protection after a restart.
+                let by = self.source.released_by();
+                if !self.kept.sealed_by(&by) {
+                    self.kept = self.kept.clone().refused_by(&by);
+                    if let Err(e) = self.store.save(&self.kept).await {
+                        warn!("that the VTA refused the keys could not be saved: {e}");
+                    }
                 }
-                self.refresh = true;
+                self.gave_none(&e);
             }
-            Err(FetchError::Refused(e) | FetchError::Failed(e)) => {
-                let missing = &self.document.current().missing_keys;
-                if missing.is_empty() {
-                    info!(
-                        "the VTA gave no keys. None is missing, so the registry goes on with \
-                         those of an earlier start; the VTA is asked again: {e}"
-                    );
-                } else {
-                    warn!(
-                        ?missing,
-                        "the registry's DID document lists keys the registry does not hold, and \
-                         the VTA did not give them; it is asked again: {e}"
-                    );
-                }
-            }
+            Err(FetchError::Refused(e) | FetchError::Failed(e)) => self.gave_none(&e),
+        }
+    }
+
+    fn gave_none(&self, e: &str) {
+        if self.kept.is_stopped() {
+            return warn!(
+                "the VTA gave no keys, and the registry has none it may use; the VTA is asked \
+                 again: {e}"
+            );
+        }
+        let missing = &self.document.current().missing_keys;
+        if missing.is_empty() {
+            info!(
+                "the VTA gave no keys. None is missing, so the registry goes on with those of an \
+                 earlier start; the VTA is asked again: {e}"
+            );
+        } else {
+            warn!(
+                ?missing,
+                "the registry's DID document lists keys the registry does not hold, and the VTA \
+                 did not give them; it is asked again: {e}"
+            );
+        }
+    }
+
+    /// The VTA says, with its proof, that the context has no DID whose keys may be
+    /// used. The registry stops using the keys at once, before it finds out whose they
+    /// are.
+    async fn refused(&mut self) {
+        let by = self.source.released_by();
+        self.refresh = true;
+        if !self.kept.given_by(&by) && !self.kept.is_stopped() {
+            let after = self.kept.halted().refused_by(&by);
+            self.stop_using(after, KeysRefused::Undecided).await;
+        }
+        let withdrawal = Withdrawal::of(&self.kept, &*self.source).await;
+        if withdrawal.is_of_these_keys(&self.kept) {
+            let after = self.kept.withdraw().refused_by(&by);
+            self.give_up(after, "the VTA has withdrawn them").await;
+        } else {
+            self.health.set_keys_refused(Some(withdrawal.refused()));
         }
     }
 
@@ -356,18 +387,11 @@ impl KeyFetch {
             .filter(|key| goes(key))
             .map(HeldKey::id)
             .collect();
-        let none_left = after.is_withdrawn();
-        if none_left {
-            self.signer.withdraw();
-            self.health.set_keys_refused(Some(KeysRefused::Withdrawn));
-        }
-        self.keys.give_up(goes).await;
-        // Older than this.
-        self.pending = None;
-        self.pending_since = None;
+        let none_left = after.is_stopped();
+        let did = after.did().to_string();
         error!(
             security_alert = true,
-            did = after.did(),
+            did,
             keys = ?ids,
             "the registry gives up these private keys: {why}. It destroys them in memory and in \
              the VTA offline cache. It cannot erase other copies: earlier versions and backups \
@@ -377,12 +401,26 @@ impl KeyFetch {
         if none_left {
             error!(
                 security_alert = true,
-                did = after.did(),
+                did,
                 "no key is left in use: the registry has stopped signing and receiving as its \
                  DID, until the VTA releases keys that the DID document lists. The registry asks \
                  for them"
             );
         }
+        self.stop_using(after, KeysRefused::Withdrawn).await;
+    }
+
+    /// Hold `after`, whatever the document lists, in memory first. `refused`: what
+    /// `/health` says when none of them is in use.
+    async fn stop_using(&mut self, after: KeptKeys, refused: KeysRefused) {
+        if after.is_stopped() {
+            self.signer.withdraw();
+            self.health.set_keys_refused(Some(refused));
+        }
+        self.keys.give_up(after.held()).await;
+        // Older than this.
+        self.pending = None;
+        self.pending_since = None;
         self.kept = after;
         self.refresh = true;
         self.had_the_did = false;
@@ -392,20 +430,21 @@ impl KeyFetch {
     }
 
     /// The VTA refuses the keys again. A context can lose its DID by mistake, and the keys
-    /// are then taken again when it has it back. When the context had the DID between
-    /// two refusals, the keys themselves are withdrawn, or the DID is deactivated, and
+    /// are then taken again when it has it back. When the context had the DID before a
+    /// refusal and after it, the keys themselves are withdrawn, or the DID is deactivated, and
     /// that is for good.
     async fn withdrawn_again(&mut self) {
         if !self.kept.may_come_back() {
             return;
         }
-        if self.had_the_did {
+        let context = self.source.context_did().await;
+        let has_it = matches!(&context, Ok(Some(did)) if same_reference(did, self.kept.did()));
+        // Seen before the refusal and after it.
+        if has_it && self.had_the_did {
             self.kept = self.kept.withdrawn_for_good();
             return self.save_withdrawal().await;
         }
-        let context = self.source.context_did().await;
-        self.had_the_did =
-            matches!(&context, Ok(Some(did)) if same_reference(did, self.kept.did()));
+        self.had_the_did = has_it;
     }
 
     async fn save_withdrawal(&mut self) {

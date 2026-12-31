@@ -758,10 +758,11 @@ async fn only_the_registrys_own_context_withdraws_its_keys() {
         s.behaviour.withdrawn.store(true, SeqCst);
         *s.behaviour.context_did.lock().unwrap() = context_did.map(str::to_string);
         s.config.context_id = context.to_string();
-        let left = if goes { 0 } else { 1 };
-        assert_eq!(start(&s.config).await, left, "{context} {context_did:?}");
+        // None is in use, whether they are destroyed or only held.
+        assert_eq!(start(&s.config).await, 0, "{context} {context_did:?}");
         // The VTA gives the same keys again. No start uses them before the DID document
-        // was read, which nobody serves here.
+        // was read, which nobody serves here, unless they had only been held.
+        let left = if goes { 0 } else { 1 };
         s.behaviour.withdrawn.store(false, SeqCst);
         s.config.context_id = own.clone();
         assert_eq!(start(&s.config).await, left, "{context} {context_did:?}");

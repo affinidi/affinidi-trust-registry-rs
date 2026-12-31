@@ -941,47 +941,109 @@ async fn a_key_the_document_revokes_is_destroyed() {
         registry.revokes(3, &all, &all);
         sleep(HOUR).await;
         assert!(registry.states().is_empty() && registry.signer.withdrawn());
-        assert!(registry.store.last().is_withdrawn());
+        assert!(registry.store.last().is_stopped());
         running.abort();
     }
 }
 
-/// A context that did not give the keys is asked for its DID. It speaks for the
-/// registry's keys only when that is the registry's.
-#[tokio::test]
-async fn the_word_of_another_context_counts_only_for_its_own_did() {
+/// The refusal of a context that did not give the keys stops the registry at once. Only
+/// when it has the registry's DID are the keys destroyed. Else they are held, unused,
+/// also after a restart, until the VTA releases them.
+#[tokio::test(start_paused = true)]
+async fn the_refusal_of_another_context_stops_and_keeps_the_keys() {
+    let down = || FetchError::Failed("down".to_string());
     let cases = [
-        (Ok(Some(DID.to_string())), true),
-        (Ok(Some("did:webvh:QmB:other.example".to_string())), false),
-        (Ok(None), false),
-        (Err(FetchError::Failed("down".to_string())), false),
-        (Err(FetchError::Withdrawn), false),
+        (Ok(Some(DID.to_string())), None),
+        (
+            Ok(Some("did:webvh:QmB:other.example".to_string())),
+            Some("not the one of its DID"),
+        ),
+        (Ok(None), Some("not the one of its DID")),
+        (Err(down()), Some("not known yet")),
+        (Err(FetchError::Withdrawn), Some("not known yet")),
+        (Err(FetchError::Refused("no".into())), Some("not known yet")),
     ];
-    for (context_did, withdrawn) in cases {
+    for (context_did, waits) in cases {
         let all = one_of_each();
-        let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
-        let mut other = by();
-        other.context = "another".to_string();
-        *registry.vta.by.lock().unwrap() = other;
+        let (vta, answer) = given(Err(FetchError::Withdrawn));
+        let (registry, fetch) = Registry::new(&all, true, answer);
+        registry.vta.by.lock().unwrap().context = "another".to_string();
         *registry.vta.context_did.lock().unwrap() = context_did.clone();
-        let before = registry.states();
-        fetch.answered(Err(FetchError::Withdrawn)).await;
-        assert_eq!(registry.signer.withdrawn(), withdrawn, "{context_did:?}");
-        assert!(fetch.refresh, "it is asked again");
-        if withdrawn {
-            assert!(registry.states().is_empty());
-        } else {
-            assert_eq!(registry.states(), before, "{context_did:?}");
-            assert!(registry.store.saved.lock().unwrap().is_empty());
-            // Neither an outage nor a release that is not used takes it back.
-            fetch
-                .answered(Err(FetchError::Failed("down".to_string())))
-                .await;
-            fetch.answered(Ok(release(2, &[], &[]))).await;
-            assert!(registry.reported("may not be the one of its DID"));
-            fetch.answered(Ok(release(3, &all, &[]))).await;
-            assert!(!registry.reported("may not be the one of its DID"));
-        }
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR + Duration::from_secs(5)).await;
+        assert!(registry.signer.withdrawn() && registry.keys.withdrawn());
+        assert!(registry.keys.active().is_empty(), "{context_did:?}");
+        let held = registry.states().len();
+        let Some(says) = waits else {
+            assert_eq!(held, 0);
+            running.abort();
+            continue;
+        };
+        assert_eq!(held, all.len(), "{context_did:?}");
+        assert!(registry.reported(says), "{context_did:?}");
+        *vta.lock().unwrap() = Err(down());
+        sleep(ASK_AGAIN_URGENT * 3).await;
+        assert!(registry.reported(says), "an outage takes nothing back");
+        running.abort();
+
+        let (registry, fetch) = restarted(&registry);
+        assert_eq!(registry.states().len(), all.len());
+        assert!(registry.store.last().is_halted());
+        let running = fetch.spawn(CancellationToken::new());
+        // One that lacks a key says nothing of it: only the others are used.
+        *vta.lock().unwrap() = Ok(release(3, &all[1..], &[]));
+        sleep(HOUR).await;
+        assert_eq!(registry.keys.active().len(), all.len() - 1);
+        *vta.lock().unwrap() = Ok(release(4, &all, &[]));
+        sleep(HOUR).await;
+        assert_eq!(registry.keys.active().len(), all.len(), "{context_did:?}");
+        assert!(!registry.signer.withdrawn() && !registry.keys.withdrawn());
+        assert!(!registry.reported(says));
+        running.abort();
+    }
+}
+
+/// While it waits to know whose keys are refused, the answer that the context has the
+/// registry's DID destroys them.
+#[tokio::test]
+async fn held_keys_are_destroyed_once_they_are_known_to_be_withdrawn() {
+    let (registry, mut fetch) = Registry::new(&one_of_each(), true, || unreachable!());
+    registry.vta.by.lock().unwrap().context = "another".to_string();
+    *registry.vta.context_did.lock().unwrap() = Err(FetchError::Failed("down".to_string()));
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(!registry.states().is_empty());
+    *registry.vta.context_did.lock().unwrap() = Ok(Some(DID.to_string()));
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(registry.states().is_empty());
+    assert!(registry.store.last().keys().is_empty());
+}
+
+/// A VTA that ever answered the sealed request, also with a refusal, is not asked for
+/// the keys with less protection at a start.
+#[tokio::test]
+async fn a_refusal_is_an_answer_to_the_sealed_request() {
+    for (says, answered) in [
+        (FetchError::Withdrawn, true),
+        (FetchError::Denied("no".to_string()), true),
+        (FetchError::Refused("no".to_string()), false),
+        (FetchError::Failed("no".to_string()), false),
+    ] {
+        let all = one_of_each();
+        let (registry, _) = Registry::new(&all, true, || unreachable!());
+        // As version 1.0 gave them.
+        let entry = json!({
+            "key_id": all[0].id,
+            "key_type": "ed25519",
+            "private_key_multibase": all[0].get_private_keymultibase().unwrap(),
+        });
+        let bundle = json!({ "did": DID, "secrets": [entry] });
+        let bundle = serde_json::from_value(bundle).unwrap();
+        let kept = KeptKeys::of_bundle(&bundle, Some(by())).unwrap();
+        assert!(!kept.sealed_by(&by()));
+        registry.store.save(&kept).await.unwrap();
+        let mut fetch = registry.fetch(kept, true);
+        fetch.answered(Err(says.clone())).await;
+        assert_eq!(registry.store.last().sealed_by(&by()), answered, "{says:?}");
     }
 }
 
@@ -998,7 +1060,7 @@ async fn a_withdrawal_does_not_wait_for_the_file() {
     assert!(registry.store.saved.lock().unwrap().is_empty());
     registry.store.full.store(false, Ordering::SeqCst);
     sleep(APPLY_AGAIN_MAX * 2).await;
-    assert!(registry.store.last().is_withdrawn());
+    assert!(registry.store.last().is_stopped());
     running.abort();
 }
 
@@ -1030,7 +1092,7 @@ fn next_of_each() -> Vec<Secret> {
 /// What the registry keeps for a restart, started again on it.
 fn restarted(registry: &Registry) -> (Registry, KeyFetch) {
     let kept = registry.store.last();
-    let keys = match kept.is_withdrawn() {
+    let keys = match kept.is_stopped() {
         true => HeldKeys::after_withdrawal(kept.held()),
         false => HeldKeys::with_states(kept.held()),
     };
@@ -1270,13 +1332,24 @@ async fn keys_withdrawn_from_a_context_with_the_did_stay_away() {
     }
 }
 
-/// One refusal, or a DID the context got back in between, does not make it final.
+/// A withdrawal is final only when the context had the DID both before a refusal and
+/// after it: it can lose it at any time.
 #[tokio::test]
-async fn a_withdrawal_is_final_only_when_repeated() {
-    let old = one_of_each();
-    let (registry, mut fetch) = Registry::new(&old, true, || unreachable!());
-    *registry.vta.context_did.lock().unwrap() = Ok(Some(DID.to_string()));
+async fn a_withdrawal_is_final_only_when_the_did_stayed() {
+    let (registry, mut fetch) = Registry::new(&one_of_each(), true, || unreachable!());
+    let context_has = |did: Option<&str>| {
+        *registry.vta.context_did.lock().unwrap() = Ok(did.map(str::to_string));
+    };
+    context_has(Some(DID));
     fetch.answered(Err(FetchError::Withdrawn)).await;
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    assert!(registry.store.last().may_come_back());
+    // It lost it while the VTA was out of reach.
+    let down = FetchError::Failed("down".to_string());
+    fetch.answered(Err(down)).await;
+    context_has(None);
+    fetch.answered(Err(FetchError::Withdrawn)).await;
+    context_has(Some(DID));
     fetch.answered(Err(FetchError::Withdrawn)).await;
     assert!(registry.store.last().may_come_back());
     // Any release says that the refusal is over.

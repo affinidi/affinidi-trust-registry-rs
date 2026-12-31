@@ -236,8 +236,10 @@ pub const DID_DOCUMENT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 pub(crate) enum KeysRefused {
     /// They are withdrawn, and the registry has given them up.
     Withdrawn,
-    /// The context it asks is not known to be the one of its DID.
+    /// The context it asks is not the one of its DID, and did not give the keys.
     OfAnotherContext,
+    /// It is not known yet which of the two it is.
+    Undecided,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -716,8 +718,16 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
         }
         Some(KeysRefused::OfAnotherContext) => {
             return Some(
-                "the VTA context the registry asks for its keys may not be the one of its DID; \
-                 see the registry's log",
+                "the VTA refuses keys for the context the registry asks, which is not the one of \
+                 its DID: the registry holds its keys and does not use them until the VTA \
+                 releases them; see the registry's log",
+            );
+        }
+        Some(KeysRefused::Undecided) => {
+            return Some(
+                "the VTA refuses the registry's keys, and it is not known yet whether they are \
+                 withdrawn: the registry holds them and does not use them until it is; see the \
+                 registry's log",
             );
         }
         None => {}

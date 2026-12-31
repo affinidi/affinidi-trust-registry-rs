@@ -71,6 +71,16 @@ fn failed(e: VtaError) -> FetchError {
     }
 }
 
+/// The same for the answer to a request for keys.
+fn no_keys(e: VtaError) -> FetchError {
+    match e {
+        VtaError::Forbidden(_) | VtaError::KeysNotReleasable(_) => {
+            FetchError::Denied(e.to_string())
+        }
+        e => failed(e),
+    }
+}
+
 /// Run `asking` to its end in a task of its own: given up half-way, the
 /// connection would stay open and push out the next one.
 async fn finish<T: Send + 'static>(
@@ -99,7 +109,7 @@ impl KeySource for VtaConfig {
                 .fetch_context_secrets_sealed(&vta.context_id, Some(&did))
                 .await;
             connection.close().await;
-            answer.map_err(failed)
+            answer.map_err(no_keys)
         })
         .await
     }
@@ -129,15 +139,15 @@ pub(super) enum Given {
     Bundle(DidSecretsBundle),
 }
 
-/// Ask for the keys of whichever DID the context has. `sealed_before`: they were
-/// given with 2.0 before.
+/// Ask for the keys of whichever DID the context has. `sealed_before`: the VTA has
+/// answered 2.0 before.
 pub(super) async fn at_start(vta: &VtaConfig, sealed_before: bool) -> Result<Given, FetchError> {
     let vta = vta.clone();
     finish(async move {
         let connection = Connection::open(&vta, CONNECT_AT_START_WITHIN).await?;
         let given = ask_at_start(&connection.client, &vta.context_id, sealed_before).await;
         connection.close().await;
-        given.map_err(failed)
+        given.map_err(no_keys)
     })
     .await
 }
@@ -222,8 +232,8 @@ impl VtaKeys {
 #[async_trait]
 impl KeyStore for VtaKeys {
     async fn save(&self, keys: &KeptKeys) -> Result<(), String> {
-        if keys.gave_up_some_of(&self.now()) {
-            // What went is gone, also when that cannot be written down.
+        if keys.stops_some_of(&self.now()) {
+            // What may not be used is not, also when that cannot be written down.
             self.set(keys);
         }
         // Without a cache, which was warned about at the start, the next start
