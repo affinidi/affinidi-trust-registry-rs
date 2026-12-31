@@ -169,11 +169,16 @@ impl Store {
 struct Registry {
     keys: HeldKeys,
     document: OwnDocument,
+    /// What is published, when it is not what `document` has.
+    published: Arc<Mutex<Option<Published>>>,
     store: Arc<Store>,
     vta: Arc<Vta>,
     health: Arc<RegistryHealth>,
     signer: ReplySigner,
 }
+
+/// A version and its keys; `None`: it cannot be read.
+type Published = Option<(u32, Vec<Secret>)>;
 
 impl Registry {
     fn new(
@@ -182,10 +187,12 @@ impl Registry {
         answer: impl Fn() -> Result<ContextSecretsRelease, FetchError> + Send + Sync + 'static,
     ) -> (Self, KeyFetch) {
         let none = KeptKeys::none(DID, by());
-        let (kept, _) = none.after(&release(2, active, &[]), &by()).unwrap();
+        let release = release(2, active, &[]);
+        let kept = none.after(&release, &by(), None).unwrap().kept;
         let registry = Self {
             keys: HeldKeys::with_states(kept.held()),
             document: OwnDocument::fixed(Followed::default()),
+            published: Arc::default(),
             store: Arc::default(),
             vta: Arc::new(Vta {
                 asked: Mutex::default(),
@@ -197,6 +204,16 @@ impl Registry {
             signer: ReplySigner::from_profile(DID, active).unwrap(),
         };
         registry.lists(1, active);
+        let reader = registry.clone();
+        registry.document.answer(move || {
+            let published = reader.published.lock().unwrap().clone();
+            match published {
+                None => {}
+                Some(Some((version, keys))) => reader.lists(version, &keys),
+                Some(None) => return Err("unreachable".to_string()),
+            }
+            Ok(())
+        });
         let fetch = registry.fetch(kept, fresh);
         (registry, fetch)
     }
@@ -252,10 +269,7 @@ impl Registry {
     }
 
     fn states(&self) -> Vec<(String, KeyState)> {
-        let held = self.keys.current();
-        held.iter()
-            .map(|k| (k.public().to_string(), k.state()))
-            .collect()
+        states_in(&self.keys.current())
     }
 
     fn state_of(&self, key: &Secret) -> Option<KeyState> {
@@ -269,11 +283,16 @@ impl Registry {
     }
 }
 
+/// By public key: the file has another order.
+fn states_in(held: &[HeldKey]) -> Vec<(String, KeyState)> {
+    let states = held.iter().map(|k| (k.public().to_string(), k.state()));
+    let mut states: Vec<_> = states.collect();
+    states.sort_by(|a, b| a.0.cmp(&b.0));
+    states
+}
+
 fn states_of(kept: &KeptKeys) -> Vec<(String, KeyState)> {
-    let held = kept.held();
-    held.iter()
-        .map(|k| (k.public().to_string(), k.state()))
-        .collect()
+    states_in(&kept.held())
 }
 
 fn in_an_hour() -> SystemTime {
@@ -389,11 +408,8 @@ async fn a_release_that_does_not_fit_changes_nothing() {
         let mut incomplete = all.clone();
         incomplete.retain(|key| !key.id.ends_with(&format!("#{kind}")));
         fetch.take_up(release(3, &incomplete, &[])).await;
-        let mut now = registry.states();
-        let mut before = before;
-        now.sort_by(|a, b| a.0.cmp(&b.0));
-        before.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(now, before, "{kind}");
+        assert_eq!(registry.states(), before, "{kind}");
+        assert!(fetch.refresh, "{kind}: it asks again");
     }
 }
 
@@ -414,7 +430,8 @@ async fn a_replacement_with_the_same_id_takes_its_place() {
 }
 
 /// A key a newer release leaves out is destroyed once the document has dropped
-/// it; an older release, of a VTA that was restored, takes nothing away.
+/// it. An older one, of a VTA that was restored, is not used at all: it could bring
+/// back a key that went.
 #[tokio::test]
 async fn only_a_newer_release_takes_a_key_away() {
     for (kind, ..) in KINDS {
@@ -424,11 +441,15 @@ async fn only_a_newer_release_takes_a_key_away() {
         let only = one_of_each();
         let (registry, mut fetch) = Registry::new(&both, true, || unreachable!());
         registry.lists(2, &only);
-        fetch.take_up(release(1, &only, &[])).await;
+        let third = make("agreement", "third", 3);
+        let waiting = [(third.clone(), Some(in_an_hour()))];
+        fetch.take_up(release(1, &only, &waiting)).await;
         assert_eq!(registry.state_of(&second), Some(Active), "{kind}: older");
-        fetch.take_up(release(1, &only, &[])).await;
-        assert_eq!(registry.state_of(&second), Some(Active), "{kind}: the same");
+        assert_eq!(registry.state_of(&third), None, "{kind}: older");
+        assert!(registry.store.saved.lock().unwrap().is_empty(), "{kind}");
         fetch.take_up(release(2, &only, &[])).await;
+        assert_eq!(registry.state_of(&second), Some(Active), "{kind}: the same");
+        fetch.take_up(release(3, &only, &[])).await;
         assert_eq!(registry.state_of(&second), None, "{kind}: newer");
         assert!(
             !states_of(&registry.store.last())
@@ -439,8 +460,9 @@ async fn only_a_newer_release_takes_a_key_away() {
 }
 
 /// A key the document still lists is not destroyed because a release leaves it out,
-/// also when another of its kind is active. The new one is used, and the VTA is
-/// asked until the document drops the old one; a restart in between changes nothing.
+/// also when another of its kind is active. The new one is used in its place, and the
+/// VTA is asked until the document drops the old one; a restart in between changes
+/// nothing.
 #[tokio::test(start_paused = true)]
 async fn a_listed_key_a_release_leaves_out_is_kept() {
     for (kind, ..) in KINDS {
@@ -458,7 +480,7 @@ async fn a_listed_key_a_release_leaves_out_is_kept() {
         let follower = registry.follow(2, &both);
         let running = fetch.spawn(CancellationToken::new());
         sleep(HOUR * 5).await;
-        assert_eq!(registry.state_of(&first), Some(Active), "{kind}");
+        assert_eq!(registry.state_of(&first), Some(Retiring), "{kind}");
         assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
         assert!(registry.asked() > 5, "{kind}: it asks again");
         let saved = registry.store.last();
@@ -496,10 +518,14 @@ async fn a_release_that_cannot_be_saved_waits() {
     let running = fetch.spawn(CancellationToken::new());
     sleep(HOUR / 2).await;
     assert_eq!(registry.states(), before);
+    assert_eq!(registry.asked(), 1);
+    // After an hour the VTA is asked for what it has then.
+    sleep(HOUR).await;
+    assert_eq!(registry.asked(), 2);
     registry.store.full.store(false, Ordering::SeqCst);
     sleep(APPLY_AGAIN_MAX * 2).await;
     assert_eq!(registry.state_of(&new), Some(Active));
-    assert_eq!(registry.asked(), 1);
+    assert_eq!(registry.asked(), 2);
     running.abort();
 }
 
@@ -564,6 +590,211 @@ async fn a_staged_key_is_held_before_the_document_lists_it() {
     assert_eq!(registry.state_of(&new), Some(Active));
 }
 
+/// The usual order of a change: the new key is staged, the document goes over to it,
+/// the VTA releases it as active and the old one as retiring, and that one goes on its
+/// date. The registry finds out by itself, whatever the VTA does first.
+#[tokio::test(start_paused = true)]
+async fn a_key_released_ahead_of_a_change_comes_into_use() {
+    for (kind, ..) in KINDS {
+        // The clock is real, and waiting for it takes time: one is enough.
+        let hold = if kind == "agreement" {
+            Duration::from_secs(3)
+        } else {
+            HOUR
+        };
+        let old = one_of_each();
+        let (first, new) = (make(kind, kind, 1), make(kind, "new", 2));
+        let now = replaced(&old, kind, &new);
+        let switched = Arc::new(AtomicBool::new(false));
+        let released = {
+            let (old, now, first) = (old.clone(), now.clone(), first.clone());
+            let (new, switched) = (new.clone(), switched.clone());
+            move || {
+                Ok(match switched.load(Ordering::SeqCst) {
+                    false => release(3, &old, &[(new.clone(), None)]),
+                    true => {
+                        let ends = SystemTime::now() + hold;
+                        release(4, &now, &[(first.clone(), Some(ends))])
+                    }
+                })
+            }
+        };
+        let (registry, fetch) = Registry::new(&old, false, released);
+        let running = fetch.spawn(CancellationToken::new());
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
+        assert_eq!(registry.state_of(&first), Some(Active), "{kind}");
+        assert_eq!(registry.asked(), 1, "{kind}: nothing to ask for");
+
+        registry.follow(2, &now);
+        sleep(HOUR).await;
+        assert_eq!(registry.state_of(&new), Some(Staged), "{kind}: not yet");
+        // Without another key of its kind it does not wait an hour for the next.
+        switched.store(true, Ordering::SeqCst);
+        sleep(ASK_AGAIN_URGENT).await;
+        assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
+        assert_eq!(registry.state_of(&first), Some(Retiring), "{kind}");
+        assert_eq!(states_of(&registry.store.last()), registry.states());
+        let asked = registry.asked();
+
+        if hold < HOUR {
+            std::thread::sleep(hold + Duration::from_secs(1));
+            sleep(HOUR * 2).await;
+            assert_eq!(registry.state_of(&first), None, "{kind}");
+        }
+        sleep(HOUR * 2).await;
+        assert_eq!(registry.asked(), asked, "{kind}: it is settled");
+        running.abort();
+    }
+}
+
+/// An incomplete release destroys nothing, changes the state of no key and does not
+/// count as loaded: not for a key that is listed no more, nor one that waits, nor
+/// one whose time runs. Its active keys are used.
+#[tokio::test]
+async fn an_incomplete_release_takes_nothing_away() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let mut before = all.clone();
+        let unlisted = make("agreement", "unlisted", 5);
+        before.push(unlisted.clone());
+        let (registry, mut fetch) = Registry::new(&before, true, || unreachable!());
+        let (waits, hold) = (make(kind, "waits", 6), make("agreement", "hold", 7));
+        let waiting = [(waits.clone(), None), (hold.clone(), Some(in_an_hour()))];
+        fetch.take_up(release(3, &before, &waiting)).await;
+        registry.lists(2, &all);
+        let held = registry.states();
+
+        // Without the key of this kind, and with one of another as retiring.
+        let other = if kind == "signing" {
+            "pq-signing"
+        } else {
+            "signing"
+        };
+        let retires = make(other, other, 1);
+        let mut fewer = all.clone();
+        fewer.retain(|key| key.id != make(kind, kind, 1).id && key.id != retires.id);
+        for version in [4, 5] {
+            let waiting = [(retires.clone(), Some(in_an_hour()))];
+            fetch.take_up(release(version, &fewer, &waiting)).await;
+            assert_eq!(registry.states(), held, "{kind}");
+            assert!(fetch.refresh);
+            assert_eq!(fetch.kept.version_by(&by()), Some(3), "{kind}");
+        }
+
+        // One that takes its place is used, and the missing one only decrypts.
+        let new = make(kind, "new", 2);
+        let mut both = all.clone();
+        both.push(new.clone());
+        registry.lists(3, &both);
+        fewer.extend([new.clone(), retires]);
+        fetch.take_up(release(6, &fewer, &[])).await;
+        assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
+        let missing = make(kind, kind, 1);
+        assert_eq!(registry.state_of(&missing), Some(Retiring), "{kind}");
+        assert_eq!(registry.state_of(&unlisted), Some(Active), "{kind}");
+        assert_eq!(states_of(&registry.store.last()), registry.states());
+        assert_eq!(fetch.kept.version_by(&by()), Some(3), "{kind}");
+
+        // The VTA releases it again: it is what it was, and the release is complete.
+        fetch.take_up(release(7, &both, &waiting)).await;
+        assert_eq!(registry.state_of(&missing), Some(Active), "{kind}");
+        assert_eq!(registry.state_of(&unlisted), None, "{kind}");
+        assert!(!fetch.refresh);
+    }
+}
+
+/// No key goes, by a release or by its date, on a document read earlier: it is read
+/// again, and what cannot be read says nothing.
+#[tokio::test]
+async fn a_key_goes_only_by_the_document_published_now() {
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let (first, new) = (make(kind, kind, 1), make(kind, "new", 2));
+        let now = replaced(&all, kind, &new);
+        let mut both = all.clone();
+        both.push(new.clone());
+        let publish = |registry: &Registry, published: Published| {
+            *registry.published.lock().unwrap() = Some(published);
+        };
+
+        // The last one read lists the first key no more; the one published now does.
+        let (registry, mut fetch) = Registry::new(&both, true, || unreachable!());
+        registry.lists(2, &now);
+        publish(&registry, None);
+        fetch.take_up(release(3, &now, &[])).await;
+        assert!(fetch.pending.is_some(), "{kind}: tried again");
+        assert_eq!(registry.state_of(&first), Some(Active), "{kind}");
+        publish(&registry, Some((3, both.clone())));
+        fetch.take_up(release(3, &now, &[])).await;
+        assert!(registry.state_of(&first).is_some(), "{kind}");
+        publish(&registry, Some((4, now.clone())));
+        fetch.take_up(release(3, &now, &[])).await;
+        assert_eq!(registry.state_of(&first), None, "{kind}");
+
+        // The same for a key whose date has passed.
+        let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+        registry.lists(2, &now);
+        let past = SystemTime::now() - HOUR;
+        fetch
+            .take_up(release(3, &now, &[(first.clone(), Some(past))]))
+            .await;
+        for published in [None, Some((3, both.clone()))] {
+            registry.lists(2, &now);
+            publish(&registry, published);
+            fetch.drop_expired().await;
+            assert_eq!(registry.state_of(&first), Some(Retiring), "{kind}");
+        }
+        registry.lists(4, &now);
+        publish(&registry, None);
+        fetch.drop_expired().await;
+        assert_eq!(registry.state_of(&first), Some(Retiring), "{kind}");
+        publish(&registry, Some((4, now.clone())));
+        fetch.drop_expired().await;
+        assert_eq!(registry.state_of(&first), None, "{kind}");
+    }
+}
+
+/// A key the document lists for another use than the registry's own is in use.
+#[tokio::test]
+async fn a_key_listed_for_another_use_stays() {
+    let all = one_of_each();
+    let attests = make("signing", "attests", 5);
+    let mut before = all.clone();
+    before.push(attests.clone());
+    let (registry, mut fetch) = Registry::new(&before, true, || unreachable!());
+    let mut document = document(&before);
+    let others: Vec<String> = all
+        .iter()
+        .filter(|key| !HeldKey::new((*key).clone(), Active).decrypts())
+        .map(|key| key.id.clone())
+        .collect();
+    document["authentication"] = json!(others);
+    document["assertionMethod"] = json!([attests.id]);
+    let follow = |document: &Value| {
+        registry.document.follow(Followed {
+            document: Some(Arc::new(document.clone())),
+            version: None,
+            missing_keys: Vec::new(),
+        });
+    };
+    follow(&document);
+    fetch.take_up(release(3, &all, &[])).await;
+    assert!(registry.state_of(&attests).is_some());
+    assert!(fetch.refresh);
+    // Marked as revoked it is not.
+    let mut methods = document["verificationMethod"].as_array().unwrap().clone();
+    for method in &mut methods {
+        if method["id"] == json!(attests.id) {
+            method["revoked"] = json!("2026-01-01T00:00:00Z");
+        }
+    }
+    document["verificationMethod"] = json!(methods);
+    follow(&document);
+    fetch.take_up(release(3, &all, &[])).await;
+    assert_eq!(registry.state_of(&attests), None);
+}
+
 /// On a withdrawal every key goes, whatever its state and though the document
 /// lists it: from memory, from the signer and from the file, which remembers which
 /// they were. No other refusal does any of it.
@@ -608,6 +839,55 @@ async fn a_withdrawal_destroys_every_key() {
     assert!(!registry.signer.can_sign());
 }
 
+/// A key the document marks as revoked goes, whatever the VTA releases, and is not
+/// taken again. When all are, the registry stops.
+#[tokio::test(start_paused = true)]
+async fn a_key_the_document_revokes_is_destroyed() {
+    let mark = |document: &mut Value, keys: &[&Secret]| {
+        let methods = document["verificationMethod"].as_array_mut().unwrap();
+        for method in methods {
+            if keys.iter().any(|key| method["id"] == json!(key.id)) {
+                method["revoked"] = json!("2026-01-01T00:00:00Z");
+            }
+        }
+    };
+    for (kind, ..) in KINDS {
+        let all = one_of_each();
+        let key = make(kind, kind, 1);
+        let given = all.clone();
+        let (registry, fetch) = Registry::new(&all, true, move || Ok(release(3, &given, &[])));
+        let follow = |version, document| {
+            registry.document.follow(Followed {
+                document: Some(Arc::new(document)),
+                version: Some(DocumentVersion {
+                    number: version,
+                    id: format!("{version}-Qm"),
+                }),
+                missing_keys: Vec::new(),
+            });
+        };
+        let running = fetch.spawn(CancellationToken::new());
+        let mut revoking = document(&all);
+        mark(&mut revoking, &[&key]);
+        follow(2, revoking.clone());
+        // The regular request brings the key again.
+        sleep(HOUR * 3).await;
+        assert!(registry.asked() > 0);
+        assert_eq!(registry.state_of(&key), None, "{kind}");
+        assert_eq!(registry.states().len(), all.len() - 1, "{kind}");
+        assert!(!registry.signer.withdrawn());
+        let file = registry.store.last().to_json().unwrap();
+        assert!(!file.contains(&key.get_private_keymultibase().unwrap()));
+
+        mark(&mut revoking, &all.iter().collect::<Vec<_>>());
+        follow(3, revoking);
+        sleep(HOUR).await;
+        assert!(registry.states().is_empty() && registry.signer.withdrawn());
+        assert!(registry.store.last().is_withdrawn());
+        running.abort();
+    }
+}
+
 /// A context that did not give the keys is asked for its DID. It speaks for the
 /// registry's keys only when that is the registry's.
 #[tokio::test]
@@ -635,7 +915,14 @@ async fn the_word_of_another_context_counts_only_for_its_own_did() {
         } else {
             assert_eq!(registry.states(), before, "{context_did:?}");
             assert!(registry.store.saved.lock().unwrap().is_empty());
+            // Neither an outage nor a release that is not used takes it back.
+            fetch
+                .answered(Err(FetchError::Failed("down".to_string())))
+                .await;
+            fetch.answered(Ok(release(2, &[], &[]))).await;
             assert!(registry.reported("may not be the one of its DID"));
+            fetch.answered(Ok(release(3, &all, &[]))).await;
+            assert!(!registry.reported("may not be the one of its DID"));
         }
     }
 }
@@ -714,7 +1001,7 @@ async fn new_keys_bring_the_registry_back_and_old_ones_do_not() {
         let one = replaced(&new, "none", &new[0]);
         let mut mixed = one;
         mixed.push(make(kind, kind, 1));
-        assert!(saved.after(&release(5, &mixed, &[]), &by()).is_err());
+        assert!(saved.after(&release(5, &mixed, &[]), &by(), None).is_err());
         running.abort();
     }
 }

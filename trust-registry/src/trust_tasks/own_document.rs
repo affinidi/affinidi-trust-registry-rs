@@ -144,6 +144,11 @@ pub(crate) fn key_agreement_methods(document: &Document) -> Vec<ListedMethod> {
 pub(crate) struct ListedKeys {
     signs: Vec<ListedMethod>,
     decrypts: Vec<ListedMethod>,
+    /// Those of every relationship, less the revoked. An expired one is listed.
+    any: Vec<ListedMethod>,
+    /// Those marked as revoked.
+    #[cfg_attr(not(feature = "vta"), allow(dead_code))]
+    revoked: Vec<ListedMethod>,
 }
 
 impl ListedKeys {
@@ -151,7 +156,37 @@ impl ListedKeys {
         Self {
             signs: operational_methods(document),
             decrypts: key_agreement_methods(document),
+            any: [
+                &document.authentication,
+                &document.assertion_method,
+                &document.key_agreement,
+                &document.capability_invocation,
+                &document.capability_delegation,
+            ]
+            .into_iter()
+            .flat_map(|relationship| listed(document, relationship))
+            .filter_map(|(id, method)| {
+                let method = method?;
+                let key = method.decode_public_key().ok();
+                (method.revoked.is_none()).then_some(ListedMethod { id, key })
+            })
+            .collect(),
+            revoked: document
+                .verification_method
+                .iter()
+                .filter(|method| method.revoked.is_some())
+                .map(|method| ListedMethod {
+                    id: absolute(document, method.id.as_str()),
+                    key: method.decode_public_key().ok(),
+                })
+                .collect(),
         }
+    }
+
+    /// Whether the document marks `key` as revoked.
+    #[cfg(feature = "vta")]
+    pub(crate) fn revokes(&self, key: &Secret) -> bool {
+        self.revoked.iter().any(|method| method.is_exactly(key))
     }
 
     /// No key has both uses, so the lists need not be told apart by one.
@@ -167,6 +202,10 @@ impl crate::held_keys::Listed for ListedKeys {
 
     fn may_list(&self, key: &Secret) -> bool {
         self.all().any(|method| method.is(key))
+    }
+
+    fn lists_for_any_use(&self, key: &Secret) -> bool {
+        self.any.iter().any(|method| method.is(key))
     }
 }
 

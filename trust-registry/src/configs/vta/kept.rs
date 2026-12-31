@@ -6,7 +6,6 @@
 //! release and the keys that only decrypt. An older registry reads the first
 //! part and is not given a key it would sign with too early or too late.
 
-use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
@@ -16,7 +15,7 @@ use vta_sdk::client::{ContextSecretsRelease, ReleasedKeyState};
 use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 
-use crate::held_keys::{HeldKey, KeyState};
+use crate::held_keys::{HeldKey, KeyState, Listed};
 
 /// A key and its state at the VTA.
 #[derive(Clone, Debug)]
@@ -24,6 +23,9 @@ pub(crate) struct KeptKey {
     entry: SecretEntry,
     held: HeldKey,
     state: ReleasedKeyState,
+    /// A release that lacked it gave another in its place: it only decrypts, until
+    /// a later release decides.
+    replaced: bool,
 }
 
 impl KeptKey {
@@ -40,7 +42,19 @@ impl KeptKey {
             held: HeldKey::new(secret, held),
             entry,
             state,
+            replaced: false,
         })
+    }
+
+    fn set_replaced(&mut self, replaced: bool) {
+        self.replaced = replaced;
+        if self.is_active() {
+            let state = match replaced {
+                true => KeyState::Retiring,
+                false => KeyState::Active,
+            };
+            self.held = HeldKey::new(self.held.secret().clone(), state);
+        }
     }
 
     pub(crate) fn held(&self) -> &HeldKey {
@@ -60,14 +74,23 @@ impl KeptKey {
         }
     }
 
+    /// Whether the VTA gave it as active.
     pub(crate) fn is_active(&self) -> bool {
         self.state == ReleasedKeyState::Active
     }
 
+    /// Whether the registry may sign with it.
+    fn in_use(&self) -> bool {
+        self.is_active() && !self.replaced
+    }
+
+    /// Two keys are the same when both the id and the public key are.
+    fn same_key(&self, other: &Self) -> bool {
+        self.held.public() == other.held.public() && self.held.id() == other.held.id()
+    }
+
     fn same(&self, other: &Self) -> bool {
-        self.held.public() == other.held.public()
-            && self.held.id() == other.held.id()
-            && self.state == other.state
+        self.same_key(other) && self.state == other.state && self.replaced == other.replaced
     }
 }
 
@@ -84,12 +107,11 @@ pub(crate) struct KeptKeys {
     did: String,
     /// `None`: a file that does not say.
     by: Option<ReleasedBy>,
-    /// The `bundleVersion` of the last release; `None` when the keys came
-    /// without one (`vta/contexts/secrets/1.0`).
+    /// The `bundleVersion` of the last release that was complete; `None` when the
+    /// keys came without one (`vta/contexts/secrets/1.0`).
     version: Option<u64>,
-    /// Whether that release left out a key that is kept all the same. The next one
-    /// is then compared again, also when its version is the same.
-    incomplete: bool,
+    /// Who made a release after that one, when it lacked a key still in use.
+    incomplete: Option<ReleasedBy>,
     keys: Vec<KeptKey>,
     /// The public keys that were withdrawn, which are never used again.
     withdrawn: Vec<String>,
@@ -101,8 +123,8 @@ pub(crate) struct KeptKeys {
 struct Held {
     released_by: Option<ReleasedBy>,
     bundle_version: Option<u64>,
-    #[serde(default)]
-    incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incomplete: Option<ReleasedBy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     withdrawn: Vec<String>,
     keys: Vec<Waiting>,
@@ -116,6 +138,9 @@ struct Waiting {
     /// Seconds since 1970, for a retiring key; none for a staged one.
     #[serde(default, rename = "holdUntil", skip_serializing_if = "Option::is_none")]
     hold_until: Option<u64>,
+    /// Active at the VTA, as far as the registry knows, and not used to sign.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replaced: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,7 +158,7 @@ impl KeptKeys {
             did: did.to_string(),
             by: Some(by),
             version: None,
-            incomplete: false,
+            incomplete: None,
             keys: Vec::new(),
             withdrawn: Vec::new(),
         }
@@ -150,7 +175,7 @@ impl KeptKeys {
             did: bundle.did.clone(),
             by,
             version: None,
-            incomplete: false,
+            incomplete: None,
             keys: keys.collect::<Result<_, _>>()?,
             withdrawn: Vec::new(),
         })
@@ -166,12 +191,15 @@ impl KeptKeys {
             kept.withdrawn = held.withdrawn;
             for key in held.keys {
                 let state = match key.hold_until {
+                    _ if key.replaced => ReleasedKeyState::Active,
                     Some(until) => ReleasedKeyState::Retiring {
                         hold_until: UNIX_EPOCH + Duration::from_secs(until),
                     },
                     None => ReleasedKeyState::Staged,
                 };
-                kept.keys.push(KeptKey::new(key.entry, state)?);
+                let mut kept_key = KeptKey::new(key.entry, state)?;
+                kept_key.set_replaced(key.replaced);
+                kept.keys.push(kept_key);
             }
         }
         Ok(kept)
@@ -179,7 +207,7 @@ impl KeptKeys {
 
     pub(crate) fn to_json(&self) -> Result<String, String> {
         let (active, waiting): (Vec<&KeptKey>, Vec<&KeptKey>) =
-            self.keys.iter().partition(|key| key.is_active());
+            self.keys.iter().partition(|key| key.in_use());
         let seconds = |at: SystemTime| {
             at.duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs())
@@ -192,13 +220,14 @@ impl KeptKeys {
             held: Some(Held {
                 released_by: self.by.clone(),
                 bundle_version: self.version,
-                incomplete: self.incomplete,
+                incomplete: self.incomplete.clone(),
                 withdrawn: self.withdrawn.clone(),
                 keys: waiting
                     .iter()
                     .map(|key| Waiting {
                         entry: key.entry.clone(),
                         hold_until: key.hold_until().map(seconds),
+                        replaced: key.replaced,
                     })
                     .collect(),
             }),
@@ -230,10 +259,19 @@ impl KeptKeys {
             did: self.did.clone(),
             by: self.by.clone(),
             version: self.version,
-            incomplete: false,
+            incomplete: None,
             keys: Vec::new(),
             withdrawn,
         }
+    }
+
+    /// These without the keys `gone` names, which are never used again.
+    pub(crate) fn revoked(&self, gone: impl Fn(&KeptKey) -> bool) -> Self {
+        let mut kept = self.without(|key| gone(key));
+        let revoked = self.keys.iter().filter(|key| gone(key));
+        kept.withdrawn
+            .extend(revoked.map(|key| key.held.public().to_string()));
+        kept
     }
 
     /// Whether the keys were withdrawn, and none given since.
@@ -241,25 +279,37 @@ impl KeptKeys {
         self.keys.is_empty() && !self.withdrawn.is_empty()
     }
 
+    /// # Errors
+    /// One of `keys` was withdrawn.
+    fn refuses(&self, keys: &[KeptKey]) -> Result<(), String> {
+        let mut keys = keys.iter();
+        match keys.find(|key| self.withdrawn.iter().any(|w| w == key.held.public())) {
+            None => Ok(()),
+            Some(key) => Err(format!(
+                "the VTA gave the key {} again, which it had withdrawn; give the DID new keys",
+                key.held.id()
+            )),
+        }
+    }
+
     /// These, knowing which keys were withdrawn `before`.
     ///
     /// # Errors
     /// One of them was.
     pub(crate) fn not_withdrawn(mut self, before: &Self) -> Result<Self, String> {
-        let mut keys = self.keys.iter();
-        if let Some(key) = keys.find(|k| before.withdrawn.iter().any(|w| w == k.held.public())) {
-            return Err(format!(
-                "the VTA gave the key {} again, which it had withdrawn; give the DID new keys",
-                key.held.id()
-            ));
-        }
+        before.refuses(&self.keys)?;
         self.withdrawn = before.withdrawn.clone();
         Ok(self)
     }
 
+    /// Whether `by` ever answered `vta/contexts/secrets/2.0` with keys.
+    pub(crate) fn sealed_by(&self, by: &ReleasedBy) -> bool {
+        self.version_by(by).is_some() || self.incomplete.as_ref() == Some(by)
+    }
+
     /// The secrets of the keys in use.
     pub(crate) fn active(&self) -> Vec<Secret> {
-        let active = self.keys.iter().filter(|key| key.is_active());
+        let active = self.keys.iter().filter(|key| key.in_use());
         active.map(|key| key.held.secret().clone()).collect()
     }
 
@@ -280,75 +330,125 @@ impl KeptKeys {
             && self.keys.iter().zip(&other.keys).all(|(a, b)| a.same(b))
     }
 
-    /// What to keep after `release`, made by `by`, and the keys it leaves out. What
-    /// becomes of these is for the caller, who knows the DID document.
+    /// What to keep after `release`, made by `by` (`vta/contexts/secrets/2.0`,
+    /// producer item 7). `document`: the DID's, read just now; `None` when it could
+    /// not be, and then no key is known to be out of use.
     ///
-    /// A key is known by its public key: the id of one that went can have been
-    /// given to another. Only a release of a higher version than the one loaded
-    /// leaves anything out (`vta/contexts/secrets/2.0`, producer item 7): one made
-    /// to the holder of record every key it does not have, any other only those held
-    /// as active.
+    /// The release is **incomplete** when it lacks, in every state, a key the
+    /// document lists, that is held as active or that it would otherwise withdraw.
+    /// Then nothing is destroyed, no key takes another state, and the version is not
+    /// recorded. Its active keys are held beside the others, and a missing key only
+    /// decrypts when one of them takes its place.
+    ///
+    /// Otherwise a release of a higher version withdraws what it lacks: one made to
+    /// the holder of record every such key, any other only those held as active.
     ///
     /// # Errors
-    /// A released key cannot be loaded. Going on with the rest would leave the
-    /// registry unable to open messages sealed to it. Or it was withdrawn before.
+    /// The release is older than the one held, or one of its keys was withdrawn
+    /// before or cannot be loaded.
+    /// Going on with the rest would leave the registry unable to open messages
+    /// sealed to it.
     pub(crate) fn after(
         &self,
         release: &ContextSecretsRelease,
         by: &ReleasedBy,
-    ) -> Result<(Self, Vec<KeptKey>), String> {
-        let mut keys = Vec::new();
-        for key in release.keys() {
-            let Some(key_type) = key.sdk_key_type() else {
-                warn!(
-                    key = key.key_id(),
-                    "the VTA released a key of a type this registry does not know; it is left out"
-                );
-                continue;
-            };
-            let entry = SecretEntry {
-                key_id: key.key_id().to_string(),
-                key_type,
-                private_key_multibase: key.private_key_multibase().to_string(),
-            };
-            keys.push(KeptKey::new(entry, key.state())?);
+        document: Option<&dyn Listed>,
+    ) -> Result<After, String> {
+        let version = release.bundle_version();
+        let before = self.version_by(by);
+        if let Some(before) = before.filter(|before| version < *before) {
+            return Err(format!(
+                "the release has version {version}, lower than {before}, that of the keys held. \
+                 A VTA restored from a backup gives such a one"
+            ));
         }
-        let released = publics(&keys);
-        let newer = self.incomplete
-            || self
-                .version_by(by)
-                .is_none_or(|version| release.bundle_version() > version);
-        let mut left_out = Vec::new();
-        for key in &self.keys {
-            if released.contains(key.held.public()) {
-                continue;
-            }
-            if newer && (key.is_active() || release.shows_holder_of_record()) {
-                left_out.push(key.clone());
-            } else {
-                keys.push(key.clone());
-            }
+        let released = loaded(release)?;
+        self.refuses(&released)?;
+        let newer = before.is_none_or(|before| version > before);
+        let holder = release.shows_holder_of_record();
+        let withdraws = |key: &KeptKey| newer && (key.is_active() || holder);
+
+        let lacking = self
+            .keys
+            .iter()
+            .filter(|key| !released.iter().any(|new| new.same_key(key)));
+        let missing: Vec<KeptKey> = lacking
+            .clone()
+            .filter(|key| key.is_active() || withdraws(key))
+            .filter(|key| document.is_none_or(|d| d.lists_for_any_use(key.held.secret())))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Ok(self.beside(released, missing, by, document));
         }
-        let after = Self {
-            did: self.did.clone(),
-            by: Some(by.clone()),
-            version: Some(release.bundle_version()),
-            incomplete: false,
-            keys,
-            withdrawn: Vec::new(),
-        };
-        Ok((after.not_withdrawn(self)?, left_out))
+
+        // The same private key under another id is not destroyed.
+        let gone = lacking.filter(|key| {
+            let mut released = released.iter();
+            !released.any(|new| new.held.public() == key.held.public())
+        });
+        let (destroyed, stay): (Vec<_>, Vec<_>) = gone.cloned().partition(withdraws);
+        let mut keys = released;
+        keys.extend(stay);
+        Ok(After {
+            kept: Self {
+                did: self.did.clone(),
+                by: Some(by.clone()),
+                version: Some(version),
+                incomplete: None,
+                keys,
+                withdrawn: self.withdrawn.clone(),
+            },
+            missing,
+            destroyed,
+        })
     }
 
-    /// These, and those of the keys the release `left_out` that are kept.
-    pub(crate) fn keeping(mut self, left_out: Vec<KeptKey>) -> Self {
-        self.incomplete = !left_out.is_empty();
-        self.keys.extend(left_out);
-        self
+    /// What to keep after an incomplete release by `by`, of the keys `released`,
+    /// that lacks those `missing`.
+    fn beside(
+        &self,
+        released: Vec<KeptKey>,
+        missing: Vec<KeptKey>,
+        by: &ReleasedBy,
+        document: Option<&dyn Listed>,
+    ) -> After {
+        let mut kept = self.clone();
+        kept.incomplete = Some(by.clone());
+        let new: Vec<KeptKey> = released.into_iter().filter(KeptKey::is_active).collect();
+        if let Some(document) = document {
+            for key in &mut kept.keys {
+                let is_missing = missing.iter().any(|missing| missing.same_key(key));
+                let replaces = |new: &KeptKey| {
+                    let kind = |key: &KeptKey| key.held.secret().get_key_type();
+                    // Two keys in use cannot have one id.
+                    (is_missing && kind(new) == kind(key)
+                        || new.held.id() == key.held.id() && new.held.public() != key.held.public())
+                        && document.lists(new.held.secret())
+                };
+                let replaced = new.iter().any(replaces);
+                if is_missing || replaced {
+                    key.set_replaced(replaced);
+                }
+            }
+        }
+        for new in new {
+            let mut held = kept.keys.iter_mut();
+            match held.find(|key| key.held.public() == new.held.public()) {
+                Some(key) if key.same_key(&new) => *key = new,
+                Some(_) => {}
+                None => kept.keys.push(new),
+            }
+        }
+        After {
+            kept,
+            missing,
+            destroyed: Vec::new(),
+        }
     }
 
     pub(crate) fn incomplete(&self) -> bool {
-        self.incomplete
+        self.incomplete.is_some()
     }
 
     /// These without the keys `gone` names.
@@ -359,8 +459,32 @@ impl KeptKeys {
     }
 }
 
-fn publics(keys: &[KeptKey]) -> HashSet<String> {
-    keys.iter()
-        .map(|key| key.held.public().to_string())
-        .collect()
+/// What a release makes of the keys held: see [`KeptKeys::after`].
+pub(crate) struct After {
+    pub(crate) kept: KeptKeys,
+    /// Those the release lacks though they are in use.
+    pub(crate) missing: Vec<KeptKey>,
+    /// Those that go.
+    pub(crate) destroyed: Vec<KeptKey>,
+}
+
+/// The keys of `release`, less those of a type this registry does not know.
+fn loaded(release: &ContextSecretsRelease) -> Result<Vec<KeptKey>, String> {
+    let mut keys = Vec::new();
+    for key in release.keys() {
+        let Some(key_type) = key.sdk_key_type() else {
+            warn!(
+                key = key.key_id(),
+                "the VTA released a key of a type this registry does not know; it is left out"
+            );
+            continue;
+        };
+        let entry = SecretEntry {
+            key_id: key.key_id().to_string(),
+            key_type,
+            private_key_multibase: key.private_key_multibase().to_string(),
+        };
+        keys.push(KeptKey::new(entry, key.state())?);
+    }
+    Ok(keys)
 }

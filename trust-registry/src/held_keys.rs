@@ -127,6 +127,11 @@ pub trait Listed: Sync {
     fn lists(&self, key: &Secret) -> bool;
     /// Whether it may: also when it lists the id with a key that cannot be read.
     fn may_list(&self, key: &Secret) -> bool;
+    /// The same for every use a document can list a key for, also one the identity
+    /// does not have. A key listed for any is not out of use.
+    fn lists_for_any_use(&self, key: &Secret) -> bool {
+        self.may_list(key)
+    }
 }
 
 /// Why the keys did not change.

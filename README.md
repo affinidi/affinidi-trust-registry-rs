@@ -1213,14 +1213,25 @@ refuses the task (`heldElsewhere`) because the registry holds the keys outside t
 VTA: rotate at the VTA instead.
 
 **New keys need no restart.** When a new version of the registry's DID document
-lists a key the registry does not hold, it asks the VTA for its keys and uses them
-once it has checked them against that version and written them to the offline cache.
+lists a key the registry does not hold, or that the VTA released only ahead of the
+change, it asks the VTA for its keys. It uses them once it has read the document again,
+checked them against it and written them to the offline cache.
 It asks at once, then after a minute, two, four and so on, and at most once an hour
-from then on. A replaced key goes on decrypting until the date the VTA gives, and is
-then destroyed. A key that a newer release leaves out and the document
-does not list is destroyed at once. One the document still lists is kept, with a
-warning in the log, and the VTA is asked again until the document drops the key or
-the VTA gives it. When the VTA cannot be reached, refuses, or gives nothing
+from then on; every five minutes while it has no key in use of a type the document
+lists and holds one that waits. A replaced key goes on decrypting until the date the
+VTA gives, and is then destroyed. A key that a newer release leaves out and the
+document does not list is destroyed at once.
+
+When a release leaves out a key the document still lists, it is incomplete: the
+registry destroys nothing, uses the new keys beside the old ones, and only decrypts
+with a missing key that has been given a replacement. The log names the missing keys,
+and the VTA is asked again until the document drops them or the VTA gives them. A
+release older than the last one, as a VTA restored from a backup gives, is not used
+and logged as an error. To accept it, stop the registry, delete its offline cache
+([above](#identity-from-a-vta-vta)) and start it while the VTA can be reached; keys
+that only the cache has are then lost.
+
+When the VTA cannot be reached, refuses, or gives nothing
 or keys that do not fit the document, the registry keeps what it has. Once an hour it asks
 though nothing is missing.
 
@@ -1251,6 +1262,10 @@ To go on with the same DID, give it new keys at the VTA. The registry keeps aski
 most an hour apart, and comes back by itself once the DID document lists them; a
 restart asks at once. A DID other than a `did:webvh` or `did:scid` needs the restart.
 
+A key that the DID document marks as `revoked` is destroyed as soon as the registry
+follows that version, whatever the VTA releases, and is not used again. When that leaves
+no key in use, the registry stops as above.
+
 Only a context that gave the registry its keys, or that has its DID, can withdraw
 them. When another says so, `TR_VTA_CONTEXT_ID` or the credential is wrong: the
 registry keeps its keys, logs a `security_alert`, and `/health` is `degraded`. No
@@ -1261,7 +1276,8 @@ A restart is still needed, after the change, when
 
 - the VTA does not serve `vta/contexts/secrets/2.0`;
 - the registry's DID is not a `did:webvh` or `did:scid`: no other method proves the
-  version of a document;
+  version of a document. The registry then reads the document at the start, when the
+  release leaves a key out, to see whether it is still listed;
 - the keys come from `PROFILE_CONFIG` or a secret store, not from a VTA.
 
 **What the registry may do at its VTA.** To fetch its keys, at startup and later, it

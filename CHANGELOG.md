@@ -99,9 +99,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   a connection uses only one.
 - **New private keys from the VTA need no restart** (`vta` feature, `did:webvh` and
   `did:scid`). When the followed DID document lists a key the registry does not hold,
-  the registry fetches its keys with `vta/contexts/secrets/2.0`, checks them against
-  that document, writes them to the offline cache and uses them. A replaced key
-  decrypts until the date the VTA gives. See
+  or holds only ahead of its use, the registry fetches its keys with
+  `vta/contexts/secrets/2.0`, reads the document again, checks them against it, writes
+  them to the offline cache and uses them. A replaced key decrypts until the date the
+  VTA gives. A release that lacks a key the document lists destroys nothing, and one
+  older than the last is not used. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
 
 ### Changed

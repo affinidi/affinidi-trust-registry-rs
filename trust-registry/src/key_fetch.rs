@@ -1,10 +1,12 @@
 //! Taking up new private keys from the VTA while the registry runs.
 //!
-//! When the registry's DID document lists a key it does not hold, or it started
-//! on the keys of an earlier start, it asks the VTA for its keys. A release is used only after
+//! The registry asks its VTA for its keys when its DID document lists one it does
+//! not hold, or holds only as staged, and when it started on the keys of an earlier
+//! start. A release is used only after
 //!
-//! 1. it was checked against the newest DID document of a proven version, the one
-//!    the registry acts on: every active key must be the one the document lists;
+//! 1. the DID document was read again, and every active key of the release is the
+//!    one it lists: whoever publishes the document may have changed it since, and one
+//!    that cannot be read says nothing about a key;
 //! 2. it was seen that the registry still has what the document promises
 //!    ([`HeldKeys::check`]);
 //! 3. it was saved, so that a restart finds the same keys.
@@ -14,18 +16,17 @@
 //! # How often it asks
 //!
 //! Whoever publishes the document must not be able to drive requests to the VTA:
-//! see [`Pace`]. What fails after the answer is tried again without asking again.
+//! see [`Pace`]. What fails after the answer is tried again without asking again,
+//! for an hour.
 //!
 //! # Keys that go
 //!
-//! A replaced key decrypts until the date the VTA gave, then it is destroyed. One
-//! that a newer release leaves out, and the document does not list, was withdrawn
-//! and is destroyed at once. One the document still lists is kept: the release may
-//! be incomplete. The VTA is then asked again, until the document drops the key or
-//! the VTA releases it.
+//! What a release takes away, and when it is incomplete and takes nothing, is
+//! [`KeptKeys::after`]'s to say. A replaced key decrypts until the date the VTA
+//! gave, then it is destroyed.
 //!
-//! No answer but a release takes a single key away: not a refusal, not an empty
-//! release, and not one that is incomplete.
+//! Nothing else takes a key away: not a refusal, not an empty release, and not one
+//! older than the last.
 //!
 //! # When all are withdrawn
 //!
@@ -42,6 +43,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use affinidi_did_common::scid::same_reference;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -51,8 +53,8 @@ use vta_sdk::client::ContextSecretsRelease;
 
 use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy};
 use crate::health::{KeysRefused, RegistryHealth};
-use crate::held_keys::{HeldKeys, Listed};
-use crate::own_did::OwnDocument;
+use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
+use crate::own_did::{Followed, OwnDocument, proves_versions};
 use crate::trust_tasks::reply::ReplySigner;
 
 pub(crate) use withdrawal::Withdrawal;
@@ -62,9 +64,13 @@ mod withdrawal;
 /// The shortest time between two requests to the VTA, and the longest.
 const ASK_AGAIN_FIRST: Duration = Duration::from_secs(60);
 const ASK_AGAIN_MAX: Duration = Duration::from_secs(60 * 60);
+/// The longest while no key of a type the document lists is in use.
+const ASK_AGAIN_URGENT: Duration = Duration::from_secs(5 * 60);
 /// The same for another attempt to save or load what the VTA gave.
 const APPLY_AGAIN_FIRST: Duration = Duration::from_secs(1);
 const APPLY_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
+/// How long to try it, before the VTA is asked for what it has now.
+const APPLY_FOR: Duration = Duration::from_secs(60 * 60);
 /// Longest to wait until the signer and the connections use changed keys.
 const TAKEN_UP_WITHIN: Duration = Duration::from_secs(10);
 /// Longest between two looks at the clock: it can be set, and a wait cannot.
@@ -102,11 +108,13 @@ pub(crate) trait KeyStore: Send + Sync {
 }
 
 /// When the VTA may be asked: at once, then after a minute, and each time after
-/// twice as long, up to an hour. An hour without a request starts it again.
+/// twice as long, up to an hour. An hour in which it could have been asked and was
+/// not starts it again.
 #[derive(Debug)]
 struct Pace {
     next: Instant,
     wait: Duration,
+    last: Option<Instant>,
 }
 
 impl Pace {
@@ -114,6 +122,14 @@ impl Pace {
         Self {
             next: Instant::now(),
             wait: ASK_AGAIN_FIRST,
+            last: None,
+        }
+    }
+
+    fn next(&self, urgent: bool) -> Instant {
+        match self.last {
+            Some(last) if urgent => self.next.min(last + ASK_AGAIN_URGENT),
+            _ => self.next,
         }
     }
 
@@ -122,6 +138,7 @@ impl Pace {
         if now.duration_since(self.next) >= ASK_AGAIN_MAX {
             self.wait = ASK_AGAIN_FIRST;
         }
+        self.last = Some(now);
         self.next = now + self.wait;
         self.wait = (self.wait * 2).min(ASK_AGAIN_MAX);
     }
@@ -133,6 +150,16 @@ enum NotTaken {
     Refused(String),
     /// It could not be saved or loaded, and can be tried again.
     Failed(String),
+}
+
+/// Whether the document lists a key the registry holds and does not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    No,
+    /// Beside another of its type that is in use.
+    Beside,
+    /// And no other of its type is in use.
+    WithoutAKey,
 }
 
 /// Keeps the held keys those the VTA and the DID document say.
@@ -148,6 +175,10 @@ pub(crate) struct KeyFetch {
     refresh: bool,
     /// A release still to be saved and loaded, and when to try again.
     pending: Option<(ContextSecretsRelease, Instant)>,
+    /// Since when it is.
+    pending_since: Option<Instant>,
+    /// The keys last reported as missing in a release.
+    reported: Vec<String>,
     /// The withdrawal is not in the file, and when to try again.
     unsaved: Option<Instant>,
     apply_again: Duration,
@@ -183,7 +214,9 @@ impl KeyFetch {
             health,
             kept,
             pending: None,
+            pending_since: None,
             apply_again: APPLY_AGAIN_FIRST,
+            reported: Vec::new(),
         }
     }
 
@@ -195,19 +228,22 @@ impl KeyFetch {
         let mut document = self.document.subscribe();
         let mut pace = Pace::new();
         loop {
+            self.drop_revoked().await;
             self.drop_expired().await;
             let followed = document.borrow_and_update().clone();
+            let waits = self.waits_for_a_release(&followed);
             // Without a document of a proven version no release can be checked.
             let wants = followed.document.is_some()
                 && self.pending.is_none()
-                && (self.refresh || !followed.missing_keys.is_empty());
+                && (self.refresh || waits != Waits::No || !followed.missing_keys.is_empty());
+            let next = pace.next(waits == Waits::WithoutAKey);
             let mut wake = Instant::now() + self.until_next_expiry();
             if let Some((_, again)) = &self.pending {
                 wake = wake.min(*again);
             } else {
                 wake = wake.min(self.regular);
                 if wants {
-                    wake = wake.min(pace.next);
+                    wake = wake.min(next);
                 }
             }
             if let Some(again) = self.unsaved {
@@ -226,10 +262,9 @@ impl KeyFetch {
                 self.save_withdrawal().await;
             } else if let Some((release, _)) = self.pending.take_if(|(_, at)| *at <= now) {
                 self.take_up(release).await;
-            } else if self.pending.is_none() && ((wants && pace.next <= now) || self.regular <= now)
-            {
+            } else if self.pending.is_none() && ((wants && next <= now) || self.regular <= now) {
                 // The regular ones do not count: no document brings them about.
-                if wants && pace.next <= now {
+                if wants && next <= now {
                     pace.asked();
                 }
                 self.regular = now + ASK_AGAIN_MAX;
@@ -244,11 +279,10 @@ impl KeyFetch {
     async fn answered(&mut self, fetched: Result<ContextSecretsRelease, FetchError>) {
         match fetched {
             Ok(release) => {
-                if !self.kept.is_withdrawn() {
-                    self.health.set_keys_refused(None);
-                }
                 if self.document.current().document.is_some() {
                     self.take_up(release).await;
+                } else if !release.is_empty() && !self.kept.is_withdrawn() {
+                    self.health.set_keys_refused(None);
                 } else if self.kept.is_withdrawn() {
                     warn!(
                         did = self.kept.did(),
@@ -263,7 +297,7 @@ impl KeyFetch {
             Err(FetchError::Withdrawn) => {
                 let withdrawal = Withdrawal::of(&self.kept, &*self.source).await;
                 if withdrawal.is_of_these_keys(&self.kept) {
-                    self.withdraw().await;
+                    self.withdraw("the VTA has withdrawn them").await;
                 } else {
                     self.health
                         .set_keys_refused(Some(KeysRefused::OfAnotherContext));
@@ -289,11 +323,12 @@ impl KeyFetch {
     }
 
     /// Give up every key.
-    async fn withdraw(&mut self) {
+    async fn withdraw(&mut self, why: &str) {
         self.signer.withdraw();
         self.keys.withdraw().await;
         // Older than the refusal.
         self.pending = None;
+        self.pending_since = None;
         let ids: Vec<String> = self
             .kept
             .keys()
@@ -306,7 +341,7 @@ impl KeyFetch {
             security_alert = true,
             did = self.kept.did(),
             keys = ?ids,
-            "the VTA has withdrawn the registry's keys. The registry has stopped signing and \
+            "the registry's keys are withdrawn: {why}. The registry has stopped signing and \
              receiving as its DID, and destroys the keys in memory and in the VTA offline \
              cache. It cannot erase other copies: earlier versions and backups the secret store \
              keeps, and what was given to it in PROFILE_CONFIG or a profile bundle. To use the \
@@ -347,20 +382,59 @@ impl KeyFetch {
         }
     }
 
+    /// Whether the document lists a key that the registry holds without using it.
+    /// Only a release says that it may.
+    fn waits_for_a_release(&self, followed: &Followed) -> Waits {
+        let Some(listed) = followed.listed_keys() else {
+            return Waits::No;
+        };
+        let held = self.kept.held();
+        let lists = |key: &&HeldKey| listed.lists(key.secret());
+        let (used, unused): (Vec<_>, Vec<_>) = held
+            .iter()
+            .filter(lists)
+            .partition(|key| key.state() == KeyState::Active);
+        let kind = |key: &HeldKey| key.secret().get_key_type();
+        let alone = |key: &&HeldKey| !used.iter().any(|other| kind(other) == kind(key));
+        if unused.iter().any(alone) {
+            Waits::WithoutAKey
+        } else if unused.iter().any(|key| key.state() == KeyState::Staged) {
+            Waits::Beside
+        } else {
+            Waits::No
+        }
+    }
+
     async fn take_up(&mut self, release: ContextSecretsRelease) {
-        match self.apply(&release).await {
+        let since = *self.pending_since.get_or_insert_with(Instant::now);
+        let applied = self.apply(&release).await;
+        if !matches!(applied, Err(NotTaken::Failed(_))) {
+            self.pending_since = None;
+            self.apply_again = APPLY_AGAIN_FIRST;
+        }
+        match applied {
             Ok(()) => {
-                self.apply_again = APPLY_AGAIN_FIRST;
+                // Nothing else takes it back.
+                self.health.set_keys_refused(None);
                 self.refresh = self.kept.incomplete();
             }
             Err(NotTaken::Refused(e)) => {
-                self.apply_again = APPLY_AGAIN_FIRST;
                 error!(
                     did = self.kept.did(),
                     version = release.bundle_version(),
                     "the keys the VTA released are not used, and the registry goes on with \
                      those it holds: {e}"
                 );
+            }
+            Err(NotTaken::Failed(e)) if since.elapsed() >= APPLY_FOR => {
+                error!(
+                    did = self.kept.did(),
+                    "the keys the VTA released could not be used for {APPLY_FOR:?}; it is asked \
+                     for those it has now: {e}"
+                );
+                self.pending_since = None;
+                self.apply_again = APPLY_AGAIN_FIRST;
+                self.refresh = true;
             }
             Err(NotTaken::Failed(e)) => {
                 error!(
@@ -375,48 +449,50 @@ impl KeyFetch {
     }
 
     async fn apply(&mut self, release: &ContextSecretsRelease) -> Result<(), NotTaken> {
+        if release.is_empty() {
+            self.refresh = true;
+            return Err(NotTaken::Refused(
+                "the release has no keys, and the VTA is asked again".to_string(),
+            ));
+        }
+        self.document.read_again().await.map_err(|e| {
+            NotTaken::Failed(format!(
+                "the DID document they are checked against could not be read: {e}"
+            ))
+        })?;
         let followed = self.document.current();
-        let (Some(document), Some(listed)) = (&followed.document, followed.listed_keys()) else {
+        let (Some(document), Some(listed)) = (&followed.document, followed.listed()) else {
             return Err(NotTaken::Refused(
                 "no DID document of a proven version was read".to_string(),
             ));
         };
-        if release.is_empty() {
-            return Err(NotTaken::Refused("the release has no keys".to_string()));
-        }
         let document = under(document, release.did());
         release.check_against(&document).map_err(|e| {
-            // The VTA can know of a newer one.
-            self.document.refresh();
             let version = followed.version.as_ref().map(|v| v.id.as_str());
             NotTaken::Refused(format!(
                 "they are not those of version {} of the DID document: {e}",
                 version.unwrap_or_default()
             ))
         })?;
-        let (after, left_out) = self
+        let after = self
             .kept
-            .after(release, &self.source.released_by())
+            .after(release, &self.source.released_by(), Some(&listed))
             .map_err(NotTaken::Refused)?;
-        let after = self.sort_out(after, left_out, &listed)?;
-        self.change(after, &listed).await
-    }
-
-    /// What becomes of the keys a newer release leaves out. One the document does
-    /// not list either was withdrawn and goes. One it still lists stays: the
-    /// release is incomplete, or, for a signing key, the VTA has gone over to
-    /// another. The VTA is asked again, and the key goes when the document drops
-    /// it.
-    fn sort_out(
-        &self,
-        after: KeptKeys,
-        left_out: Vec<KeptKey>,
-        listed: &dyn Listed,
-    ) -> Result<KeptKeys, NotTaken> {
-        let (stay, go): (Vec<_>, Vec<_>) = left_out
-            .into_iter()
-            .partition(|key| listed.may_list(key.held().secret()));
-        for key in &go {
+        let mut keys = after.kept.keys().iter();
+        if let Some(key) = keys.find(|key| listed.revokes(key.held().secret())) {
+            return Err(NotTaken::Refused(format!(
+                "the DID document marks {} as revoked",
+                key.held().id()
+            )));
+        }
+        if after.kept.active().is_empty() {
+            return Err(NotTaken::Refused("none of them is in use".to_string()));
+        }
+        self.keys
+            .check(&listed, &after.kept.held())
+            .map_err(NotTaken::Refused)?;
+        self.report_missing(&after.missing);
+        for key in &after.destroyed {
             warn!(
                 key = key.held().id(),
                 public = key.held().public(),
@@ -424,23 +500,22 @@ impl KeyFetch {
                  is destroyed"
             );
         }
-        if !stay.is_empty() && !self.kept.incomplete() {
-            let ids: Vec<&str> = stay.iter().map(|key| key.held().id()).collect();
+        self.change(after.kept, &listed).await
+    }
+
+    /// Once for each set of them.
+    fn report_missing(&mut self, missing: &[KeptKey]) {
+        let ids: Vec<String> = missing.iter().map(|k| k.held().id().to_string()).collect();
+        if !ids.is_empty() && ids != self.reported {
             warn!(
                 did = self.kept.did(),
                 keys = ?ids,
                 "the VTA did not release keys that the registry's DID document lists. The \
-                 registry keeps them until the document drops them, and asks the VTA again"
+                 registry keeps every key until the document drops them or the VTA releases \
+                 them, and asks the VTA again"
             );
         }
-        let after = after.keeping(stay);
-        if after.active().is_empty() {
-            return Err(NotTaken::Refused("none of them is in use".to_string()));
-        }
-        self.keys
-            .check(listed, &after.held())
-            .map_err(NotTaken::Refused)?;
-        Ok(after)
+        self.reported = ids;
     }
 
     /// Save `after`, then hold it.
@@ -483,16 +558,73 @@ impl KeyFetch {
         Ok(())
     }
 
+    /// Destroy the keys the DID document marks as revoked, whatever the VTA
+    /// releases. Its history proves that the DID's controller did it.
+    async fn drop_revoked(&mut self) {
+        let Some(listed) = self.document.current().listed() else {
+            return;
+        };
+        let after = self.kept.revoked(|key| listed.revokes(key.held().secret()));
+        if after.keys().len() == self.kept.keys().len() {
+            return;
+        }
+        if after.active().is_empty() {
+            return self
+                .withdraw("its DID document marks them as revoked")
+                .await;
+        }
+        for key in self.kept.keys() {
+            if listed.revokes(key.held().secret()) {
+                error!(
+                    security_alert = true,
+                    key = key.held().id(),
+                    public = key.held().public(),
+                    "the DID document marks this key as revoked: it is destroyed"
+                );
+            }
+        }
+        if let Err(NotTaken::Refused(e) | NotTaken::Failed(e)) = self.change(after, &listed).await {
+            error!("a revoked key is still held to decrypt; it is tried again: {e}");
+        }
+    }
+
     /// Destroy the replaced keys whose date has passed, once the document no
     /// longer lists them.
     async fn drop_expired(&mut self) {
+        if !self.kept.keys().iter().any(KeptKey::expired) {
+            return;
+        }
+        // Nothing proves the document of another method, which the registry does not
+        // follow: the VTA's date is all there is.
+        if !proves_versions(self.kept.did()) {
+            let after = self.kept.without(KeptKey::expired);
+            return self.drop_to(after, &NothingListed).await;
+        }
         let Some(listed) = self.document.current().listed_keys() else {
             return;
         };
-        let after = self
-            .kept
-            .without(|key| key.expired() && !listed.lists(key.held().secret()));
-        if let Err(NotTaken::Refused(e) | NotTaken::Failed(e)) = self.change(after, &listed).await {
+        let over = |key: &KeptKey, listed: &dyn Listed| {
+            key.expired() && !listed.lists_for_any_use(key.held().secret())
+        };
+        if !self.kept.keys().iter().any(|key| over(key, &listed)) {
+            return;
+        }
+        if let Err(e) = self.document.read_again().await {
+            warn!(
+                "a key whose time is over is still held, since the DID document could not be \
+                 read to see that it is not listed: {e}"
+            );
+            return;
+        }
+        let Some(listed) = self.document.current().listed_keys() else {
+            return;
+        };
+        let after = self.kept.without(|key| over(key, &listed));
+        self.drop_to(after, &listed).await;
+    }
+
+    async fn drop_to(&mut self, after: KeptKeys, listed: &dyn Listed) {
+        if let Err(NotTaken::Refused(e) | NotTaken::Failed(e)) = self.change(after, listed).await {
             warn!("a key whose time is over is still held: {e}");
         }
     }
@@ -503,6 +635,18 @@ impl KeyFetch {
         ends.filter_map(|until| until.duration_since(now).ok())
             .min()
             .map_or(LOOK_AT_THE_CLOCK, |until| until.min(LOOK_AT_THE_CLOCK))
+    }
+}
+
+/// For a DID whose document the registry does not follow.
+struct NothingListed;
+
+impl Listed for NothingListed {
+    fn lists(&self, _: &Secret) -> bool {
+        false
+    }
+    fn may_list(&self, _: &Secret) -> bool {
+        false
     }
 }
 
