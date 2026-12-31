@@ -544,27 +544,35 @@ async fn listening_goes_on_soon_after_a_good_connection() {
 }
 
 /// A revocation goes before what its change said earlier, also when the VTA had just
-/// given the key.
+/// given the key, and when the next one has its id.
 #[tokio::test(start_paused = true)]
 async fn a_change_can_end_in_a_revocation_of_its_own_key() {
     for (kind, ..) in KINDS {
-        let all = one_of_each();
-        let new = make(kind, "new", 2);
-        let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
-        let (registry, fetch) = Registry::new(&all, true, answer);
-        let stop = registry.hearing(fetch).await;
-        registry.is_told(deliver(&new)).await;
-        assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
-        registry.answers();
-        *vta.lock().unwrap() = Err(FetchError::Failed("down".to_string()));
-        registry
-            .is_told(json!({ "phase": "revoke", "revoke": [new.id] }))
-            .await;
-        assert_eq!(registry.state_of(&new), None, "{kind}");
-        *vta.lock().unwrap() = Ok(release(4, &all, &[]));
-        sleep(HOUR).await;
-        assert_eq!(registry.answers(), ["revoked"], "{kind}");
-        stop.cancel();
+        for next in [None, Some(make(kind, "new", 3))] {
+            let all = one_of_each();
+            let new = make(kind, "new", 2);
+            let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
+            let (registry, fetch) = Registry::new(&all, true, answer);
+            let stop = registry.hearing(fetch).await;
+            registry.is_told(deliver(&new)).await;
+            assert_eq!(registry.state_of(&new), Some(Staged), "{kind}");
+            registry.answers();
+            *vta.lock().unwrap() = Err(FetchError::Failed("down".to_string()));
+            let mut revoke = json!({ "phase": "revoke", "revoke": [new.id] });
+            if let Some(next) = &next {
+                revoke["add"] = json!([next.id]);
+            }
+            registry.is_told(revoke).await;
+            assert_eq!(registry.state_of(&new), None, "{kind}");
+
+            let ahead: Vec<_> = next.iter().map(|key| (key.clone(), None)).collect();
+            *vta.lock().unwrap() = Ok(release(4, &all, &ahead));
+            sleep(HOUR).await;
+            assert_eq!(registry.answers(), ["revoked"], "{kind}");
+            let held = next.map(|key| registry.state_of(&key));
+            assert!(held.is_none_or(|state| state == Some(Staged)), "{kind}");
+            stop.cancel();
+        }
     }
 }
 
