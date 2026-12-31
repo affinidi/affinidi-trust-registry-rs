@@ -4,13 +4,15 @@
 //! It is a withdrawal of the registry's keys when they are the ones meant: when
 //! that VTA and context gave them, or the context's DID is the registry's. A
 //! context that never had to do with them says nothing of them: the registry is
-//! configured with the wrong one.
+//! perhaps configured with the wrong one. It does not know that at once, or cannot
+//! find out, so it stops using the keys before it asks, and keeps them.
 
 use affinidi_did_common::scid::same_reference;
-use tracing::{error, warn};
+use tracing::error;
 
 use super::KeySource;
 use crate::configs::vta::KeptKeys;
+use crate::health::KeysRefused;
 
 /// What such an answer means for the registry's keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +39,16 @@ impl Withdrawal {
         }
     }
 
-    /// Whether the keys may not be used any more; logs why they still are when not.
+    /// What `/health` says of it.
+    pub(crate) fn refused(&self) -> KeysRefused {
+        match self {
+            Self::OfTheseKeys => KeysRefused::Withdrawn,
+            Self::OfAnother(_) => KeysRefused::OfAnotherContext,
+            Self::Unknown(_) => KeysRefused::Undecided,
+        }
+    }
+
+    /// Whether the keys are withdrawn; logs what the registry waits for when not.
     pub(crate) fn is_of_these_keys(&self, kept: &KeptKeys) -> bool {
         match self {
             Self::OfTheseKeys => return true,
@@ -46,15 +57,17 @@ impl Withdrawal {
                 did = kept.did(),
                 context_did = other.as_deref().unwrap_or("none"),
                 "the VTA says that the context the registry asks has no DID whose keys may be \
-                 used. That context did not give the registry its keys, and is not the one of \
-                 its DID, so it says nothing of them and the registry keeps them. Correct \
-                 TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL"
+                 used. That context is not known to have given the registry its keys, and is not \
+                 the one of its DID. The registry holds its keys and does not use them, until the \
+                 VTA releases them. Correct TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL, or record \
+                 the DID on the context"
             ),
-            Self::Unknown(e) => warn!(
+            Self::Unknown(e) => error!(
+                security_alert = true,
                 did = kept.did(),
                 "the VTA says that the context the registry asks has no DID whose keys may be \
                  used. Whether that context is the one of the registry's DID is not known yet \
-                 ({e}); the registry keeps its keys and asks again"
+                 ({e}). The registry holds its keys and does not use them, and asks again"
             ),
         }
         false

@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime};
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use trust_tasks_proof::affinidi::Verifier;
-use trust_tasks_proof::affinidi::{AffinidiDidKeyResolver, SignOptions, sign_trust_task};
+use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 use trust_tasks_rs::erase_verifier;
 use vta_sdk::keys::KeyType as VtaKeyType;
 
@@ -26,7 +26,7 @@ pub(crate) fn vta_did() -> String {
 }
 
 pub(crate) fn verifier() -> Arc<dyn DynProofVerifier> {
-    erase_verifier(Verifier::with_resolver(AffinidiDidKeyResolver))
+    erase_verifier(Verifier::for_did_key())
 }
 
 pub(crate) fn now() -> u64 {

@@ -1267,8 +1267,8 @@ To go on with the same DID, give it new keys at the VTA. The registry keeps aski
 most an hour apart, and comes back by itself once the DID document lists them; a
 restart asks at once. The VTA gives the same answer when the DID was only taken off its
 context. Put it back, and the registry takes the same keys again when the VTA releases
-them and the DID document lists them. When the registry has seen that the context still
-had the DID, between two such answers, the old keys stay out for good. A DID other than a `did:webvh` or `did:scid` needs the restart.
+them and the DID document lists them. When the registry has seen the DID on the context
+both before such an answer and after it, the old keys stay out for good. A DID other than a `did:webvh` or `did:scid` needs the restart.
 
 A key that the DID document marks as `revoked` is destroyed as soon as the registry
 follows that version, and is never used again, whatever the VTA releases and under
@@ -1278,9 +1278,18 @@ Until a release says that this one is in use, the registry stops as above if no 
 key is.
 
 Only a context that gave the registry its keys, or that has its DID, can withdraw
-them. When another says so, `TR_VTA_CONTEXT_ID` or the credential is wrong: the
-registry keeps its keys, logs a `security_alert`, and `/health` is `degraded`. No
-answer, an unsigned one, any other refusal, and an empty or incomplete release never
+them. When the VTA says so of a context that is not on record as having given them, as
+after an upgrade from a release before 0.32, the registry stops in the same way at
+once, but holds its keys without using them, and asks which DID that context has:
+
+- the registry's: the keys are withdrawn, and destroyed;
+- another one, or none: `TR_VTA_CONTEXT_ID` or the credential is wrong, or the DID is no
+  longer on its context. The keys stay held, also over a restart, and are used again
+  once the VTA releases them;
+- no answer: they stay held, and the registry asks again.
+
+`/health` is `degraded` and says which it is, and the log has a `security_alert`. No
+answer to the request for the keys, an unsigned one, any other refusal, and an empty or incomplete release never
 take the keys away.
 
 A restart is still needed, after the change, when

@@ -32,7 +32,7 @@ impl Registry {
     }
 
     fn sign_with_held(&self) {
-        let document = self.document.current().document.unwrap();
+        let document = self.document.current().document.clone().unwrap();
         let document: Document = serde_json::from_value((*document).clone()).unwrap();
         self.signer
             .hold(&self.keys.active(), Some(&document))

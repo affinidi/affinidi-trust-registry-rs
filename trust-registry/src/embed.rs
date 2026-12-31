@@ -718,7 +718,13 @@ impl TrustRegistryBuilder {
             && let Some(signer) = &signer
         {
             signer.withdraw();
-            health.set_keys_refused(Some(crate::health::KeysRefused::Withdrawn));
+            use crate::health::KeysRefused;
+            let keys = self.config.didcomm_config.vta_keys.as_ref();
+            let halted = keys.is_some_and(|keys| keys.now().is_halted());
+            health.set_keys_refused(Some(match halted {
+                true => KeysRefused::Undecided,
+                false => KeysRefused::Withdrawn,
+            }));
         }
         // Before the verifier, which holds callers to the document's posture.
         let follower = signer
@@ -903,7 +909,7 @@ fn held_keys(config: &crate::configs::DidcommConfig) -> HeldKeys {
             warn!("the profile has private keys besides those the VTA gave; they are not used");
         }
         let keys = keys.now();
-        if keys.is_withdrawn() {
+        if keys.is_stopped() {
             return HeldKeys::after_withdrawal(keys.held());
         }
         return HeldKeys::with_states(keys.held());

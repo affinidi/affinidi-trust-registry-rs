@@ -424,21 +424,22 @@ impl HeldKeys {
 
     /// Hold no key any more: see [`give_up`](Self::give_up).
     pub async fn withdraw(&self) {
-        self.give_up(|_| true).await;
+        self.give_up(Vec::new()).await;
     }
 
-    /// Hold the keys `gone` names no more, whatever the document lists: their owner has
-    /// said, provably, that they may not be used. [`change`](Self::change) is for
-    /// everything else, and refuses to leave the identity without a key it needs.
+    /// Hold only `after`, whatever the document lists: the owner of the keys has said,
+    /// provably, that those which go, or are no longer in use, may not be used.
+    /// [`change`](Self::change) is for everything else, and refuses to leave the
+    /// identity without a key it needs.
     ///
     /// When none is left in use, the registry closes the mediator connections it opened
     /// itself, until one is.
     ///
     /// Returns whether every open connection has let go of them.
-    pub async fn give_up(&self, gone: impl Fn(&HeldKey) -> bool) -> bool {
+    pub async fn give_up(&self, after: Vec<HeldKey>) -> bool {
         let mut resolver = self.resolver.clone().lock_owned().await;
         let before = self.current();
-        let after: Arc<[HeldKey]> = before.iter().filter(|key| !gone(key)).cloned().collect();
+        let after: Arc<[HeldKey]> = after.into();
         let left = after.clone();
         self.current.send_modify(|current| {
             current.change += 1;

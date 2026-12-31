@@ -343,7 +343,7 @@ impl VtaSecretCache {
         }
         let (cfg, dir) = self.slot();
         secret_store::write_profile(&cfg, &dir, &keys.to_json()?).await?;
-        if keys.is_withdrawn()
+        if keys.is_stopped()
             && let Err(e) = secret_store::read_profile(&self.store, &self.data_dir).await
         {
             error!(
@@ -356,12 +356,12 @@ impl VtaSecretCache {
         // The keys are kept all the same, and the next time tries it again.
         if let Err(e) = self.empty_older_place(keys).await {
             error!(
-                security_alert = keys.is_withdrawn(),
+                security_alert = keys.is_stopped(),
                 "an older VTA cache in the profile bundle's slot could not be emptied, so keys \
                  that are no longer in use can still be there: {e}"
             );
             // Not only until the next time: those are the withdrawn keys.
-            if keys.is_withdrawn() {
+            if keys.is_stopped() {
                 return Err(format!("the older cache could not be locked away: {e}"));
             }
         }
@@ -415,13 +415,40 @@ fn no_new_keys(why: &FetchError) -> String {
         FetchError::Withdrawn => "the VTA says that the registry's keys are withdrawn: its \
              context has no DID whose keys may be used"
             .to_string(),
-        FetchError::Refused(e) => format!(
+        FetchError::Refused(e) | FetchError::Denied(e) => format!(
             "the VTA refused the registry's credential or its access to the context; check \
              TR_VTA_CREDENTIAL and the registry's rights at the VTA ({e})"
         ),
         FetchError::Failed(e) => {
             format!("the VTA was not reached, or gave no keys that can be used ({e})")
         }
+    }
+}
+
+/// The VTA refuses the keys at the start, with its proof: destroy the `kept` ones
+/// when they are withdrawn, and hold them without using them when that is not known.
+async fn refused_at_start(kept: &mut KeptKeys, vta: &VtaConfig, cache: &VtaSecretCache) {
+    let by = vta.released_by();
+    if Withdrawal::of(kept, vta).await.is_of_these_keys(kept) {
+        let ids: Vec<&str> = kept.keys().iter().map(|key| key.held().id()).collect();
+        error!(
+            security_alert = true,
+            did = kept.did(),
+            keys = ?ids,
+            "the VTA has withdrawn the registry's keys. They are destroyed, except in an older \
+             cache that does not say who gave them"
+        );
+        *kept = kept.withdraw();
+    } else {
+        *kept = kept.halted();
+    }
+    *kept = kept.clone().refused_by(&by);
+    if let Err(e) = cache.save(kept).await {
+        error!(
+            security_alert = true,
+            "that the VTA refuses the registry's keys could not be written to the VTA offline \
+             cache: {e}"
+        );
     }
 }
 
@@ -586,41 +613,36 @@ pub async fn startup_profile(
         }
         Err(e) => {
             let mut before = before;
-            if let Some(kept) = before.as_mut().filter(|kept| !kept.keys().is_empty())
-                && e == FetchError::Withdrawn
-                && Withdrawal::of(kept, vta).await.is_of_these_keys(kept)
-            {
-                let ids: Vec<&str> = kept.keys().iter().map(|key| key.held().id()).collect();
-                error!(
-                    security_alert = true,
-                    did = kept.did(),
-                    keys = ?ids,
-                    "the VTA has withdrawn the registry's keys. They are destroyed, except in \
-                     an older cache that does not say who gave them"
-                );
-                *kept = kept.withdraw();
-                if let Err(e) = cache.save(kept).await {
-                    error!(
-                        security_alert = true,
-                        "the withdrawn keys could not be taken out of the VTA offline cache: {e}"
-                    );
+            if let Some(kept) = &mut before {
+                match e {
+                    FetchError::Withdrawn if !kept.keys().is_empty() => {
+                        refused_at_start(kept, vta, &cache).await;
+                    }
+                    FetchError::Withdrawn | FetchError::Denied(_) if !kept.sealed_by(&by) => {
+                        *kept = kept.clone().refused_by(&by);
+                        if let Err(e) = cache.save(kept).await {
+                            warn!("that the VTA refused the keys could not be saved: {e}");
+                        }
+                    }
+                    _ => {}
                 }
             }
             let e = no_new_keys(&e);
-            let usable = |kept: &KeptKeys| !kept.active().is_empty() || kept.is_withdrawn();
+            let usable = |kept: &KeptKeys| !kept.active().is_empty() || kept.is_stopped();
             let Some(before) = before.filter(usable) else {
                 return Err(format!(
                     "VTA startup failed (transports allowed by TR_VTA_TRANSPORTS: {}): {e}",
                     vta.transports
                 ));
             };
-            if before.is_withdrawn() {
+            if before.is_stopped() {
                 error!(
                     security_alert = true,
                     did = before.did(),
-                    "{e}: the registry's keys were withdrawn or revoked, so it starts without \
-                     keys and does not act as its DID until the VTA releases keys that the DID \
-                     document lists; the registry asks for them"
+                    held = before.keys().len(),
+                    "{e}: the registry's keys were withdrawn or revoked, or the VTA refuses \
+                     them, so it starts with none in use and does not act as its DID until the \
+                     VTA releases keys that the DID document lists; the registry asks for them"
                 );
             } else {
                 warn!(
@@ -949,7 +971,7 @@ mod tests {
         assert_eq!(profile.did, bundle.did);
         assert!(profile.secrets.is_empty() && keys.secrets().is_empty());
         let now = keys.now();
-        assert!(now.is_withdrawn());
+        assert!(now.is_stopped());
 
         let given = release::Given::Bundle(bundle.clone());
         let again = starting_with(given, Some(&now), &vta.released_by(), None);
@@ -965,7 +987,7 @@ mod tests {
         let given = bundle_of(vec![entry("key-1", "ed25519", exported(&new))]);
         let given = release::Given::Bundle(given);
         let back = starting_with(given, Some(&now), &vta.released_by(), None).expect("new keys");
-        assert!(!back.is_withdrawn());
+        assert!(!back.is_stopped());
     }
 
     /// A document that lists every key, or revokes every one.
