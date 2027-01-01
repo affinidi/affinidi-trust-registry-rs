@@ -720,10 +720,11 @@ impl TrustRegistryBuilder {
             signer.withdraw();
             use crate::health::KeysRefused;
             let keys = self.config.didcomm_config.vta_keys.as_ref();
-            let halted = keys.is_some_and(|keys| keys.now().is_halted());
-            health.set_keys_refused(Some(match halted {
-                true => KeysRefused::Undecided,
-                false => KeysRefused::Withdrawn,
+            let keys = keys.map(|keys| keys.now());
+            health.set_keys_refused(Some(match keys {
+                Some(keys) if keys.is_awaited() => KeysRefused::NotGivenYet,
+                Some(keys) if keys.is_halted() => KeysRefused::Undecided,
+                _ => KeysRefused::Withdrawn,
             }));
         }
         // Before the verifier, which holds callers to the document's posture.
