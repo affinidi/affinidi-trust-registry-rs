@@ -199,6 +199,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   the registry held an older copy of the writer's DID document it answered
   `proofInvalid`, which a writer takes as final. It now resolves the DID once more
   before it refuses, at most once every 30 seconds for a DID.
+- **The registry listens for key changes again soon after an outage of its VTA** (`vta`
+  feature). When the VTA's DID did not resolve, as when the registry started first, it took
+  the VTA for one without a mediator: it did not listen for an hour and did not say so. It
+  now logs a warning and tries again after 30 seconds, then at growing intervals. A VTA
+  whose DID document names no mediator is still asked once an hour.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`

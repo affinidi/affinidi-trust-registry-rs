@@ -575,6 +575,30 @@ async fn listening_goes_on_soon_after_a_good_connection() {
     }
 }
 
+/// A connection that fails is tried again within the minute; a VTA that cannot be
+/// listened to is asked once an hour.
+#[tokio::test(start_paused = true)]
+async fn only_a_failure_to_listen_is_tried_again_soon() {
+    for (not_served, soon, in_five_hours) in [(false, 2, 7..=12), (true, 1, 5..=6)] {
+        let (registry, fetch) = Registry::new(&one_of_each(), true, || {
+            Err(FetchError::Failed("down".to_string()))
+        });
+        *registry.vta.ends_after.lock().unwrap() = Some(Duration::ZERO);
+        registry.vta.not_served.store(not_served, Ordering::SeqCst);
+        let stop = registry.hearing(fetch).await;
+        sleep(Duration::from_secs(60)).await;
+        let listened = || registry.vta.listened.load(Ordering::SeqCst);
+        assert_eq!(listened(), soon, "{not_served}");
+        sleep(HOUR * 5 - Duration::from_secs(120)).await;
+        assert!(
+            in_five_hours.contains(&listened()),
+            "{not_served}: {}",
+            listened()
+        );
+        stop.cancel();
+    }
+}
+
 /// A revocation goes before what its change said earlier, also when the VTA had just
 /// given the key, and when the next one has its id.
 #[tokio::test(start_paused = true)]
