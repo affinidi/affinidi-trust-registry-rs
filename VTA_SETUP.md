@@ -219,6 +219,13 @@ pnm acl create --did <admin DID> --role admin --contexts <ctx> \
   messages do not reach it. `--acknowledge-holder-break` says that you accept this.
 - **Step 3** waits 24 hours between publishing the new key and using it. The registry
   needs nothing from you in that time.
+- Set `TR_VTA_TRANSPORTS=tsp,didcomm` in the same go as step 1. To a credential with
+  `context-secrets-release` alone the VTA gives keys only over TSP or DIDComm. Over REST
+  it refuses them and logs a `security_alert`, which happens when the registry falls back
+  to REST because the VTA's mediator does not answer in time. The registry goes on with
+  the keys it has and asks again. Do not add `key-export`, as that refusal suggests.
+- If you take the DID from the context, a running registry stops using its keys when it
+  next asks the VTA, which can take up to an hour. Restart it to stop it at once.
 - To go back to 0.32, give the credential the wider right again first
   (`--capabilities-all`). Without it, 0.32 starts only on the keys in its cache.
 
