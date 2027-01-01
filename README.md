@@ -1260,8 +1260,11 @@ again, up to an hour apart. A restart goes on where the registry was.
 
 The VTA may leave a replaced signing key out of its release from `switch` on, while the
 DID document still lists it. The registry then destroys it and confirms `switched`. It
-expects one new key for each old one, of any algorithm: when more signing keys are missing
-than the notice names new ones, the release is incomplete, and every key stays.
+expects one new key for each old one, of any algorithm, over the whole change: when a
+release would take away more signing keys than the notice names new ones, counting those
+that an earlier release of the same change took away, it is incomplete, and no further key
+goes. While the VTA still releases the old key and the registry signs any reply with it, the
+registry does not confirm `switched`.
 
 The new key may be of another algorithm. When the registry cannot sign as its DID document,
 or `TR_MIN_CRYPTO_POSTURE`, asks without a key of the old one, it keeps the old key, logs an

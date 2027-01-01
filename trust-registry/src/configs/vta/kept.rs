@@ -632,7 +632,8 @@ impl KeptKeys {
     ///
     /// The VTA makes one new key for each it replaces, perhaps of another algorithm. A
     /// `switch` does not name the old ones, so when more signing keys are lacking than are
-    /// new, it is not known which of them were replaced, and none counts as that.
+    /// new, it is not known which of them were replaced, and none counts as that. Those that
+    /// an earlier release of the same change took away are counted too.
     fn replaced_among(
         &self,
         lacking: &[KeptKey],
@@ -662,7 +663,11 @@ impl KeptKeys {
         };
         let new = new.into_iter().filter(signing).filter(|new| !is_held(new));
         let (new, old) = (new.count(), lacking.iter().filter(signing).count());
-        if new == 0 || change.phase() == Phase::Switch && old > new {
+        let gone = change.signing_keys_gone(|public| {
+            let mut there = self.keys.iter().chain(released);
+            there.any(|key| key.held.public() == public)
+        });
+        if new == 0 || change.phase() == Phase::Switch && gone + old > new {
             return Vec::new();
         }
         let replaced = lacking.iter().filter(|old| change.may_replace(&old.held));

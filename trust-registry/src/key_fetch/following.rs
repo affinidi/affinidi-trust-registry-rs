@@ -481,8 +481,9 @@ impl KeyFetch {
 
     /// Whether the registry signs with `key`, or is reached at it and sends with it.
     ///
-    /// Of several signing keys of one type it signs with the first the document lists. That
-    /// can be one the change leaves alone, and is enough once those it replaces are gone.
+    /// Not while it signs any reply with a key that the change may replace. Of several signing
+    /// keys of one type it signs with the first the document lists. That can be one the change
+    /// leaves alone, and is enough once those it replaces are gone.
     fn uses(
         &self,
         change: &Change,
@@ -493,7 +494,9 @@ impl KeyFetch {
         let used = match key.decrypts() {
             true => listed.lists(key.secret()),
             false => {
-                self.signer.signs_with(key.public())
+                let signs = |key: &HeldKey| self.signer.signs_with(key.public());
+                let mut old = held.iter().filter(|old| change.may_replace(old));
+                signs(key) && !old.any(signs)
                     || self.signer.can_sign()
                         && listed.lists(key.secret())
                         && change.old_signing_keys_are_gone(held)

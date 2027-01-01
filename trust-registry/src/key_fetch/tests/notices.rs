@@ -126,10 +126,12 @@ async fn a_change_is_followed_and_answered_step_by_step() {
 
         let hold = in_an_hour();
         registry.publishes(2, &both);
-        *vta.lock().unwrap() = Ok(match decrypts {
-            true => release(4, &now, &[(old.clone(), Some(hold))]),
-            false => release(4, &both, &[]),
-        });
+        // From here on, no release carries the old key if it signs.
+        let retiring: &[_] = match decrypts {
+            true => &[(old.clone(), Some(hold))],
+            false => &[],
+        };
+        *vta.lock().unwrap() = Ok(release(4, &now, retiring));
         registry.is_told(switch(&new)).await;
         assert_eq!(registry.state_of(&new), Some(Active), "{kind}");
         assert_eq!(registry.answers(), ["switched"], "{kind}");
@@ -399,23 +401,119 @@ async fn as_many_signing_keys_may_be_missing_as_are_new() {
     }
 }
 
-/// The registry signs with the first key its document lists. While the VTA still gives all
-/// of them, that can be the one to be replaced, so the registry has not switched yet.
+/// The count holds for the whole change, not for each release, and over a restart: with one
+/// key replaced, a later release that lacks another is incomplete. The next change may
+/// replace that one.
+#[tokio::test(start_paused = true)]
+async fn a_later_release_does_not_replace_one_more_signing_key() {
+    for kind in ["signing", "pq-signing"] {
+        for restart in [false, true] {
+            let case = format!("{kind} {restart}");
+            let (a, b) = (make(kind, kind, 1), make(kind, "second", 3));
+            let new = [make(kind, "new", 2)];
+            let all: Vec<Secret> = one_of_each().into_iter().chain([b.clone()]).collect();
+            let without_a = with_instead(&all, &new, &[&a]);
+            let (vta, mut registry, mut stop) = switched_over(&all, &new, &without_a, None).await;
+            assert_eq!(registry.answers(), ["switched"], "{case}");
+            assert_eq!(registry.state_of(&a), None, "{case}");
+            if restart {
+                stop.cancel();
+                let (again, fetch) = restarted(&registry);
+                registry = again;
+                registry.sign_with_held();
+                stop = registry.hearing(fetch).await;
+            }
+
+            let without_both = with_instead(&all, &new, &[&a, &b]);
+            *vta.lock().unwrap() = Ok(release(5, &without_both, &[]));
+            sleep(HOUR * 24).await;
+            assert!(registry.state_of(&b).is_some(), "{case}");
+            *vta.lock().unwrap() = Ok(release(6, &without_a, &[]));
+            sleep(HOUR * 24).await;
+            assert_eq!(registry.state_of(&b), Some(Active), "{case}");
+            registry.answers();
+
+            let next = [make(kind, "next", 4)];
+            registry.publishes(3, &with_instead(&without_a, &next, &[]));
+            let now = with_instead(&without_a, &next, &[&b]);
+            *vta.lock().unwrap() = Ok(release(7, &now, &[]));
+            let switch = json!({ "changeId": OTHER, "phase": "switch", "switch": [next[0].id] });
+            registry.is_told(switch).await;
+            sleep(HOUR * 2).await;
+            assert_eq!(registry.answers(), ["switched"], "{case}");
+            assert_eq!(registry.state_of(&b), None, "{case}");
+            assert_eq!(registry.state_of(&new[0]), Some(Active), "{case}");
+            stop.cancel();
+        }
+    }
+}
+
+/// While the VTA still gives all of them, the key to be replaced can go on signing: as the
+/// first the document lists, or for the requests of its algorithm. The registry has not
+/// switched then, also when it signs some replies with the new key.
 #[tokio::test(start_paused = true)]
 async fn nothing_has_switched_while_the_old_key_may_still_sign() {
-    let b = make("signing", "second", 3);
-    let all: Vec<Secret> = one_of_each().into_iter().chain([b]).collect();
-    let new = [make("signing", "new", 2)];
-    let (old, every) = (make("signing", "signing", 1), with_instead(&all, &new, &[]));
-    let (vta, registry, stop) = switched_over(&all, &new, &every, None).await;
-    assert_eq!(registry.answers(), [""; 0]);
-    assert!(registry.signer.signs_with(&public(&old)));
+    for posture in [None, Some("hybrid")] {
+        for from in ["signing", "pq-signing"] {
+            for to in ["signing", "pq-signing"] {
+                let case = format!("{from} to {to}, {posture:?}");
+                // One more of each, so that the registry can do without the old one.
+                let more = [make("signing", "ed", 3), make("pq-signing", "ml", 4)];
+                let all: Vec<Secret> = one_of_each().into_iter().chain(more).collect();
+                let new = [make(to, "new", 2)];
+                let (old, every) = (make(from, from, 1), with_instead(&all, &new, &[]));
+                let (vta, registry, stop) = switched_over(&all, &new, &every, posture).await;
+                assert!(registry.signer.signs_with(&public(&old)), "{case}");
+                assert_eq!(registry.answers(), [""; 0], "{case}");
 
-    *vta.lock().unwrap() = Ok(release(5, &with_instead(&all, &new, &[&old]), &[]));
-    sleep(HOUR * 2).await;
-    assert_eq!(registry.answers(), ["switched"]);
-    assert!(!registry.signer.signs_with(&public(&old)));
-    stop.cancel();
+                let released = with_instead(&all, &new, &[&old]);
+                *vta.lock().unwrap() = Ok(release(5, &released, &[]));
+                sleep(HOUR * 2).await;
+                assert_eq!(registry.answers(), ["switched"], "{case}");
+                assert!(!registry.signer.signs_with(&public(&old)), "{case}");
+                stop.cancel();
+            }
+        }
+    }
+}
+
+/// The same with one key only, and a new one of another algorithm: it signs some replies,
+/// and the old key the others.
+#[tokio::test(start_paused = true)]
+async fn nothing_has_switched_while_both_algorithms_sign() {
+    let decrypts = |key: &Secret| HeldKey::new(key.clone(), Active).decrypts();
+    let agreement: Vec<Secret> = one_of_each().into_iter().filter(decrypts).collect();
+    for (from, to) in [("signing", "pq-signing"), ("pq-signing", "signing")] {
+        let (old, new) = (make(from, "old", 1), [make(to, "new", 2)]);
+        let all = with_instead(&agreement, std::slice::from_ref(&old), &[]);
+        let every = with_instead(&all, &new, &[]);
+        let (_vta, registry, stop) = switched_over(&all, &new, &every, None).await;
+        sleep(HOUR).await;
+        assert!(registry.signer.signs_with(&public(&old)), "{from}");
+        assert!(registry.signer.signs_with(&public(&new[0])), "{from}");
+        assert_eq!(registry.answers(), [""; 0], "{from}");
+        stop.cancel();
+    }
+}
+
+/// It has switched once the new key signs and no old one does, though one is still held: of
+/// one type, the key the document lists first signs.
+#[tokio::test(start_paused = true)]
+async fn it_has_switched_once_only_the_new_key_signs() {
+    let decrypts = |key: &Secret| HeldKey::new(key.clone(), Active).decrypts();
+    let agreement: Vec<Secret> = one_of_each().into_iter().filter(decrypts).collect();
+    for kind in ["signing", "pq-signing"] {
+        let (old, new) = (make(kind, "old", 1), [make(kind, "new", 2)]);
+        let all = with_instead(&agreement, std::slice::from_ref(&old), &[]);
+        let every = with_instead(&all, &new, &[]);
+        let (_vta, registry, stop) = switched_over(&all, &new, &every, None).await;
+        assert_eq!(registry.answers(), [""; 0], "{kind}");
+        registry.publishes(3, &with_instead(&new, &all, &[]));
+        sleep(HOUR).await;
+        assert!(!registry.signer.signs_with(&public(&old)), "{kind}");
+        assert_eq!(registry.answers(), ["switched"], "{kind}");
+        stop.cancel();
+    }
 }
 
 /// The new key can be of another algorithm than the one it replaces.
@@ -538,7 +636,7 @@ async fn a_retired_signing_key_stays_gone_in_the_next_change() {
     let stop = registry.hearing(fetch).await;
     registry.is_told(deliver(&new)).await;
     registry.publishes(2, &both);
-    *vta.lock().unwrap() = Ok(release(4, &both, &[]));
+    *vta.lock().unwrap() = Ok(release(4, &now, &[]));
     registry.is_told(switch(&new)).await;
     registry.publishes(3, &now);
     let hold = in_an_hour();

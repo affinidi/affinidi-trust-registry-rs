@@ -431,13 +431,19 @@ impl Change {
         says_so && !old.decrypts() && !self.is_a_raise()
     }
 
-    /// Whether as many of the signing keys in use when the VTA first said to switch are gone
-    /// from `held` as new ones came. Then no replaced one is left that could sign.
+    /// How many of the signing keys in use when the VTA first said to switch are gone since,
+    /// by whichever release: those that are not `held`.
+    pub(crate) fn signing_keys_gone(&self, held: impl Fn(&str) -> bool) -> usize {
+        let noted = self.in_use.iter().flatten();
+        noted.filter(|public| !held(public)).count()
+    }
+
+    /// Whether as many of them are gone from `held` as new ones came. Then no replaced one is
+    /// left that could sign.
     pub(crate) fn old_signing_keys_are_gone(&self, held: &[HeldKey]) -> bool {
         let is_held = |public: &str| held.iter().any(|key| key.public() == public);
-        let gone = self.in_use.iter().flatten().filter(|key| !is_held(key));
         let new = held.iter().filter(|key| self.adds(key) && !key.decrypts());
-        gone.count() >= new.count()
+        self.signing_keys_gone(is_held) >= new.count()
     }
 
     /// The answer that names the release `bundle_digest`, with a proof of every key
