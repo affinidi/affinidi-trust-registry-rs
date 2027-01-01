@@ -23,6 +23,9 @@ use crate::key_change::{self, Change, Expected, Ignored, Notice, Phase, same_id}
 /// How long to wait before the change is looked at again, and the longest.
 const FOLLOW_AGAIN_FIRST: Duration = Duration::from_secs(30);
 const FOLLOW_AGAIN_MAX: Duration = Duration::from_secs(60 * 60);
+/// The longest wait after a failure to listen: once the VTA is back, its notice of a
+/// revoked key must not wait long.
+const LISTEN_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
 /// How many notices are remembered, so that one sent again does nothing.
 const REMEMBERED: usize = 256;
 /// How many wait to be read.
@@ -106,7 +109,7 @@ async fn listen(
                      in {wait:?}: {e}"
                 );
                 let this = wait;
-                wait = (wait * 2).min(FOLLOW_AGAIN_MAX);
+                wait = (wait * 2).min(LISTEN_AGAIN_MAX);
                 this
             }
         };

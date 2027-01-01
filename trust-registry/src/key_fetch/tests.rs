@@ -140,6 +140,8 @@ struct Vta {
     /// How often it was listened to, and after what time each connection ends.
     listened: AtomicUsize,
     ends_after: Mutex<Option<Duration>>,
+    /// It has no mediator, or takes no answers.
+    not_served: AtomicBool,
     /// The answers it got, and what it says to the next.
     answers: Mutex<Vec<Value>>,
     says: Mutex<Result<Answered, String>>,
@@ -162,6 +164,9 @@ impl KeySource for Vta {
     async fn listen(&self, heard: mpsc::Sender<Value>) -> Result<Listened, String> {
         *self.heard.lock().unwrap() = Some(heard.clone());
         self.listened.fetch_add(1, Ordering::SeqCst);
+        if self.not_served.load(Ordering::SeqCst) {
+            return Ok(Listened::NotServed);
+        }
         let ends_after = *self.ends_after.lock().unwrap();
         if let Some(ends_after) = ends_after {
             sleep(ends_after).await;
@@ -276,6 +281,7 @@ impl Registry {
                 heard: Mutex::default(),
                 listened: AtomicUsize::new(0),
                 ends_after: Mutex::default(),
+                not_served: AtomicBool::default(),
                 answers: Mutex::default(),
                 says: Mutex::new(Ok(Answered::Recorded)),
             }),

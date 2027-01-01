@@ -1284,7 +1284,9 @@ confirms them at the VTA (`pnm did-mgmt key-changes advance`):
 
 Run one registry process for each DID: a mediator gives a message to one connection only,
 and each process would confirm for itself alone. Without notices, as over REST only,
-the registry finds new keys as described above.
+the registry finds new keys as described above. While the VTA cannot be reached, or its DID
+does not resolve, the log says that the registry does not hear of key changes; it tries
+again after 30 seconds, then at growing intervals of up to five minutes.
 
 **When the VTA withdraws the keys.** The VTA can say, in a signed answer, that the
 context has no DID whose keys may be used: all its keys were revoked, say. That is a

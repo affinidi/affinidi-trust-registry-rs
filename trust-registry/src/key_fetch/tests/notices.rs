@@ -780,18 +780,41 @@ async fn no_answer_without_reading_the_document_again() {
 }
 
 /// A mediator that closes good connections now and then does not make the registry
-/// listen less.
+/// wait longer before it listens again.
 #[tokio::test(start_paused = true)]
 async fn listening_goes_on_soon_after_a_good_connection() {
-    for (ends_after, often) in [(600, true), (1, false)] {
+    let (registry, fetch) = Registry::new(&one_of_each(), true, || {
+        Err(FetchError::Failed("down".to_string()))
+    });
+    *registry.vta.ends_after.lock().unwrap() = Some(Duration::from_secs(600));
+    let stop = registry.hearing(fetch).await;
+    sleep(HOUR * 5).await;
+    // 600 seconds and a pause of 30; with the longest pause it would be 20.
+    let listened = registry.vta.listened.load(Ordering::SeqCst);
+    assert!(listened > 25, "{listened}");
+    stop.cancel();
+}
+
+/// A connection that fails is tried again within the minute, and every five minutes
+/// however long the outage was; a VTA that cannot be listened to is asked once an hour.
+#[tokio::test(start_paused = true)]
+async fn only_a_failure_to_listen_is_tried_again_soon() {
+    for (not_served, soon, in_an_hour) in [(false, 2, 12), (true, 1, 1)] {
         let (registry, fetch) = Registry::new(&one_of_each(), true, || {
             Err(FetchError::Failed("down".to_string()))
         });
-        *registry.vta.ends_after.lock().unwrap() = Some(Duration::from_secs(ends_after));
+        *registry.vta.ends_after.lock().unwrap() = Some(Duration::ZERO);
+        registry.vta.not_served.store(not_served, Ordering::SeqCst);
         let stop = registry.hearing(fetch).await;
-        sleep(HOUR * 5).await;
-        let listened = registry.vta.listened.load(Ordering::SeqCst);
-        assert_eq!(listened > 20, often, "{ends_after}: {listened}");
+        sleep(Duration::from_secs(60)).await;
+        let listened = || registry.vta.listened.load(Ordering::SeqCst);
+        assert_eq!(listened(), soon, "{not_served}");
+        for _ in 0..5 {
+            sleep(HOUR).await;
+            let before = listened();
+            sleep(HOUR).await;
+            assert_eq!(listened() - before, in_an_hour, "{not_served}");
+        }
         stop.cancel();
     }
 }
