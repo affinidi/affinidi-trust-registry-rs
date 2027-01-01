@@ -606,6 +606,26 @@ impl ReplySigner {
         Ok(changed)
     }
 
+    /// Whether replies could be signed with the keys of `secrets` as `document`, or the
+    /// operator's minimum, asks. Changes nothing.
+    ///
+    /// # Errors
+    /// Why not.
+    #[cfg(feature = "vta")]
+    pub(crate) fn could_sign_with(
+        &self,
+        secrets: &[Secret],
+        document: &serde_json::Value,
+    ) -> Result<(), String> {
+        let document: Document =
+            serde_json::from_value(document.clone()).map_err(|e| e.to_string())?;
+        let posture = crypto_posture(&document).effective.max(self.minimum);
+        match choose(&document, &signing_keys(&self.did, secrets), posture) {
+            Choice::Nothing(why) => Err(why),
+            _ => Ok(()),
+        }
+    }
+
     fn state(&self) -> Arc<State> {
         self.state
             .read()
@@ -659,7 +679,8 @@ impl ReplySigner {
         self.withdrawn.load(Ordering::SeqCst)
     }
 
-    /// Whether some reply is signed with the key `public`, a multikey.
+    /// Whether some reply is signed with the key `public`, a multikey. Not every key held is
+    /// used: of the ML-DSA keys of one suite, the first answers.
     #[cfg(feature = "vta")]
     pub(crate) fn signs_with(&self, public: &str) -> bool {
         let is = |key: &SigningKey| {
@@ -671,7 +692,11 @@ impl ReplySigner {
                 Choice::One {
                     default,
                     post_quantum,
-                } => is(default) || post_quantum.iter().any(is),
+                } => {
+                    let of_suite = |suite| post_quantum.iter().find(|key| key.suite == suite);
+                    let mut first = post_quantum.iter().filter_map(|key| of_suite(key.suite));
+                    is(default) || first.any(is)
+                }
                 Choice::All(keys) => keys.iter().any(is),
                 Choice::Nothing(_) => false,
             }
@@ -1390,6 +1415,24 @@ mod tests {
             );
             assert_eq!(signs_with(&signer, None), ["a"], "{posture:?}");
             assert_eq!(signs_with(&signer, Some("mldsa65-jcs-2024")), ["b"]);
+        }
+    }
+
+    /// A key that is held and listed, and never chosen, does not count as one that signs.
+    #[cfg(feature = "vta")]
+    #[test]
+    fn only_a_key_that_is_chosen_signs() {
+        let keys = [
+            ed25519(DID, "a", 1),
+            ed25519(DID, "b", 2),
+            ml_dsa_65(DID, "c", 3),
+            ml_dsa_65(DID, "d", 4),
+        ];
+        let all: Vec<&Secret> = keys.iter().collect();
+        for posture in [None, Some("hybrid")] {
+            let signer = signer_for(&all, &document(DID, &all, posture));
+            let signs = |key: &Secret| signer.signs_with(&key.get_public_multikey().unwrap());
+            assert_eq!(keys.each_ref().map(signs), [true, false, true, false]);
         }
     }
 

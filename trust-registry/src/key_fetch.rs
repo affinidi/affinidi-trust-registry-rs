@@ -62,10 +62,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vta_sdk::client::ContextSecretsRelease;
 
-use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy};
+use crate::configs::vta::{After, KeptKey, KeptKeys, ReleasedBy};
 use crate::health::{KeysRefused, RegistryHealth};
 use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
 use crate::own_did::{Followed, OwnDocument, proves_versions};
+use crate::trust_tasks::own_document::ListedKeys;
 use crate::trust_tasks::reply::ReplySigner;
 
 pub(crate) use following::{Answered, Listened};
@@ -645,6 +646,12 @@ impl KeyFetch {
         if after.kept.active().is_empty() {
             return Err(NotTaken::Refused("none of them is in use".to_string()));
         }
+        self.can_do_without(&after, document)
+            .map_err(NotTaken::Refused)?;
+        let listed = WithoutReplaced {
+            listed,
+            replaced: &after.replaced,
+        };
         self.keys
             .check(&listed, &after.kept.held())
             .map_err(NotTaken::Refused)?;
@@ -653,11 +660,32 @@ impl KeyFetch {
             warn!(
                 key = key.held().id(),
                 public = key.held().public(),
-                "the VTA no longer releases this key, and the DID document does not list it: it \
-                 is destroyed"
+                "the VTA no longer releases this key, and has replaced it or the DID document \
+                 does not list it: it is destroyed"
             );
         }
         self.change(after.kept, &listed).await
+    }
+
+    /// Whether the registry can sign as its `document` asks without the keys the VTA has
+    /// replaced by some of another algorithm.
+    fn can_do_without(&self, after: &After, document: &Value) -> Result<(), String> {
+        let gone = after.last_of_their_type();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = gone.iter().map(|key| key.held().id()).collect();
+        let can = self.signer.could_sign_with(&after.kept.active(), document);
+        can.map_err(|e| {
+            format!(
+                "the VTA has replaced {ids:?} by a key of another algorithm, and the registry \
+                 cannot sign without it as its DID document or TR_MIN_CRYPTO_POSTURE asks. It \
+                 keeps the old key and does not tell the VTA that it has switched. Nothing is \
+                 lost while the change stays open. To end it, confirm it at the VTA (`pnm \
+                 did-mgmt key-changes advance`), and then add a key of the old algorithm to the \
+                 DID; replies can go out unsigned in between: {e}"
+            )
+        })
     }
 
     /// Once for each set of them.
@@ -778,6 +806,40 @@ impl KeyFetch {
         ends.filter_map(|until| until.duration_since(now).ok())
             .min()
             .map_or(LOOK_AT_THE_CLOCK, |until| until.min(LOOK_AT_THE_CLOCK))
+    }
+}
+
+/// What the document lists, less the signing keys the VTA has replaced: these may go
+/// before the document drops them.
+struct WithoutReplaced<'a> {
+    listed: ListedKeys,
+    replaced: &'a [KeptKey],
+}
+
+impl WithoutReplaced<'_> {
+    fn is_replaced(&self, key: &Secret) -> bool {
+        self.replaced.iter().any(|old| {
+            let old = old.held();
+            old.id() == key.id
+                && key
+                    .get_public_multikey()
+                    .is_ok_and(|key| key == old.public())
+        })
+    }
+}
+
+impl Listed for WithoutReplaced<'_> {
+    fn lists(&self, key: &Secret) -> bool {
+        !self.is_replaced(key) && self.listed.lists(key)
+    }
+    fn may_list(&self, key: &Secret) -> bool {
+        !self.is_replaced(key) && self.listed.may_list(key)
+    }
+    fn lists_for_any_use(&self, key: &Secret) -> bool {
+        !self.is_replaced(key) && self.listed.lists_for_any_use(key)
+    }
+    fn revokes(&self, key: &Secret) -> bool {
+        self.listed.revokes(key)
     }
 }
 

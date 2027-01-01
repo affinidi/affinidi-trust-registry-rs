@@ -6,6 +6,7 @@
 //! release and the keys that only decrypt. An older registry reads the first
 //! part and is not given a key it would sign with too early or too late.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
@@ -16,7 +17,7 @@ use vta_sdk::did_key::secret_from_entry;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 
 use crate::held_keys::{HeldKey, KeyState, Listed};
-use crate::key_change::Change;
+use crate::key_change::{Change, Phase, same_id};
 
 /// A key and its state at the VTA.
 #[derive(Clone, Debug)]
@@ -498,16 +499,6 @@ impl KeptKeys {
         self.keys.iter().map(|key| key.held.clone()).collect()
     }
 
-    /// The same, each in the state the VTA gave it. One that only decrypts, since a release
-    /// lacked it, is still active there as far as the registry was told.
-    pub(crate) fn as_released(&self) -> Vec<HeldKey> {
-        let released = |key: &KeptKey| match key.is_active() {
-            true => HeldKey::new(key.held.secret().clone(), KeyState::Active),
-            false => key.held.clone(),
-        };
-        self.keys.iter().map(released).collect()
-    }
-
     /// Whether nothing would change with `other`.
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.version == other.version
@@ -577,13 +568,14 @@ impl KeptKeys {
             .keys
             .iter()
             .filter(|key| !released.iter().any(|new| new.same_key(key)));
-        let missing: Vec<KeptKey> = lacking
+        let mut missing: Vec<KeptKey> = lacking
             .clone()
             .filter(|key| key.is_active() || withdraws(key))
             .filter(|key| document.is_none_or(|d| d.lists_for_any_use(key.held.secret())))
-            .filter(|key| !self.is_replaced(key, &released, document))
             .cloned()
             .collect();
+        let replaced = self.replaced_among(&missing, &released, document);
+        missing.retain(|key| !replaced.iter().any(|old| old.same_key(key)));
         if !missing.is_empty() {
             return Ok(before_it.beside(released, missing, by, document));
         }
@@ -612,26 +604,74 @@ impl KeptKeys {
             kept,
             released: taken,
             missing,
+            replaced,
             destroyed,
         })
     }
 
-    /// Whether the VTA's notice says that a key of the release takes the place of the
-    /// signing key `old`, which the document may go on listing for a while.
-    fn is_replaced(
+    /// The signing keys the VTA gave as active, by public key, less the new ones of
+    /// `change`.
+    pub(crate) fn signing_beside(&self, change: &Change) -> BTreeSet<String> {
+        // The new key can have the id of the one it replaces.
+        let is_old = |key: &KeptKey| {
+            !change.adds(&key.held)
+                || self.keys.iter().any(|other| {
+                    other.held.id() == key.held.id()
+                        && other.held.public() != key.held.public()
+                        && (other.held.state() == KeyState::Staged || key.replaced)
+                })
+        };
+        let signing = self.keys.iter().filter(|key| !key.held.decrypts());
+        let old = signing.filter(|key| key.is_active() && is_old(key));
+        old.map(|key| key.held.public().to_string()).collect()
+    }
+
+    /// Those of the keys `lacking` in a release that the VTA has replaced, by its notice
+    /// (`vta/contexts/secrets/2.0`, "A replaced signing key"). The document may go on
+    /// listing them for a while.
+    ///
+    /// The VTA makes one new key for each it replaces, perhaps of another algorithm. A
+    /// `switch` does not name the old ones, so when more signing keys are lacking than are
+    /// new, it is not known which of them were replaced, and none counts as that. Those that
+    /// an earlier release of the same change took away are counted too.
+    fn replaced_among(
         &self,
-        old: &KeptKey,
+        lacking: &[KeptKey],
         released: &[KeptKey],
         document: Option<&dyn Listed>,
-    ) -> bool {
+    ) -> Vec<KeptKey> {
         let (Some(change), Some(document)) = (&self.change, document) else {
-            return false;
+            return Vec::new();
         };
-        released.iter().any(|new| {
-            new.is_active()
-                && document.lists(new.held.secret())
-                && change.replaces(&old.held, &new.held)
-        })
+        let given = |id: &String| {
+            released.iter().find(|new| {
+                same_id(new.held.id(), id) && new.is_active() && document.lists(new.held.secret())
+            })
+        };
+        let Some(new) = change
+            .new_ids()
+            .iter()
+            .map(given)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Vec::new();
+        };
+        let signing = |key: &&KeptKey| !key.held.decrypts();
+        let is_held = |new: &&KeptKey| {
+            let mut lacking = lacking.iter();
+            lacking.any(|old| old.held.public() == new.held.public())
+        };
+        let new = new.into_iter().filter(signing).filter(|new| !is_held(new));
+        let (new, old) = (new.count(), lacking.iter().filter(signing).count());
+        let gone = change.signing_keys_gone(|public| {
+            let mut there = self.keys.iter().chain(released);
+            there.any(|key| key.held.public() == public)
+        });
+        if new == 0 || change.phase() == Phase::Switch && gone + old > new {
+            return Vec::new();
+        }
+        let replaced = lacking.iter().filter(|old| change.may_replace(&old.held));
+        replaced.cloned().collect()
     }
 
     /// A retiring key is held until the latest date it was given: by this release, one
@@ -705,6 +745,7 @@ impl KeptKeys {
             kept,
             released: taken,
             missing,
+            replaced: Vec::new(),
             destroyed: Vec::new(),
         }
     }
@@ -721,6 +762,19 @@ impl KeptKeys {
     }
 }
 
+impl After {
+    /// The replaced keys that leave no key of their algorithm in use.
+    pub(crate) fn last_of_their_type(&self) -> Vec<&KeptKey> {
+        let kind = |key: &KeptKey| key.held.secret().get_key_type();
+        let keys = &self.kept.keys;
+        let stays = |old: &KeptKey| {
+            keys.iter()
+                .any(|key| key.in_use() && kind(key) == kind(old))
+        };
+        self.replaced.iter().filter(|old| !stays(old)).collect()
+    }
+}
+
 /// What a release makes of the keys held: see [`KeptKeys::after`].
 pub(crate) struct After {
     pub(crate) kept: KeptKeys,
@@ -728,6 +782,8 @@ pub(crate) struct After {
     pub(crate) released: Vec<KeptKey>,
     /// Those the release lacks though they are in use.
     pub(crate) missing: Vec<KeptKey>,
+    /// Those it lacks because the VTA has replaced them, though the document lists them.
+    pub(crate) replaced: Vec<KeptKey>,
     /// Those that go.
     pub(crate) destroyed: Vec<KeptKey>,
 }

@@ -121,9 +121,9 @@ pub(crate) struct Change {
     #[serde(default)]
     old: Vec<String>,
     /// The public keys of the signing keys in use when the VTA first said to switch,
-    /// without the new ones: the notice does not name those it replaces.
-    #[serde(default)]
-    replaces: BTreeSet<String>,
+    /// without the new ones; `None` until then.
+    #[serde(default, rename = "replaces", skip_serializing_if = "Option::is_none")]
+    in_use: Option<BTreeSet<String>>,
     /// Until when the retired ones decrypt (Unix seconds).
     #[serde(default)]
     hold_until: Option<u64>,
@@ -261,10 +261,9 @@ pub(crate) async fn read(
             Phase::Deliver | Phase::Switch => Vec::new(),
         },
         // Those of the first notice: by the next the registry has gone over.
-        replaces: same
+        in_use: same
             .filter(|change| change.phase == Phase::Switch && notice.phase == Phase::Switch)
-            .map(|change| change.replaces.clone())
-            .unwrap_or_default(),
+            .map(|change| change.in_use.clone().unwrap_or_default()),
         hold_until: hold_until.flatten(),
         carried: notice.carried,
         challenges: notice.challenges,
@@ -404,51 +403,47 @@ impl Change {
         self.settled = true;
     }
 
-    /// Note the signing keys among `held` that a `switch` replaces: those the VTA gave as
-    /// active, and not the new ones. Once only. The notice does not name them, so none of a type is
-    /// noted when more are in use than there are new ones held.
-    pub(crate) fn note_replaced(&mut self, held: &[HeldKey]) {
-        use crate::held_keys::KeyState::{Active, Staged};
-        if self.phase != Phase::Switch || !self.replaces.is_empty() {
-            return;
+    /// Note the public keys of the signing keys `in_use` that this is not about, when the
+    /// VTA first says to switch. Its notice names only the new ones, so those it replaces
+    /// are among these. Once only: a key given later is no old one. A raise replaces none.
+    pub(crate) fn note_in_use(&mut self, in_use: impl FnOnce(&Self) -> BTreeSet<String>) {
+        if self.phase == Phase::Switch && self.in_use.is_none() {
+            self.in_use = Some(match self.is_a_raise() {
+                true => BTreeSet::new(),
+                false => in_use(self),
+            });
         }
-        // The new key can have the id of the one it replaces.
-        let is_new = |key: &HeldKey| {
-            let mut held = held.iter();
-            self.adds(key) && !held.any(|new| new.id() == key.id() && new.state() == Staged)
-        };
-        let stays = |key: &HeldKey| names(self.carried.as_deref().unwrap_or_default(), key);
-        let kind = |key: &HeldKey| key.secret().get_key_type();
-        let goes = |key: &&HeldKey| {
-            key.state() == Active && !key.decrypts() && !is_new(key) && !stays(key)
-        };
-        let replaced: Vec<&HeldKey> = held.iter().filter(goes).collect();
-        let new = |key: &&HeldKey| self.adds(key) && (key.state() == Staged || is_new(key));
-        let clear = |old: &&&HeldKey| {
-            let old_ones = replaced.iter().filter(|key| kind(key) == kind(old));
-            let new_ones = held.iter().filter(new).filter(|key| kind(key) == kind(old));
-            old_ones.count() <= new_ones.count()
-        };
-        let replaces = replaced.iter().filter(clear);
-        self.replaces = replaces.map(|key| key.public().to_string()).collect();
     }
 
-    /// Whether the VTA has said that `new`, which it released as active and the
-    /// document lists, takes the place of the signing key `old`. Then `old` is not
-    /// missing in a release that lacks it.
+    /// Whether the signing key `old` can be one that the new keys take the place of. A
+    /// `switch` does not say which it is.
     ///
     /// A finished `retire` says nothing about a later key.
-    pub(crate) fn replaces(&self, old: &HeldKey, new: &HeldKey) -> bool {
+    pub(crate) fn may_replace(&self, old: &HeldKey) -> bool {
         let says_so = match self.phase {
-            Phase::Switch => self.replaces.contains(old.public()),
+            Phase::Switch => {
+                let in_use = self.in_use.as_ref();
+                in_use.is_some_and(|keys| keys.contains(old.public()))
+            }
             Phase::Retire => !self.settled && self.takes_away(old),
             Phase::Deliver | Phase::Revoke => false,
         };
-        says_so
-            && !old.decrypts()
-            && self.adds(new)
-            && new.public() != old.public()
-            && new.secret().get_key_type() == old.secret().get_key_type()
+        says_so && !old.decrypts() && !self.is_a_raise()
+    }
+
+    /// How many of the signing keys in use when the VTA first said to switch are gone since,
+    /// by whichever release: those that are not `held`.
+    pub(crate) fn signing_keys_gone(&self, held: impl Fn(&str) -> bool) -> usize {
+        let noted = self.in_use.iter().flatten();
+        noted.filter(|public| !held(public)).count()
+    }
+
+    /// Whether as many of them are gone from `held` as new ones came. Then no replaced one is
+    /// left that could sign.
+    pub(crate) fn old_signing_keys_are_gone(&self, held: &[HeldKey]) -> bool {
+        let is_held = |public: &str| held.iter().any(|key| key.public() == public);
+        let new = held.iter().filter(|key| self.adds(key) && !key.decrypts());
+        self.signing_keys_gone(is_held) >= new.count()
     }
 
     /// The answer that names the release `bundle_digest`, with a proof of every key
