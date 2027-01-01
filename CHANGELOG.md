@@ -204,11 +204,14 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   without using them, and `/health` and the log name the setting to correct. Set
   `TR_DID`, which `trust-registry setup` now writes, so that this holds without a cache
   too. **To change the registry's DID on purpose, set `TR_DID` to the new one**; giving
-  the context another DID at the VTA is no longer enough. **An update needs no step**:
-  without `TR_DID` a registry with a cache goes on as before. Only one that has already
-  taken over another service's DID needs `TR_DID` to get back. With `TR_DID` set and the
-  keys of another DID in the cache, it does not use those, says so, and gets its own
-  back as soon as the VTA answers. For hosts of the library,
+  the context another DID at the VTA is no longer enough. **Before an update, check one
+  thing: is the DID of the context in `TR_VTA_CONTEXT_ID` the DID the registry has now?**
+  If it is, no step is needed: without `TR_DID` a registry with a cache goes on as before.
+  If it is not, and the registry's credential can read that context, the registry starts
+  and does not use its keys until you correct `TR_VTA_CONTEXT_ID` or set `TR_DID`. One
+  that has already taken over another service's DID needs `TR_DID` to get back. With
+  `TR_DID` set and the keys of another DID in the cache, it does not use those, says so,
+  and gets its own back as soon as the VTA answers. For hosts of the library,
   `VtaConfig` has the new field `did`.
 - **A writer that signs with a key it has just published is accepted.** While
   the registry held an older copy of the writer's DID document it answered

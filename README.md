@@ -1410,10 +1410,15 @@ happens when the cache has another DID's keys for any other reason: they are not
 and the registry gets its own back as soon as the VTA answers. With a DID that is not a
 `did:webvh` or `did:scid`, restart it then.
 
-An update from 0.32 needs no step: without `TR_DID` the registry goes on as the DID its
-cache has. Only a registry that a wrong `TR_VTA_CONTEXT_ID` has already given another
-service's keys, before the update, needs `TR_DID` as well as the right context: its cache
-has the other DID.
+Before an update from 0.32, check one thing: is the DID of the context in
+`TR_VTA_CONTEXT_ID` the DID the registry has now? `pnm contexts get <context>` shows the
+first, and the registry serves the second at `/.well-known/did.json` (`id`). If they are
+the same, no step is needed: without `TR_DID` the registry goes on as the DID its cache
+has. If they differ, and its credential can read that context, the updated registry
+starts without using its keys, as described above: correct `TR_VTA_CONTEXT_ID`, or set
+`TR_DID` if the registry is to have the context's DID. A registry that a wrong
+`TR_VTA_CONTEXT_ID` has already given another service's keys, before the update, needs
+`TR_DID` as well as the right context: its cache has the other DID.
 
 ### Secret-store backends (`secrets-*`)
 
