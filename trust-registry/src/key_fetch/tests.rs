@@ -140,6 +140,8 @@ struct Vta {
     /// How often it was listened to, and after what time each connection ends.
     listened: AtomicUsize,
     ends_after: Mutex<Option<Duration>>,
+    /// It has no mediator, or takes no answers.
+    not_served: AtomicBool,
     /// The answers it got, and what it says to the next.
     answers: Mutex<Vec<Value>>,
     says: Mutex<Result<Answered, String>>,
@@ -162,6 +164,9 @@ impl KeySource for Vta {
     async fn listen(&self, heard: mpsc::Sender<Value>) -> Result<Listened, String> {
         *self.heard.lock().unwrap() = Some(heard.clone());
         self.listened.fetch_add(1, Ordering::SeqCst);
+        if self.not_served.load(Ordering::SeqCst) {
+            return Ok(Listened::NotServed);
+        }
         let ends_after = *self.ends_after.lock().unwrap();
         if let Some(ends_after) = ends_after {
             sleep(ends_after).await;
@@ -247,6 +252,8 @@ struct Registry {
     vta: Arc<Vta>,
     health: Arc<RegistryHealth>,
     signer: ReplySigner,
+    /// The posture its document declares.
+    declares: Arc<Mutex<Option<&'static str>>>,
 }
 
 /// A version and its keys; `None`: it cannot be read.
@@ -274,11 +281,13 @@ impl Registry {
                 heard: Mutex::default(),
                 listened: AtomicUsize::new(0),
                 ends_after: Mutex::default(),
+                not_served: AtomicBool::default(),
                 answers: Mutex::default(),
                 says: Mutex::new(Ok(Answered::Recorded)),
             }),
             health: Arc::new(RegistryHealth::new(true)),
             signer: ReplySigner::from_profile(DID, active).unwrap(),
+            declares: Arc::default(),
         };
         registry.lists(1, active);
         let reader = registry.clone();
@@ -341,8 +350,16 @@ impl Registry {
             let public = public(key);
             !held.iter().any(|(held, _)| *held == public)
         });
+        let mut document = document_revoking(keys, revoked);
+        if let Some(posture) = *self.declares.lock().unwrap() {
+            document["cryptoPosture"] = json!(posture);
+            document["keyRoles"] = json!({
+                "operational": document["authentication"],
+                "messaging": document["keyAgreement"],
+            });
+        }
         self.document.follow(Followed {
-            document: Some(Arc::new(document_revoking(keys, revoked))),
+            document: Some(Arc::new(document)),
             version: Some(DocumentVersion {
                 number: version,
                 id: format!("{version}-Qm"),

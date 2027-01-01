@@ -1260,6 +1260,22 @@ else is logged as a `security_alert` and ignored. It confirms a step only when t
 saved and the signer and every mediator connection use them; until then it tries
 again, up to an hour apart. A restart goes on where the registry was.
 
+The VTA may leave a replaced signing key out of its release from `switch` on, while the
+DID document still lists it. The registry then destroys it and confirms `switched`. It
+expects one new key for each old one, of any algorithm, over the whole change: when a
+release would take away more signing keys than the notice names new ones, counting those
+that an earlier release of the same change took away, it is incomplete, and no further key
+goes. While the VTA still releases the old key and the registry signs any reply with it, the
+registry does not confirm `switched`.
+
+The new key may be of another algorithm. When the registry cannot sign as its DID document,
+or `TR_MIN_CRYPTO_POSTURE`, asks without a key of the old one, it keeps the old key, logs an
+error that names it, and does not confirm `switched`. Nothing is lost while the change stays
+open. To end it, an administrator confirms it at the VTA to its end, and only then adds a key
+of the old algorithm to the DID: the VTA takes no other change to these keys before. Replies
+can go out unsigned in between. So before you rotate to another algorithm, check that the
+registry can sign without the old one.
+
 Some steps this release cannot confirm. The log then says why, and an administrator
 confirms them at the VTA (`pnm did-mgmt key-changes advance`):
 
@@ -1287,7 +1303,9 @@ sender can then see a timeout although its request was carried out. Both command
 
 Run one registry process for each DID: a mediator gives a message to one connection only,
 and each process would confirm for itself alone. Without notices, as over REST only,
-the registry finds new keys as described above.
+the registry finds new keys as described above. While the VTA cannot be reached, or its DID
+does not resolve, the log says that the registry does not hear of key changes; it tries
+again after 30 seconds, then at growing intervals of up to five minutes.
 
 **When the VTA withdraws the keys.** The VTA can say, in a signed answer, that the
 context has no DID whose keys may be used: all its keys were revoked, say. That is a

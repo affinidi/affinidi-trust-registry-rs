@@ -62,7 +62,13 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   at once. A new ML-KEM-1024 key is used but cannot be proved yet, nor can the switch to
   an X25519 key that the DID document does not list first: an administrator confirms
   these at the VTA. It also confirms `switched` when it had the release without the old
-  signing key before it heard of the switch, as after a restart at that moment. See
+  signing key before it heard of the switch, as after a restart at that moment. When it
+  cannot listen, or the VTA's DID does not resolve, it logs a warning and tries again after
+  30 seconds, then at growing intervals of up to five minutes. About every 15 minutes the
+  log can say that the registry does not hear of key changes, with
+  `authentication token expired`: the mediator closed the connection, and the registry
+  listens again after 30 seconds. That is harmless. If the log does not say soon after that
+  the registry listens, check the VTA and the mediator. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
@@ -217,6 +223,23 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   the registry held an older copy of the writer's DID document it answered
   `proofInvalid`, which a writer takes as final. It now resolves the DID once more
   before it refuses, at most once every 30 seconds for a DID.
+- **A change of a signing key no longer stops when the registry has several, or when the
+  new one is of another algorithm** (`vta` feature). With two signing keys of one type in
+  use and one of them replaced, or with an Ed25519 key replaced by an ML-DSA-65 key, the
+  registry took the VTA's release for incomplete, kept every key and never confirmed
+  `switched`. It now counts the signing keys that are missing against the new ones the
+  VTA's notice names, whatever their type and over the whole change. When more are missing,
+  no further key goes. It does not confirm `switched` while it still signs any reply with a
+  key that the change may replace. When it cannot sign as its DID document asks without a
+  key of the old algorithm, it keeps the old key and says so in the log. A registry that
+  was already stopped at such a `switch` does not go on by itself after the update: have an
+  administrator confirm the step at the VTA (`pnm did-mgmt key-changes advance`).
+  pnm's `key-changes rotate` replaces all keys of a role; it cannot choose one. See
+  [Identity from a VTA](README.md#identity-from-a-vta-vta) for how to do that by hand.
+  Keep an Ed25519 and an X25519 key, whatever keys you add. Without either, the registry
+  can neither send nor open TSP messages. Without the Ed25519 key it also cannot sign its
+  requests to the mediator; a mediator refuses them by default, and a private registry then
+  does not serve DIDComm after its next start.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`

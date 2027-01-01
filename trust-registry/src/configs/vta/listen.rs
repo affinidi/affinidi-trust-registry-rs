@@ -15,8 +15,8 @@ use tracing::{debug, info};
 use vta_sdk::client::VtaClient;
 use vta_sdk::didcomm_session::ConnectOptions;
 use vta_sdk::error::VtaError;
-use vta_sdk::protocol::matching::Protocol;
-use vta_sdk::session::{VtaEndpoint, resolve_vta_endpoint};
+use vta_sdk::protocol::matching::{Protocol, ServiceCapabilities};
+use vta_sdk::resolver::shared_did_resolver_from_env;
 use vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
 
 use super::VtaConfig;
@@ -130,18 +130,7 @@ impl VtaConfig {
     /// A connection over a mediator that keeps what waits there: other connections
     /// have it deleted. `None` when the VTA has no mediator the registry may use.
     async fn connect_to_listen(&self) -> Result<Option<VtaClient>, String> {
-        let endpoint = resolve_vta_endpoint(&self.credential.vta_did).await;
-        let endpoint = endpoint.map_err(|e| format!("the VTA's DID does not resolve: {e}"))?;
-        let (tsp, didcomm) = match endpoint {
-            VtaEndpoint::Tsp {
-                mediator_did,
-                didcomm_mediator_did,
-                ..
-            } => (Some(mediator_did), didcomm_mediator_did),
-            VtaEndpoint::DIDComm { mediator_did, .. } => (None, Some(mediator_did)),
-            // REST brings no notices.
-            _ => (None, None),
-        };
+        let (tsp, didcomm) = mediators_of(&self.credential.vta_did).await?;
         let allowed = |mediator: Option<String>, protocol| {
             mediator.filter(|_| self.transports.contains(protocol))
         };
@@ -186,6 +175,20 @@ impl VtaConfig {
     }
 }
 
+/// The mediators the VTA's DID document names for TSP and DIDComm. A DID that does not
+/// resolve is an error, not a VTA without one: that would be asked again much later.
+/// `vta_sdk::session::resolve_vta_endpoint` does not tell the two apart.
+async fn mediators_of(vta_did: &str) -> Result<(Option<String>, Option<String>), String> {
+    let resolver = shared_did_resolver_from_env().await;
+    let resolver = resolver.map_err(|e| format!("no DID resolver: {e}"))?;
+    let resolved = resolver.resolve(vta_did).await;
+    let resolved = resolved.map_err(|e| format!("the VTA's DID does not resolve: {e}"))?;
+    let document = serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())?;
+    let named = ServiceCapabilities::from_did_document(&document);
+    let mediator = |named: Option<String>| named.filter(|m| m.starts_with("did:"));
+    Ok((mediator(named.tsp), mediator(named.didcomm)))
+}
+
 /// Pass on the notices that come over `client`, if the VTA takes answers to them.
 async fn hear(client: &VtaClient, heard: &mpsc::Sender<Value>) -> Result<Listened, String> {
     let served = client.supported_trust_tasks(&["vta/contexts/secrets/*"]);
@@ -223,4 +226,39 @@ fn notice_in(message: &str) -> Option<Value> {
     }
     let body = message.get_mut("body")?.take();
     is_notice(&body).then_some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use vta_sdk::credentials::CredentialBundle;
+
+    use super::*;
+
+    async fn listen_to(vta_did: &str) -> Result<Listened, String> {
+        let vta = VtaConfig {
+            credential: CredentialBundle::new("did:key:holder", "not used", vta_did),
+            context_id: "ctx-1".to_string(),
+            did: None,
+            url_override: None,
+            transports: "tsp,didcomm,rest".parse().expect("transports"),
+            alias: "test".to_string(),
+        };
+        let (heard, _notices) = mpsc::channel(1);
+        vta.listen_until(CancellationToken::new(), heard).await
+    }
+
+    /// A failure is tried again soon, a VTA without a mediator only after an hour.
+    #[tokio::test]
+    async fn a_did_that_does_not_resolve_is_a_failure() {
+        // No name under `.invalid` exists (RFC 2606).
+        let failed = listen_to("did:web:vta.invalid").await;
+        let why = failed.expect_err("not a VTA without a mediator");
+        assert!(why.contains("the VTA's DID does not resolve"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_document_that_names_no_mediator_is_not_a_failure() {
+        let vta = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        assert_eq!(listen_to(vta).await, Ok(Listened::NotServed));
+    }
 }

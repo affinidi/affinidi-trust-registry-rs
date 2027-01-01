@@ -19,11 +19,13 @@ use tracing::debug;
 
 use super::*;
 use crate::key_change::{self, Change, Expected, Ignored, Notice, Phase, same_id};
-use crate::trust_tasks::own_document::ListedKeys;
 
 /// How long to wait before the change is looked at again, and the longest.
 const FOLLOW_AGAIN_FIRST: Duration = Duration::from_secs(30);
 const FOLLOW_AGAIN_MAX: Duration = Duration::from_secs(60 * 60);
+/// The longest wait after a failure to listen: once the VTA is back, its notice of a
+/// revoked key must not wait long.
+const LISTEN_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
 /// How many notices are remembered, so that one sent again does nothing.
 const REMEMBERED: usize = 256;
 /// How many wait to be read.
@@ -107,7 +109,7 @@ async fn listen(
                      in {wait:?}: {e}"
                 );
                 let this = wait;
-                wait = (wait * 2).min(FOLLOW_AGAIN_MAX);
+                wait = (wait * 2).min(LISTEN_AGAIN_MAX);
                 this
             }
         };
@@ -237,7 +239,7 @@ impl KeyFetch {
                 "the VTA changes the registry's keys; they are fetched"
             );
         }
-        change.note_replaced(&self.kept.as_released());
+        change.note_in_use(|change| self.kept.signing_beside(change));
         let after = self.kept.following(change);
         if self.unsaved.is_some() {
             // Written together with what is gone.
@@ -460,7 +462,7 @@ impl KeyFetch {
                 )));
             }
             if change.phase() == Phase::Switch {
-                self.uses(key, &held, &listed)?;
+                self.uses(change, key, &held, &listed)?;
             }
         }
         for key in held.iter().filter(|key| change.takes_away(key)) {
@@ -481,10 +483,27 @@ impl KeyFetch {
     }
 
     /// Whether the registry signs with `key`, or is reached at it and sends with it.
-    fn uses(&self, key: &HeldKey, held: &[HeldKey], listed: &ListedKeys) -> Result<(), Undone> {
+    ///
+    /// Not while it signs any reply with a key that the change may replace. Of several signing
+    /// keys of one type it signs with the first the document lists. That can be one the change
+    /// leaves alone, and is enough once those it replaces are gone.
+    fn uses(
+        &self,
+        change: &Change,
+        key: &HeldKey,
+        held: &[HeldKey],
+        listed: &ListedKeys,
+    ) -> Result<(), Undone> {
         let used = match key.decrypts() {
             true => listed.lists(key.secret()),
-            false => self.signer.signs_with(key.public()),
+            false => {
+                let signs = |key: &HeldKey| self.signer.signs_with(key.public());
+                let mut old = held.iter().filter(|old| change.may_replace(old));
+                signs(key) && !old.any(signs)
+                    || self.signer.can_sign()
+                        && listed.lists(key.secret())
+                        && change.old_signing_keys_are_gone(held)
+            }
         };
         if !used {
             return Err(Undone::Yet(format!("{} is not in use", key.id())));

@@ -66,7 +66,7 @@ mod listen;
 mod release;
 mod rotation;
 
-pub(crate) use kept::{KeptKey, KeptKeys, ReleasedBy};
+pub(crate) use kept::{After, KeptKey, KeptKeys, ReleasedBy};
 pub use release::VtaKeys;
 pub use rotation::{RotateError, rotate_did};
 
@@ -569,6 +569,14 @@ async fn document_at_start(
 
 /// What a release makes of the kept keys, at the start.
 fn at_the_start(after: kept::After) -> Result<KeptKeys, String> {
+    // Whether it can sign without them is only known once it runs.
+    if let [old, ..] = after.last_of_their_type()[..] {
+        return Err(format!(
+            "it replaces {} by a key of another algorithm, which is taken up only while the \
+             registry runs",
+            old.held().id()
+        ));
+    }
     let ids = |keys: &[KeptKey]| -> Vec<String> {
         keys.iter().map(|k| k.held().id().to_string()).collect()
     };
