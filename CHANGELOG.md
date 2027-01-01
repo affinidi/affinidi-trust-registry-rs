@@ -16,6 +16,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ---
 
+## 0.32.1 (2027-01-01)
+
+- chore(deps): move to affinidi-messaging-sdk 0.51.1 and affinidi-did-common 0.5.1 (#377)
+
 ## 0.32.0 (2026-11-25)
 
 
