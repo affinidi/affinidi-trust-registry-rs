@@ -1273,14 +1273,17 @@ several signing keys with pnm, do it by hand:
 
 1. Add the new key with `pnm did-mgmt role-keys add`.
 2. Wait until the registry holds it. It takes the key by itself within about five minutes
-   and logs `the registry's private keys changed` with the key's id. It goes on signing with
-   the key that its DID document lists first, which can be the old one.
+   and logs `the registry's private keys changed`, with the new key's id under `now`. It
+   goes on signing with the key that its DID document lists first, which can be the old one.
 3. End the old key with `pnm did-mgmt role-keys retire`, and restart the registry at once.
+   pnm asks which key the service uses: if the document lists the old key first, it is still
+   that one (`--acknowledge-holder-break=not-switched` in a script).
 
-If the registry signed with the old key, callers get no usable reply until the restart, or
-for up to five minutes without one: the document no longer lists that key. A request can
-then have been carried out although its sender sees a timeout. Both commands need
-`--acknowledge-holder-break`, since the VTA cannot see which key the registry uses.
+If the registry signed with the old key, its replies do not verify until the restart, or for
+up to five minutes without one: the document no longer lists that key. Over a mediator the
+sender can then see a timeout although its request was carried out. Both commands need
+`--acknowledge-holder-break`: at `add` the registry does not have the new key yet, and at
+`retire` the VTA cannot see which key it uses.
 
 Run one registry process for each DID: a mediator gives a message to one connection only,
 and each process would confirm for itself alone. Without notices, as over REST only,
