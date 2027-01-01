@@ -217,15 +217,22 @@ pnm acl create --did <admin DID> --role admin --contexts <ctx> \
   trial. Left running, it takes the new keys by itself, but only when it next reads its DID
   document: almost five minutes in the same trial. Until then it answers over REST, and
   messages do not reach it. `--acknowledge-holder-break` says that you accept this.
-- **Step 3** waits 24 hours between publishing the new key and using it. The registry
-  needs nothing from you in that time.
+- **Step 3** takes two days, and the registry needs nothing from you in that time. The VTA
+  publishes the new key once the registry holds it. 24 hours later the registry changes
+  over to it, within two seconds and without a restart in our trial. The old key stays in
+  the DID document for another 24 hours. Until the VTA takes it out, `/health` shows
+  `"didDocumentKeys": "missing"` while `status` stays `OK`.
 - Set `TR_VTA_TRANSPORTS=tsp,didcomm` in the same go as step 1. To a credential with
   `context-secrets-release` alone the VTA gives keys only over TSP or DIDComm. Over REST
   it refuses them and logs a `security_alert`, which happens when the registry falls back
   to REST because the VTA's mediator does not answer in time. The registry goes on with
   the keys it has and asks again. Do not add `key-export`, as that refusal suggests.
 - If you take the DID from the context, a running registry stops using its keys when it
-  next asks the VTA, which can take up to an hour. Restart it to stop it at once.
+  next asks the VTA, which can take up to an hour. Restart it to stop it at once. If the
+  log has a `security_alert` that the withdrawal could not be written to the VTA offline
+  cache, or that the keys could not be taken out of it, make the cache writable and wait
+  five minutes before you restart the registry again. It writes the withdrawal by itself in
+  that time. A start before that, while the VTA cannot be reached, would use the old keys.
 - To go back to 0.32, give the credential the wider right again first
   (`--capabilities-all`). Without it, 0.32 starts only on the keys in its cache.
 
