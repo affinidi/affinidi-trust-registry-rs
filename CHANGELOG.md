@@ -68,7 +68,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   log can say that the registry does not hear of key changes, with
   `authentication token expired`: the mediator closed the connection, and the registry
   listens again after 30 seconds. That is harmless. If the log does not say soon after that
-  the registry listens, check the VTA and the mediator. See
+  the registry listens, check the VTA and the mediator. After a change of a signing key
+  `/health` shows `"didDocumentKeys": "missing"` for about a day, until the VTA takes the
+  old key out of the DID document. `status` stays `OK`, and there is nothing to do. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
