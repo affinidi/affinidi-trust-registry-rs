@@ -181,6 +181,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A writer that signs with a key it has just published is accepted.** While
+  the registry held an older copy of the writer's DID document it answered
+  `proofInvalid`, which a writer takes as final. It now resolves the DID once more
+  before it refuses, at most once every 30 seconds for a DID.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`
@@ -233,9 +237,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.
-- **Dependencies in the public API moved**: affinidi-tdk 0.62,
-  affinidi-messaging-sdk 0.60, trust-tasks-rs 0.48 and its bindings, vta-sdk
-  0.123, vti-secrets 0.72. A Trust Task's `proof` may now be a proof set: a
+- **Dependencies in the public API moved**: affinidi-tdk 0.64,
+  affinidi-messaging-sdk 0.62, trust-tasks-rs 0.49 and its bindings, vta-sdk
+  0.124, vti-secrets 0.73. A refusal is now a `trust-task-error/0.7` document
+  (`/0.6` before), with the same payload: a client that compares the whole type
+  with one version must accept any `trust-task-error` version. A Trust Task's `proof` may now be a proof set: a
   write is accepted only when every member is by the issuer, has the
   `authentication` purpose, and verifies.
 - **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono
