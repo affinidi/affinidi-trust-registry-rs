@@ -1385,9 +1385,38 @@ it, along with the manual `pnm` and offline `vta` paths.
 | ------------------- | -------------------------------------------------------------------------------------------------------- | --------------------------- |
 | `TR_VTA_CREDENTIAL` | VTA `CredentialBundle` JSON, or a loader URI (`file://`, `aws_secrets://`, …) resolving to it. Its presence enables the VTA path. | Yes (`vta`)   |
 | `TR_VTA_CONTEXT_ID` | The VTA context holding this service's DID + keys.                                                        | Yes (`vta`)                 |
+| `TR_DID`            | The registry's DID, the only one whose keys it takes from the VTA. Unset, that is the DID of the keys in its offline cache. See [below](#the-did-of-the-registry). | No, recommended |
 | `TR_VTA_URL`        | VTA URL override (otherwise taken from the credential). Only REST uses it.                                | No                          |
 | `TR_VTA_TRANSPORTS` | Transports the VTA may be reached over, a comma-separated list of `tsp`, `didcomm` and `rest`. Default: all three. | No                 |
 | `TR_ALIAS`          | Profile alias. Default `Trust Registry`.                                                                  | No                          |
+
+#### The DID of the registry
+
+The registry takes only the keys of its own DID. That is the DID `TR_DID` names or,
+without that setting, the DID of the keys in its offline cache. When the context that
+`TR_VTA_CONTEXT_ID` names turns out to have another DID, for example because the setting
+names another service's context, the registry takes none of its keys and leaves its own
+in the cache. It starts, does not use them, and says on `/health` (`degraded`) and in the
+log which setting to look at. Correct `TR_VTA_CONTEXT_ID` and restart while the VTA can be
+reached: the registry then uses its keys again. A registry that has no keys of its own
+yet does not start.
+
+Set `TR_DID`: without it a registry whose cache is lost, or that starts for the first
+time, cannot know that the context is a wrong one, and becomes whichever DID that context
+has. `trust-registry setup` writes it into the environment it prints.
+
+To give the registry another DID on purpose, set `TR_DID` to the new one, and
+`TR_VTA_CONTEXT_ID` to its context, and restart. Until the VTA gives the keys of that DID
+the registry runs without any, and `/health` says so. They then replace the old ones in
+the cache, so make sure that the VTA still has the old ones if they are needed. The same
+happens when the cache has another DID's keys for any other reason: they are not used,
+and the registry gets its own back as soon as the VTA answers. With a DID that is not a
+`did:webvh` or `did:scid`, restart it then.
+
+An update from 0.32 needs no step: without `TR_DID` the registry goes on as the DID its
+cache has. Only a registry that a wrong `TR_VTA_CONTEXT_ID` has already given another
+service's keys, before the update, needs `TR_DID` as well as the right context: its cache
+has the other DID.
 
 ### Secret-store backends (`secrets-*`)
 

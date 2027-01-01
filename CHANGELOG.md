@@ -181,6 +181,24 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A wrong `TR_VTA_CONTEXT_ID` no longer gives the registry another service's DID.**
+  When the context had another DID, and the registry's credential could read it, a
+  restart took over that DID and its keys, and wrote them over its own in the offline
+  cache. The registry now takes only the keys of its own DID: the one the new `TR_DID`
+  names or, without it, that of the keys in its cache. On a mismatch it keeps its keys
+  without using them, and `/health` and the log name the setting to correct. Set
+  `TR_DID`, which `trust-registry setup` now writes, so that this holds without a cache
+  too. **To change the registry's DID on purpose, set `TR_DID` to the new one**; giving
+  the context another DID at the VTA is no longer enough. **An update needs no step**:
+  without `TR_DID` a registry with a cache goes on as before. Only one that has already
+  taken over another service's DID needs `TR_DID` to get back. With `TR_DID` set and the
+  keys of another DID in the cache, it does not use those, says so, and gets its own
+  back as soon as the VTA answers. For hosts of the library,
+  `VtaConfig` has the new field `did`.
+- **A writer that signs with a key it has just published is accepted.** While
+  the registry held an older copy of the writer's DID document it answered
+  `proofInvalid`, which a writer takes as final. It now resolves the DID once more
+  before it refuses, at most once every 30 seconds for a DID.
 - **A change of a signing key no longer stops when the registry has several, or when the
   new one is of another algorithm** (`vta` feature). With two signing keys of one type in
   use and one of them replaced, or with an Ed25519 key replaced by an ML-DSA-65 key, the
@@ -243,9 +261,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.
-- **Dependencies in the public API moved**: affinidi-tdk 0.62,
-  affinidi-messaging-sdk 0.60, trust-tasks-rs 0.48 and its bindings, vta-sdk
-  0.123, vti-secrets 0.72. A Trust Task's `proof` may now be a proof set: a
+- **Dependencies in the public API moved**: affinidi-tdk 0.64,
+  affinidi-messaging-sdk 0.62, trust-tasks-rs 0.49 and its bindings, vta-sdk
+  0.124, vti-secrets 0.73. A refusal is now a `trust-task-error/0.7` document
+  (`/0.6` before), with the same payload: a client that compares the whole type
+  with one version must accept any `trust-task-error` version. A Trust Task's `proof` may now be a proof set: a
   write is accepted only when every member is by the issuer, has the
   `authentication` purpose, and verifies.
 - **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono

@@ -1201,6 +1201,43 @@ async fn a_revocation_does_not_wait_for_its_turn() {
     running.abort();
 }
 
+/// Started without keys, since the cache had another DID's: the registry asks until the
+/// VTA answers, also when the context is a wrong one at first, and then uses its own.
+#[tokio::test(start_paused = true)]
+async fn awaited_keys_are_used_once_the_vta_gives_them() {
+    let own = one_of_each();
+    let (vta, answer) = given(Err(FetchError::Failed("down".to_string())));
+    let (registry, _) = Registry::new(&own, true, answer);
+    let registry = Registry {
+        keys: HeldKeys::after_withdrawal(Vec::new()),
+        ..registry
+    };
+    registry.signer.withdraw();
+    let refused = Some(KeysRefused::NotGivenYet);
+    registry.health.set_keys_refused(refused);
+    assert!(registry.reported("TR_DID"));
+    let running = registry
+        .fetch(KeptKeys::awaited(DID, by()), false)
+        .spawn(CancellationToken::new());
+    sleep(HOUR).await;
+    assert!(registry.asked() > 1 && registry.keys.withdrawn());
+
+    *vta.lock().unwrap() = Err(FetchError::other_did("did:web:other", DID, CONTEXT));
+    sleep(HOUR * 2).await;
+    assert!(registry.keys.withdrawn());
+    assert!(registry.reported("TR_VTA_CONTEXT_ID"));
+
+    *vta.lock().unwrap() = Ok(release(1, &own, &[]));
+    let follower = registry.follow(1, &own);
+    sleep(HOUR * 2).await;
+    assert!(!registry.keys.withdrawn());
+    assert_eq!(registry.states().len(), own.len());
+    assert!(!registry.reported("TR_VTA_CONTEXT_ID"));
+    assert_eq!(registry.store.last().did(), DID);
+    follower.abort();
+    running.abort();
+}
+
 /// What the registry keeps for a restart, started again on it.
 fn restarted(registry: &Registry) -> (Registry, KeyFetch) {
     let kept = registry.store.last();

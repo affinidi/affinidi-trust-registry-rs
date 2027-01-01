@@ -275,11 +275,17 @@ impl SetupFile {
     }
 
     /// The environment the registry needs to run as what was provisioned.
-    fn env_lines(&self, credential_path: &Path, allowed: Option<AllowedTransports>) -> Vec<String> {
+    fn env_lines(
+        &self,
+        credential_path: &Path,
+        did: &str,
+        allowed: Option<AllowedTransports>,
+    ) -> Vec<String> {
         let flags = self.flags();
         let mut lines = vec![
             format!("TR_VTA_CREDENTIAL=file://{}", credential_path.display()),
             format!("TR_VTA_CONTEXT_ID={}", self.context),
+            format!("TR_DID={did}"),
             format!("ENABLE_REST={}", flags.rest),
             format!("ENABLE_DIDCOMM={}", flags.didcomm),
             format!("ENABLE_TSP={}", flags.tsp),
@@ -434,7 +440,7 @@ pub(crate) async fn run_setup(path: &Path, force: bool) -> Result<(), String> {
 
     let credential_path =
         std::path::absolute(&file.credential_out).unwrap_or_else(|_| file.credential_out.clone());
-    let env = file.env_lines(&credential_path, allowed);
+    let env = file.env_lines(&credential_path, &outcome.registry_did, allowed);
     // The credential is safe; a failed env file is a warning, since its lines
     // are printed below anyway.
     let env_written = match &file.env_out {
@@ -984,12 +990,17 @@ mod tests {
     #[test]
     fn env_lines_start_the_registry_as_provisioned() {
         let f = file(r#"transports = ["didcomm"]"#);
-        let lines = f.env_lines(Path::new("/work/tr/vta-credential.json"), None);
+        let lines = f.env_lines(
+            Path::new("/work/tr/vta-credential.json"),
+            "did:webvh:QmTr:example.com",
+            None,
+        );
         assert_eq!(
             lines,
             [
                 "TR_VTA_CREDENTIAL=file:///work/tr/vta-credential.json",
                 "TR_VTA_CONTEXT_ID=trust-registry",
+                "TR_DID=did:webvh:QmTr:example.com",
                 "ENABLE_REST=false",
                 "ENABLE_DIDCOMM=true",
                 "ENABLE_TSP=false",
@@ -1266,9 +1277,13 @@ mod tests {
     #[test]
     fn the_transports_allowed_are_written_to_the_environment() {
         let f = file(r#"transports = ["didcomm"]"#);
-        let lines = f.env_lines(Path::new("/c.json"), Some("didcomm,tsp".parse().unwrap()));
+        let lines = f.env_lines(
+            Path::new("/c.json"),
+            "did:web:tr",
+            Some("didcomm,tsp".parse().unwrap()),
+        );
         assert!(lines.contains(&"TR_VTA_TRANSPORTS=tsp,didcomm".to_string()));
-        let lines = f.env_lines(Path::new("/c.json"), None);
+        let lines = f.env_lines(Path::new("/c.json"), "did:web:tr", None);
         assert!(!lines.iter().any(|l| l.starts_with("TR_VTA_TRANSPORTS")));
     }
 }

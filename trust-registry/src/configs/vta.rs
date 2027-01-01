@@ -30,6 +30,7 @@
 //! - `TR_VTA_CREDENTIAL` — the VTA `CredentialBundle` JSON, or a loader URI
 //!   (`file://`, `aws_secrets://`, …) resolving to it. Presence enables the VTA path.
 //! - `TR_VTA_CONTEXT_ID` — the VTA context holding this service's DID + keys.
+//! - `TR_DID` — optional: the registry's DID, the only one whose keys it takes.
 //! - `TR_VTA_URL` — optional VTA URL override (else taken from the credential).
 //!   Only REST uses a URL.
 //! - `TR_VTA_TRANSPORTS` — the transports the VTA may be reached over, for the
@@ -69,6 +70,8 @@ pub(crate) use kept::{After, KeptKey, KeptKeys, ReleasedBy};
 pub use release::VtaKeys;
 pub use rotation::{RotateError, rotate_did};
 
+use affinidi_did_common::scid::same_reference;
+
 use super::ProfileConfig;
 use super::loaders::{environment::non_empty_env, load_setting};
 use super::secret_store;
@@ -98,6 +101,9 @@ pub struct VtaConfig {
     pub credential: CredentialBundle,
     /// The VTA context holding this service's DID and keys.
     pub context_id: String,
+    /// The registry's DID, when the operator names it: the only one whose keys it
+    /// takes. Unset, that is the DID of the keys it kept.
+    pub did: Option<String>,
     /// Overrides the VTA URL inside the credential.
     pub url_override: Option<String>,
     /// The transports the VTA may be reached over.
@@ -123,6 +129,13 @@ impl VtaConfig {
         let credential: CredentialBundle = serde_json::from_str(&credential_json)
             .map_err(|e| format!("TR_VTA_CREDENTIAL is not a VTA credential bundle: {e}"))?;
 
+        let did = non_empty_env("TR_DID");
+        if let Some(did) = &did
+            && !did.starts_with("did:")
+        {
+            return Err(format!("TR_DID is not a DID: {did}"));
+        }
+
         let url_override = non_empty_env("TR_VTA_URL");
         let transports = transports_from_env()?.unwrap_or(AllowedTransports::ALL);
         if transports == AllowedTransports::only(Protocol::Rest)
@@ -139,6 +152,7 @@ impl VtaConfig {
         Ok(Some(Self {
             credential,
             context_id,
+            did,
             url_override,
             transports,
             alias: non_empty_env("TR_ALIAS").unwrap_or_else(|| DEFAULT_ALIAS.to_string()),
@@ -419,6 +433,7 @@ fn no_new_keys(why: &FetchError) -> String {
             "the VTA refused the registry's credential or its access to the context; check \
              TR_VTA_CREDENTIAL and the registry's rights at the VTA ({e})"
         ),
+        FetchError::OtherDid(e) => e.clone(),
         FetchError::Failed(e) => {
             format!("the VTA was not reached, or gave no keys that can be used ({e})")
         }
@@ -456,6 +471,24 @@ async fn refused_at_start(
             "that the VTA refuses the registry's keys could not be written to the VTA offline \
              cache: {e}"
         );
+    }
+}
+
+/// `given`, when it is of the DID the registry has: `ours`, if that is known.
+fn of_our_did(
+    given: release::Given,
+    ours: Option<&str>,
+    context: &str,
+) -> Result<release::Given, FetchError> {
+    let theirs = match &given {
+        release::Given::Release(release) => release.did(),
+        release::Given::Bundle(bundle) => &bundle.did,
+    };
+    match ours {
+        Some(ours) if !same_reference(theirs, ours) => {
+            Err(FetchError::other_did(theirs, ours, context))
+        }
+        _ => Ok(given),
     }
 }
 
@@ -598,8 +631,7 @@ pub async fn startup_profile(
     vta: &VtaConfig,
     cache: VtaSecretCache,
 ) -> Result<(ProfileConfig, VtaKeys), String> {
-    let cached = cache.check();
-    if let Err(e) = &cached {
+    if let Err(e) = cache.check() {
         warn!(
             "VTA offline cache unavailable, so the registry cannot start while the VTA is \
              unreachable: {e}"
@@ -609,8 +641,26 @@ pub async fn startup_profile(
     let before = cache.load().await;
     let sealed_before = before.as_ref().is_some_and(|b| b.sealed_by(&by));
     let given = release::at_start(vta, sealed_before).await;
+    settle_start(vta, cache, before, given).await
+}
+
+/// The rest of [`startup_profile`]: what to start with, out of what the VTA said and
+/// the keys kept `before`.
+async fn settle_start(
+    vta: &VtaConfig,
+    cache: VtaSecretCache,
+    before: Option<KeptKeys>,
+    given: Result<release::Given, release::NotGiven>,
+) -> Result<(ProfileConfig, VtaKeys), String> {
+    let cached = cache.check();
+    let by = vta.released_by();
     let sealed = given.as_ref().is_err_and(|e| e.sealed);
-    let given = given.map_err(|e| e.why);
+    // Before anything is stored: the keys of another service are not the registry's.
+    let ours = vta.did.clone();
+    let ours = ours.or_else(|| before.as_ref().map(|kept| kept.did().to_string()));
+    let given = given
+        .map_err(|e| e.why)
+        .and_then(|given| of_our_did(given, ours.as_deref(), &vta.context_id));
     let document = match (&given, &before) {
         (Ok(release::Given::Release(release)), Some(before)) => {
             document_at_start(release, before, &by).await
@@ -621,6 +671,16 @@ pub async fn startup_profile(
     let start = given.and_then(|given| starting_with(given, before.as_ref(), &by, document));
     let (start, fresh) = match start {
         Ok(start) => {
+            if let Some(before) = &before
+                && !same_reference(before.did(), start.did())
+            {
+                warn!(
+                    before = before.did(),
+                    did = start.did(),
+                    "the registry changes its DID to the one that TR_DID names, and its cache now \
+                     has the keys of that one"
+                );
+            }
             if cached.is_ok()
                 && let Err(e) = cache.save(&start).await
             {
@@ -629,11 +689,39 @@ pub async fn startup_profile(
             (start, true)
         }
         Err(e) => {
-            let mut before = before;
+            // Those of a DID that TR_DID does not name are left as they are.
+            let is_ours = |kept: &KeptKeys| {
+                ours.as_deref()
+                    .is_some_and(|ours| same_reference(kept.did(), ours))
+            };
+            let mut before = match (before, &vta.did) {
+                (Some(kept), Some(ours)) if !is_ours(&kept) => {
+                    error!(
+                        security_alert = true,
+                        did = ours,
+                        cached = kept.did(),
+                        "the keys in the VTA offline cache are not those of the DID that TR_DID \
+                         names, and are not used. The registry starts without keys and asks the \
+                         VTA for its own"
+                    );
+                    Some(KeptKeys::awaited(ours, by.clone()))
+                }
+                (before, _) => before,
+            };
             if let Some(kept) = &mut before {
                 match e {
                     FetchError::Withdrawn if !kept.keys().is_empty() => {
                         refused_at_start(kept, vta, &cache, sealed).await;
+                    }
+                    FetchError::OtherDid(_) if !kept.keys().is_empty() => {
+                        *kept = kept.halted();
+                        if let Err(e) = cache.save(kept).await {
+                            error!(
+                                security_alert = true,
+                                "that the registry's keys are not to be used until the VTA \
+                                 releases them could not be written to the VTA offline cache: {e}"
+                            );
+                        }
                     }
                     FetchError::Withdrawn | FetchError::Denied(_) | FetchError::Refused(_)
                         if sealed && !kept.sealed_by(&by) =>
@@ -654,7 +742,12 @@ pub async fn startup_profile(
                     vta.transports
                 ));
             };
-            if before.is_stopped() {
+            if before.is_awaited() {
+                warn!(
+                    did = before.did(),
+                    "{e}: the registry has no keys of its DID yet"
+                );
+            } else if before.is_stopped() {
                 error!(
                     security_alert = true,
                     did = before.did(),
@@ -696,11 +789,173 @@ mod tests {
         for k in [
             "TR_VTA_CREDENTIAL",
             "TR_VTA_CONTEXT_ID",
+            "TR_DID",
             "TR_VTA_URL",
             "TR_VTA_TRANSPORTS",
             "TR_ALIAS",
         ] {
             unsafe { std::env::remove_var(k) };
+        }
+    }
+
+    const OURS: &str = "did:webvh:QmTr:example.com";
+    const THEIRS: &str = "did:webvh:QmHost:example.com";
+
+    fn configured(did: Option<&str>) -> VtaConfig {
+        let (credential_did, key) = did_key(1);
+        VtaConfig {
+            credential: CredentialBundle::new(credential_did, key, did_key(2).0),
+            context_id: "ctx-1".to_string(),
+            did: did.map(str::to_string),
+            url_override: None,
+            transports: "didcomm".parse().expect("transports"),
+            alias: DEFAULT_ALIAS.to_string(),
+        }
+    }
+
+    /// The answer of a VTA whose context has `did`, with 2.0 or 1.0.
+    fn gives(did: &str, seed: u8, sealed: bool) -> Result<release::Given, release::NotGiven> {
+        let private = exported(&Secret::generate_ed25519(None, Some(&[seed; 32])));
+        if !sealed {
+            let bundle = serde_json::json!({
+                "did": did,
+                "secrets": [{
+                    "key_id": format!("{did}#key-0"), "key_type": "ed25519",
+                    "private_key_multibase": private,
+                }],
+            });
+            let bundle = serde_json::from_value(bundle).expect("a bundle");
+            return Ok(release::Given::Bundle(bundle));
+        }
+        let bundle = serde_json::json!({
+            "did": did, "bundleVersion": 1,
+            "secrets": [{
+                "keyId": format!("{did}#key-0"), "keyType": "ed25519",
+                "privateKeyMultibase": private, "state": "active",
+            }],
+        });
+        let bundle = serde_json::from_value(bundle).expect("a bundle");
+        let release = ContextSecretsRelease::from_cleartext_for_tests(bundle);
+        Ok(release::Given::Release(release.expect("a release")))
+    }
+
+    fn away() -> Result<release::Given, release::NotGiven> {
+        Err(release::NotGiven {
+            why: FetchError::Failed("no answer".to_string()),
+            sealed: false,
+        })
+    }
+
+    /// A context of another service, whose keys the credential may read: at a restart
+    /// they are neither used nor stored, the registry holds its own without using
+    /// them, also while the VTA is away, and uses them again when the setting is right.
+    #[tokio::test]
+    async fn another_services_context_does_not_replace_the_registrys_keys() {
+        for sealed in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cache = || VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+            let start = async |did, given| {
+                let before = cache().load().await;
+                settle_start(&configured(did), cache(), before, given).await
+            };
+            let (first, _) = start(None, gives(OURS, 1, sealed)).await.expect("starts");
+            assert_eq!(first.did, OURS);
+            let own = cache().load().await.expect("kept");
+
+            // TR_DID says the same as the kept keys.
+            for named in [None, Some(OURS)] {
+                let wrong = start(named, gives(THEIRS, 2, sealed)).await;
+                let (profile, keys) = wrong.expect("starts without a key in use");
+                assert_eq!(profile.did, OURS);
+                assert!(keys.secrets().is_empty() && keys.now().is_halted());
+                let (profile, keys) = start(named, away()).await.expect("starts");
+                assert_eq!(profile.did, OURS);
+                assert!(keys.secrets().is_empty(), "nor from the cache");
+                assert!(same_keys(&cache().load().await.expect("kept"), &own));
+            }
+
+            let (profile, keys) = start(None, gives(OURS, 1, sealed)).await.expect("starts");
+            assert_eq!(profile.did, OURS);
+            assert_eq!(keys.secrets().len(), 1);
+            assert!(!cache().load().await.expect("kept").is_stopped());
+        }
+    }
+
+    /// At the first start only TR_DID can tell that the context is a wrong one.
+    #[tokio::test]
+    async fn at_the_first_start_the_named_did_is_compared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = || VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+        let vta = configured(Some(OURS));
+        let refused = settle_start(&vta, cache(), None, gives(THEIRS, 2, true)).await;
+        let refused = refused.expect_err("refused");
+        for named in ["TR_VTA_CONTEXT_ID", "ctx-1", "TR_DID", OURS, THEIRS] {
+            assert!(refused.contains(named), "{named}: {refused}");
+        }
+        assert!(cache().load().await.is_none(), "nothing is stored");
+        let right = settle_start(&vta, cache(), None, gives(OURS, 1, true)).await;
+        assert_eq!(right.expect("starts").0.did, OURS);
+    }
+
+    /// TR_DID is how the registry gets another DID, or its own back when its cache has
+    /// another's. Until the VTA gives the keys of that one, the registry has none in
+    /// use, and those of the other stay in the cache.
+    #[tokio::test]
+    async fn the_did_changes_only_when_it_is_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = || VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+        let start = async |did, given| {
+            let before = cache().load().await;
+            settle_start(&configured(did), cache(), before, given).await
+        };
+        start(None, gives(OURS, 1, true)).await.expect("starts");
+        for given in [away(), gives(OURS, 1, true)] {
+            let (profile, keys) = start(Some(THEIRS), given).await.expect("starts");
+            assert_eq!(profile.did, THEIRS);
+            assert!(keys.secrets().is_empty());
+            // What the running registry saves before it has keys changes nothing.
+            let now = keys.now();
+            assert!(now.is_awaited() && now.is_stopped());
+            crate::key_fetch::KeyStore::save(&keys, &now)
+                .await
+                .expect("saved");
+            let kept = cache().load().await.expect("kept");
+            assert_eq!((kept.did(), kept.is_stopped()), (OURS, false));
+        }
+        let given = gives(THEIRS, 2, true);
+        let (profile, keys) = start(Some(THEIRS), given).await.expect("starts");
+        assert_eq!(profile.did, THEIRS);
+        assert_eq!(keys.secrets().len(), 1);
+        assert_eq!(cache().load().await.expect("kept").did(), THEIRS);
+    }
+
+    /// The cache of a release before 0.32, or of 0.32, which names no context: without
+    /// TR_DID the registry goes on as it was, with the VTA there or not.
+    #[tokio::test]
+    async fn an_upgrade_needs_no_did_setting() {
+        for older_place in [true, false] {
+            for reachable in [true, false] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let cache = VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+                let json = serde_json::to_string(&bundle(1)).expect("json");
+                let (cfg, slot) = match older_place {
+                    true => (cache.store.clone(), cache.data_dir.clone()),
+                    false => cache.slot(),
+                };
+                secret_store::write_profile(&cfg, &slot, &json)
+                    .await
+                    .expect("written");
+                let before = cache.load().await;
+                assert!(before.is_some());
+                let given = match reachable {
+                    true => gives(OURS, 1, true),
+                    false => away(),
+                };
+                let started = settle_start(&configured(None), cache, before, given).await;
+                let (profile, keys) = started.expect("starts");
+                assert_eq!(profile.did, OURS);
+                assert_eq!(keys.secrets().len(), 1);
+            }
         }
     }
 
@@ -882,6 +1137,7 @@ mod tests {
         let mut vta = VtaConfig {
             credential,
             context_id: "ctx-1".to_string(),
+            did: None,
             url_override: Some(url),
             transports: "tsp,didcomm".parse().expect("transports"),
             alias: DEFAULT_ALIAS.to_string(),
@@ -969,6 +1225,7 @@ mod tests {
         let vta = VtaConfig {
             credential: CredentialBundle::new(did, key, vta_did),
             context_id: "ctx-1".to_string(),
+            did: None,
             url_override: None,
             transports: "didcomm".parse().expect("transports"),
             alias: DEFAULT_ALIAS.to_string(),
