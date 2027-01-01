@@ -147,7 +147,7 @@ env_path=vta.env
 ```
 
 `env_out` holds the environment the registry needs to run as provisioned:
-`TR_VTA_CREDENTIAL`, `TR_VTA_CONTEXT_ID`, the `ENABLE_*` flags matching
+`TR_VTA_CREDENTIAL`, `TR_VTA_CONTEXT_ID`, `TR_DID`, the `ENABLE_*` flags matching
 `transports`, `MEDIATOR_DID` and `TR_PUBLIC_URL`. Neither phase prints a
 private key.
 
@@ -381,6 +381,7 @@ MEDIATOR_DID=did:web:mediator.example
 # --- VTA identity ---
 TR_VTA_CREDENTIAL=file:///etc/trust-registry/vta-credential.json
 TR_VTA_CONTEXT_ID=trust-registry    # the --id slug from Step 2
+TR_DID=did:webvh:...:trust-registry # the registry's DID; it takes no other DID's keys
 # TR_VTA_URL=https://vta.example.com  # optional; overrides vtaUrl in the credential
 # TR_VTA_TRANSPORTS=tsp,didcomm       # optional; never use the VTA's REST API
 # TR_ALIAS=Trust Registry             # optional; default "Trust Registry"
@@ -395,6 +396,11 @@ TR_VTA_CONTEXT_ID=trust-registry    # the --id slug from Step 2
 LISTEN_ADDRESS=0.0.0.0:3232
 RUST_LOG=info
 ```
+
+`TR_DID` protects against a wrong `TR_VTA_CONTEXT_ID`: the registry then does not become
+the service whose context that is. See
+[The DID of the registry](README.md#the-did-of-the-registry), also for how to give the
+registry another DID. `pnm contexts list` shows the DID of each context.
 
 `TR_VTA_TRANSPORTS` lists the transports the registry may use to reach the VTA,
 at startup and for `registry/did/rotate`: any of `tsp`, `didcomm` and `rest`, all

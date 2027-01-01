@@ -255,6 +255,8 @@ pub(crate) enum KeysRefused {
     OfAnotherContext,
     /// It is not known yet which of the two it is.
     Undecided,
+    /// They are awaited: those in the cache are of another DID than the configured one.
+    NotGivenYet,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -780,6 +782,13 @@ fn did_document_fault(document: &DidDocument) -> Option<&'static str> {
                  registry keeps its own keys, and does not use them until the VTA releases them. \
                  Correct TR_VTA_CONTEXT_ID or TR_VTA_CREDENTIAL and restart, or record the DID on \
                  the context at the VTA",
+            );
+        }
+        Some(KeysRefused::NotGivenYet) => {
+            return Some(
+                "the registry has no keys of the DID that TR_DID names: those in its cache are \
+                 another DID's, and are not used. It asks the VTA for its own; if TR_DID is \
+                 wrong, correct it and restart",
             );
         }
         Some(KeysRefused::Undecided) => {

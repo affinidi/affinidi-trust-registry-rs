@@ -170,6 +170,8 @@ pub(crate) struct KeptKeys {
     given_up: Vec<GivenUp>,
     /// The change of the VTA's last notice.
     change: Option<Change>,
+    /// The registry started without keys, though not because they were withdrawn.
+    awaited: bool,
 }
 
 /// The part of the file beside the [`DidSecretsBundle`].
@@ -224,7 +226,21 @@ impl KeptKeys {
             keys: Vec::new(),
             given_up: Vec::new(),
             change: None,
+            awaited: false,
         }
+    }
+
+    /// None yet, for a registry that starts without and asks for them.
+    pub(crate) fn awaited(did: &str, by: ReleasedBy) -> Self {
+        Self {
+            awaited: true,
+            ..Self::none(did, by)
+        }
+    }
+
+    /// Whether `did` never had a key here.
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.awaited && self.keys.is_empty() && self.given_up.is_empty()
     }
 
     /// The keys of a `bundle` that says nothing of states: all are active.
@@ -243,6 +259,7 @@ impl KeptKeys {
             keys: keys.collect::<Result<_, _>>()?,
             given_up: Vec::new(),
             change: None,
+            awaited: false,
         })
     }
 
@@ -397,9 +414,9 @@ impl KeptKeys {
     }
 
     /// Whether no key is in use, since the VTA or the document said that they may not
-    /// be. Some can still be held.
+    /// be, or since the registry's own are [awaited](Self::awaited). Some can still be held.
     pub(crate) fn is_stopped(&self) -> bool {
-        let any = !self.keys.is_empty() || !self.given_up.is_empty();
+        let any = self.awaited || !self.keys.is_empty() || !self.given_up.is_empty();
         any && !self.keys.iter().any(KeptKey::in_use)
     }
 
@@ -494,6 +511,16 @@ impl KeptKeys {
 
     pub(crate) fn held(&self) -> Vec<HeldKey> {
         self.keys.iter().map(|key| key.held.clone()).collect()
+    }
+
+    /// The same, each in the state the VTA gave it. One that only decrypts, since a release
+    /// lacked it, is still active there as far as the registry was told.
+    pub(crate) fn as_released(&self) -> Vec<HeldKey> {
+        let released = |key: &KeptKey| match key.is_active() {
+            true => HeldKey::new(key.held.secret().clone(), KeyState::Active),
+            false => key.held.clone(),
+        };
+        self.keys.iter().map(released).collect()
     }
 
     /// Whether nothing would change with `other`.
@@ -593,6 +620,7 @@ impl KeptKeys {
             keys,
             given_up: before_it.given_up,
             change: before_it.change,
+            awaited: false,
         };
         kept.forget_returned();
         Ok(After {

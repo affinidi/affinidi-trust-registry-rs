@@ -91,7 +91,9 @@ pub async fn route_envelope_body(
         }
     };
 
-    Some(tasks.handle(doc, sender_did).await)
+    // Boxed: unboxed, a caller's future passes the query depth limit of Rust
+    // 1.95, the oldest version supported.
+    Some(Box::pin(tasks.handle(doc, sender_did)).await)
 }
 
 #[async_trait]

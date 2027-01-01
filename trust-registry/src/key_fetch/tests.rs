@@ -1147,6 +1147,24 @@ async fn a_refusal_is_a_warning_while_the_keys_are_held() {
     }
 }
 
+/// Refused over REST, because nothing better reached the VTA: like a VTA that was not
+/// reached, it is no warning on `/health`, and does not end one either.
+#[tokio::test]
+async fn a_refusal_over_rest_is_as_if_the_vta_were_not_reached() {
+    let all = one_of_each();
+    let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+    let of = |what: &str| registry.health.to_json()[what].clone();
+    let (status, before) = (of("status"), registry.states());
+    let over_rest = || Err(FetchError::RefusedOverRest("no".into()));
+    fetch.answered(over_rest()).await;
+    assert!(of("vtaKeys").is_null() && of("warning").is_null());
+    assert_eq!((of("status"), registry.states()), (status, before));
+
+    fetch.answered(Err(FetchError::Refused("no".into()))).await;
+    fetch.answered(over_rest()).await;
+    assert_eq!(of("vtaKeys"), "refused");
+}
+
 /// A withdrawal that cannot be written down counts all the same, and is written
 /// down as soon as it can be.
 #[tokio::test(start_paused = true)]
@@ -1222,6 +1240,43 @@ async fn a_revocation_does_not_wait_for_its_turn() {
         "{}",
         registry.asked() - asked
     );
+    running.abort();
+}
+
+/// Started without keys, since the cache had another DID's: the registry asks until the
+/// VTA answers, also when the context is a wrong one at first, and then uses its own.
+#[tokio::test(start_paused = true)]
+async fn awaited_keys_are_used_once_the_vta_gives_them() {
+    let own = one_of_each();
+    let (vta, answer) = given(Err(FetchError::Failed("down".to_string())));
+    let (registry, _) = Registry::new(&own, true, answer);
+    let registry = Registry {
+        keys: HeldKeys::after_withdrawal(Vec::new()),
+        ..registry
+    };
+    registry.signer.withdraw();
+    let refused = Some(KeysRefused::NotGivenYet);
+    registry.health.set_keys_refused(refused);
+    assert!(registry.reported("TR_DID"));
+    let running = registry
+        .fetch(KeptKeys::awaited(DID, by()), false)
+        .spawn(CancellationToken::new());
+    sleep(HOUR).await;
+    assert!(registry.asked() > 1 && registry.keys.withdrawn());
+
+    *vta.lock().unwrap() = Err(FetchError::other_did("did:web:other", DID, CONTEXT));
+    sleep(HOUR * 2).await;
+    assert!(registry.keys.withdrawn());
+    assert!(registry.reported("TR_VTA_CONTEXT_ID"));
+
+    *vta.lock().unwrap() = Ok(release(1, &own, &[]));
+    let follower = registry.follow(1, &own);
+    sleep(HOUR * 2).await;
+    assert!(!registry.keys.withdrawn());
+    assert_eq!(registry.states().len(), own.len());
+    assert!(!registry.reported("TR_VTA_CONTEXT_ID"));
+    assert_eq!(registry.store.last().did(), DID);
+    follower.abort();
     running.abort();
 }
 

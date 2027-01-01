@@ -62,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vta_sdk::client::ContextSecretsRelease;
 
-use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy, refused_keys};
+use crate::configs::vta::{KeptKey, KeptKeys, ReleasedBy, refused_keys, refused_over_rest};
 use crate::health::{KeysRefused, RegistryHealth};
 use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
 use crate::own_did::{Followed, OwnDocument, proves_versions};
@@ -97,11 +97,30 @@ pub(crate) enum FetchError {
     Withdrawn,
     /// It refuses the credential, or its access to the context.
     Refused(String),
+    /// The same over REST, which was used because neither TSP nor DIDComm reached the
+    /// VTA. The right `context-secrets-release` holds over those two only, so this does
+    /// not say that the credential or the context is wrong.
+    RefusedOverRest(String),
     /// It says that these keys may not leave it, in answer to
     /// `vta/contexts/secrets/2.0`.
     Denied(String),
+    /// It gave keys, and they are of another DID than the registry's: they are not
+    /// taken. What is wrong, and what to do.
+    OtherDid(String),
     /// Anything else. It says nothing about the keys.
     Failed(String),
+}
+
+impl FetchError {
+    /// The `context` has the DID `theirs`, and the registry is `ours`.
+    pub(crate) fn other_did(theirs: &str, ours: &str, context: &str) -> Self {
+        Self::OtherDid(format!(
+            "the VTA context '{context}', which TR_VTA_CONTEXT_ID names, has the DID {theirs}, \
+             and this registry is {ours}: the keys of that context are not taken. Correct \
+             TR_VTA_CONTEXT_ID; or, if the registry is to have that DID from now on, set TR_DID \
+             to it"
+        ))
+    }
 }
 
 /// Where the keys come from.
@@ -368,7 +387,16 @@ impl KeyFetch {
                 }
                 self.refused_them(&e);
             }
+            Err(FetchError::OtherDid(e)) => {
+                self.health.set_vta_refuses_keys(true);
+                if self.kept.is_halted() || self.kept.is_awaited() {
+                    let refused = KeysRefused::OfAnotherContext;
+                    self.health.set_keys_refused(Some(refused));
+                }
+                self.gave_none(&e);
+            }
             Err(FetchError::Refused(e)) => self.refused_them(&e),
+            Err(FetchError::RefusedOverRest(e)) => self.gave_none(&refused_over_rest(&e)),
             Err(FetchError::Failed(e)) => self.gave_none(&e),
         }
     }
