@@ -61,7 +61,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   of each new key, `switched`, `retired` and `revoked`. A key the VTA revokes is destroyed
   at once. A new ML-KEM-1024 key is used but cannot be proved yet, nor can the switch to
   an X25519 key that the DID document does not list first: an administrator confirms
-  these at the VTA. See [Identity from a VTA](README.md#identity-from-a-vta-vta).
+  these at the VTA. It also confirms `switched` when it had the release without the old
+  signing key before it heard of the switch, as after a restart at that moment. See
+  [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
   fetch and to `registry/did/rotate`. With `rest` left out the registry never
@@ -179,6 +181,10 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A writer that signs with a key it has just published is accepted.** While
+  the registry held an older copy of the writer's DID document it answered
+  `proofInvalid`, which a writer takes as final. It now resolves the DID once more
+  before it refuses, at most once every 30 seconds for a DID.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`
@@ -231,9 +237,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.
-- **Dependencies in the public API moved**: affinidi-tdk 0.62,
-  affinidi-messaging-sdk 0.60, trust-tasks-rs 0.48 and its bindings, vta-sdk
-  0.123, vti-secrets 0.72. A Trust Task's `proof` may now be a proof set: a
+- **Dependencies in the public API moved**: affinidi-tdk 0.64,
+  affinidi-messaging-sdk 0.62, trust-tasks-rs 0.49 and its bindings, vta-sdk
+  0.124, vti-secrets 0.73. A refusal is now a `trust-task-error/0.7` document
+  (`/0.6` before), with the same payload: a client that compares the whole type
+  with one version must accept any `trust-task-error` version. A Trust Task's `proof` may now be a proof set: a
   write is accepted only when every member is by the issuer, has the
   `authentication` purpose, and verifies.
 - **chrono is gone from this workspace** (RUSTSEC-2026-0543, chrono

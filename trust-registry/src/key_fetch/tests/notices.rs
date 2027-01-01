@@ -332,6 +332,38 @@ async fn only_a_replaced_signing_key_may_be_missing() {
     }
 }
 
+/// The release that lacks the replaced key can come before the notice that explains it, as
+/// when the registry restarts at the switch. The registry still goes over, and says so.
+#[tokio::test(start_paused = true)]
+async fn the_release_may_come_before_the_notice() {
+    for kind in ["signing", "pq-signing"] {
+        for restart in [false, true] {
+            let all = one_of_each();
+            let (old, new) = (make(kind, kind, 1), make(kind, "new", 2));
+            let now = replaced(&all, kind, &new);
+            let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
+            let (_vta, answer) = given(Ok(release(4, &now, &[])));
+            let (mut registry, fetch) = Registry::new(&all, true, answer);
+            let mut stop = registry.hearing(fetch).await;
+            registry.publishes(2, &both);
+            sleep(HOUR).await;
+            assert_eq!(registry.state_of(&old), Some(Retiring), "it is incomplete");
+            if restart {
+                stop.cancel();
+                let (again, fetch) = restarted(&registry);
+                registry = again;
+                stop = registry.hearing(fetch).await;
+                sleep(SOON).await;
+            }
+
+            registry.is_told(switch(&new)).await;
+            assert_eq!(registry.answers(), ["switched"], "{kind} {restart}");
+            assert_eq!(registry.state_of(&old), None, "{kind} {restart}");
+            stop.cancel();
+        }
+    }
+}
+
 /// What the VTA says to an answer decides whether it is sent again.
 #[tokio::test(start_paused = true)]
 async fn an_answer_is_sent_until_it_is_settled() {

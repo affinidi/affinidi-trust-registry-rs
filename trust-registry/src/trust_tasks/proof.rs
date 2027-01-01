@@ -34,8 +34,9 @@ use affinidi_tdk::did_resolver::DIDCacheClient;
 use async_trait::async_trait;
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{
-    AffinidiDidKeyResolver, CachedDidResolver, ProofPurpose, ProofPurposeResolver, Verifier,
-    is_verification_method_unavailable, verification_method_unavailable,
+    AffinidiDidKeyResolver, CachedDidResolver, DEFAULT_REFRESH_INTERVAL, ProofPurpose,
+    ProofPurposeResolver, Verifier, is_verification_method_unavailable,
+    verification_method_unavailable,
 };
 use trust_tasks_rs::{
     DynProofVerifier, RejectReason, TrustTask, VerificationError, erase_verifier,
@@ -77,8 +78,14 @@ pub struct AuthenticationKeyResolver {
 }
 
 impl AuthenticationKeyResolver {
+    /// Keys from `client`'s documents. A key the cached document does not list
+    /// is looked up once more past the cache, at most once per
+    /// [`DEFAULT_REFRESH_INTERVAL`] for a DID. The limit is this resolver's own:
+    /// keep one for all documents.
     pub fn new(client: Arc<DIDCacheClient>) -> Self {
-        Self::over(Arc::new(CachedDidResolver::new(client)))
+        Self::over(Arc::new(
+            CachedDidResolver::new(client).with_refresh(DEFAULT_REFRESH_INTERVAL),
+        ))
     }
 
     /// Over any resolver that reports its failures as [`CachedDidResolver`]
@@ -127,6 +134,10 @@ impl ProofPurposeResolver for AuthenticationKeyResolver {
             .quantum_resistant_methods(issuer, ProofPurpose::Authentication)
             .await
             .map_err(|error| resolution_failure(issuer, error))
+    }
+
+    async fn refresh(&self, did: &str) -> bool {
+        self.keys.refresh(did).await
     }
 }
 
@@ -182,7 +193,7 @@ pub enum ResolutionFailure {
     Definitive,
 }
 
-/// What [`CachedDidResolver`] (trust-tasks-proof 0.50) reports, after its
+/// What [`CachedDidResolver`] (trust-tasks-proof 0.51) reports, after its
 /// marker, when a resolution misses its deadline.
 const CACHED_RESOLVER_TIMEOUT: &str =
     "resolving the verificationMethod's DID did not finish in time";
@@ -195,7 +206,7 @@ const CACHED_RESOLVER_RESOLVE: &str = "resolve the verificationMethod's DID: ";
 ///
 /// trust-tasks-proof stringifies the resolver cache's typed `DIDCacheError`
 /// (and its own deadline) into that one variant, so this reads the `Display`
-/// forms of trust-tasks-proof 0.50 and affinidi-did-resolver-cache-sdk 0.8 /
+/// forms of trust-tasks-proof 0.51 and affinidi-did-resolver-cache-sdk 0.8 /
 /// affinidi-did-resolver-traits 0.1. It matches conservatively: only the
 /// forms known to be transient are; anything else, including a form a later
 /// release introduces, is definitive (`proofInvalid`, as before).
@@ -1820,6 +1831,65 @@ pub(crate) mod posture_tests {
             }
         };
         serde_json::from_value(signed.unwrap()).unwrap()
+    }
+
+    /// Serves whatever did:web document the test sets, and counts.
+    #[derive(Clone)]
+    struct ChangingWeb {
+        document: Arc<std::sync::Mutex<Document>>,
+        fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl affinidi_tdk::did_resolver::Resolver for ChangingWeb {
+        fn name(&self) -> &str {
+            "ChangingWeb"
+        }
+
+        fn resolve(
+            &self,
+            _: &affinidi_tdk::did_common::DID,
+        ) -> affinidi_tdk::did_resolver::Resolution {
+            self.fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Ok(self.document.lock().unwrap().clone()))
+        }
+    }
+
+    /// A writer that signs with a key it published after the registry cached
+    /// its document is accepted, also by a hybrid registry, whose two checks
+    /// share one resolver. A key it does not publish is refused, with no
+    /// further resolution in the interval.
+    #[tokio::test]
+    async fn a_writers_key_newer_than_the_cached_document_verifies() {
+        use affinidi_tdk::did_resolver::{MethodName, config::DIDCacheConfigBuilder};
+
+        for own in [None, Some(registry_with(Some("hybrid")))] {
+            let (old, new) = (ed25519(CALLER, "a", 5), ed25519(CALLER, "b", 6));
+            let web = ChangingWeb {
+                document: Arc::new(std::sync::Mutex::new(document(CALLER, &[&old], None))),
+                fetches: Arc::default(),
+            };
+            let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            client.set_resolver(MethodName::Web, Box::new(web.clone()));
+            client.resolve(CALLER).await.unwrap();
+            *web.document.lock().unwrap() = document(CALLER, &[&old, &new], None);
+
+            let keys = Arc::new(AuthenticationKeyResolver::new(Arc::new(client)));
+            let verifier: Arc<dyn DynProofVerifier> = Arc::new(PostureVerifier::over(keys, own));
+            verify_proof(&verifier, &signed_by(&[&new]).await)
+                .await
+                .unwrap();
+            let unpublished = ed25519(CALLER, "c", 7);
+            for _ in 0..3 {
+                assert!(matches!(
+                    verify_proof(&verifier, &signed_by(&[&unpublished]).await).await,
+                    Err(RejectReason::ProofInvalid { .. })
+                ));
+            }
+            assert_eq!(web.fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
     }
 
     fn refusal_reason(result: Result<(), RejectReason>) -> Option<String> {
