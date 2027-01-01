@@ -13,8 +13,9 @@
 //! file and seeds it back at boot:
 //!
 //! - [`ScidFloors::load`] reads the file before the verifier is built. A file
-//!   that cannot be read stops the registry: starting without the floors would
-//!   accept the very logs they refuse.
+//!   that is there and cannot be read, or is not what this module writes, stops
+//!   the registry: starting without the floors would accept the very logs they
+//!   refuse. A missing one is the first start.
 //! - [`ScidFloors::seed`] merges the stored records into the verifier's
 //!   resolver before it verifies anything, with the sources of admin DIDs that
 //!   are configured with `?src=`. A seeded version raises the floor and never
@@ -37,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use affinidi_tdk::did_resolver::DIDCacheClient;
-use affinidi_tdk::did_resolver::network_resolvers::ScidSourceRecord;
+use affinidi_tdk::did_resolver::network_resolvers::{ScidSourceRecord, ScidVersion};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -61,7 +62,6 @@ const PENDING_WRITES: usize = 256;
 /// The file's content.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct FloorFile {
-    #[serde(default)]
     records: Vec<ScidSourceRecord>,
 }
 
@@ -82,9 +82,10 @@ impl ScidFloors {
     /// file at `path`.
     ///
     /// A file that does not exist reads as empty. A file that cannot be read,
-    /// is larger than 1 MiB or is not valid is an error: the registry must not
-    /// start without the floors it kept. A stored record for an identity that
-    /// is not an admin, or larger than [`MAX_RECORD_BYTES`], is skipped.
+    /// is larger than 1 MiB, is not valid or holds a record larger than
+    /// [`MAX_RECORD_BYTES`] is an error: the registry must not start without
+    /// the floors it kept. A stored record for an identity that is not an admin
+    /// is skipped.
     pub fn load(path: impl Into<PathBuf>, admin_dids: &[String]) -> Result<Self, String> {
         let path = path.into();
         let admins: BTreeSet<String> = admin_dids
@@ -107,10 +108,6 @@ impl ScidFloors {
         if !admins.is_empty() {
             for mut record in read_file(&path)? {
                 if !is_scid(&record.did) || !admins.contains(bare(&record.did)) {
-                    continue;
-                }
-                if record_size(&record) > MAX_RECORD_BYTES {
-                    tracing::warn!("stored did:scid admin floor is too large; skipped");
                     continue;
                 }
                 record.did = bare(&record.did).to_string();
@@ -261,30 +258,60 @@ fn record_size(record: &ScidSourceRecord) -> usize {
     serde_json::to_vec(record).map_or(usize::MAX, |json| json.len())
 }
 
+/// The records in the file at `path`; none when there is no file, as on the first
+/// start.
+///
+/// # Errors
+/// The file cannot be read, or is not one that [`write_file`] wrote.
 fn read_file(path: &Path) -> Result<Vec<ScidSourceRecord>, String> {
+    let failed = |e: &dyn std::fmt::Display| {
+        format!(
+            "the did:scid admin floors ({}) cannot be used: {e}. They keep an old log of an \
+             admin's DID from being accepted after a restart, so the registry does not start \
+             without them. Restore the file from a backup; delete it only if you have checked \
+             that each did:scid admin's DID resolves to its current version",
+            path.display()
+        )
+    };
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(format!(
-                "cannot read did:scid admin floors {}: {e}",
-                path.display()
-            ));
-        }
+        Err(e) => return Err(failed(&e)),
     };
     let mut text = String::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read did:scid admin floors {}: {e}", path.display()))?;
+        .map_err(|e| failed(&e))?;
     if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(failed(&format!("larger than {MAX_FILE_BYTES} bytes")));
+    }
+    let file: FloorFile = serde_json::from_str(&text).map_err(|e| failed(&e))?;
+    for record in &file.records {
+        check(record).map_err(|e| failed(&e))?;
+    }
+    Ok(file.records)
+}
+
+/// Whether `record` is one the registry writes. One without a version is: its
+/// sources are known, and no log of it was verified yet.
+fn check(record: &ScidSourceRecord) -> Result<(), String> {
+    if !is_scid(&record.did) {
+        return Err("a record is not of a did:scid".to_string());
+    }
+    if record_size(record) > MAX_RECORD_BYTES {
+        return Err(format!("a record is larger than {MAX_RECORD_BYTES} bytes"));
+    }
+    let fits = |version: &ScidVersion| {
+        let number = version.id.split_once('-').map(|(number, _)| number);
+        number == Some(version.number.to_string().as_str())
+    };
+    if !record.version.as_ref().is_none_or(fits) {
         return Err(format!(
-            "did:scid admin floors {} are larger than {MAX_FILE_BYTES} bytes",
-            path.display()
+            "the version of {} is not a number and its versionId",
+            bare(&record.did)
         ));
     }
-    serde_json::from_str::<FloorFile>(&text)
-        .map(|file| file.records)
-        .map_err(|e| format!("did:scid admin floors {} are corrupt: {e}", path.display()))
+    Ok(())
 }
 
 fn write_file(path: &Path, records: &[ScidSourceRecord]) -> Result<(), String> {
@@ -337,7 +364,6 @@ pub(crate) fn write_atomically(path: &Path, content: &[u8]) -> Result<(), String
 mod tests {
     use super::*;
     use affinidi_tdk::did_resolver::config::DIDCacheConfigBuilder;
-    use affinidi_tdk::did_resolver::network_resolvers::ScidVersion;
 
     const ADMIN: &str = "did:scid:vh:1:QmAdminScid";
     const OTHER: &str = "did:scid:vh:1:QmOtherScid";
@@ -384,25 +410,70 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_or_oversized_file_stops_the_load() {
+    fn a_file_the_registry_did_not_write_stops_the_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("floors.json");
-        std::fs::write(&path, "{ not json").unwrap();
-        let err = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap_err();
-        assert!(err.contains("corrupt"), "{err}");
-        std::fs::write(&path, vec![b' '; MAX_FILE_BYTES as usize + 1]).unwrap();
-        let err = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap_err();
-        assert!(err.contains("larger than"), "{err}");
+        let of = |record: String| format!(r#"{{"records":[{record}]}}"#);
+        let version = |version: &str| {
+            of(format!(
+                r#"{{"did":"{ADMIN}","sources":[],"version":{version}}}"#
+            ))
+        };
+        let long = "x".repeat(MAX_RECORD_BYTES);
+        for (what, text) in [
+            ("no JSON", "{ not json".to_string()),
+            ("emptied", String::new()),
+            ("no records", "{}".to_string()),
+            ("null", "null".to_string()),
+            ("records null", r#"{"records":null}"#.to_string()),
+            ("another shape", r#"{"records":{}}"#.to_string()),
+            ("an empty record", of("{}".to_string())),
+            (
+                "another method",
+                of(r#"{"did":"did:key:z6Mk","sources":[]}"#.to_string()),
+            ),
+            ("no sources", of(format!(r#"{{"did":"{ADMIN}"}}"#))),
+            ("a version of another shape", version("5")),
+            ("half a version", version(r#"{"number":5}"#)),
+            (
+                "a negative version",
+                version(r#"{"number":-1,"id":"-1-Qm"}"#),
+            ),
+            (
+                "the id of another version",
+                version(r#"{"number":5,"id":"6-Qm"}"#),
+            ),
+            (
+                "an oversized record",
+                of(format!(r#"{{"did":"{ADMIN}","sources":["{long}"]}}"#)),
+            ),
+            ("an oversized file", " ".repeat(MAX_FILE_BYTES as usize + 1)),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = ScidFloors::load(&path, &admins(&[ADMIN])).expect_err(what);
+            assert!(err.contains("Restore the file"), "{what}: {err}");
+            assert!(err.contains("floors.json"), "{what}: {err}");
+        }
+    }
+
+    /// As the registry writes it for an admin whose log it has not verified yet.
+    #[test]
+    fn a_record_without_a_version_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let mut unverified = record(ADMIN, 1);
+        unverified.version = None;
+        write_file(&path, &[unverified.clone()]).unwrap();
+        let floors = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap();
+        assert_eq!(floors.stored.get(ADMIN), Some(&unverified));
     }
 
     #[test]
-    fn only_admins_records_within_the_size_cap_are_loaded() {
+    fn only_admins_records_are_loaded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("floors.json");
-        let mut oversized = record(&format!("{ADMIN}2"), 1);
-        oversized.sources = vec!["x".repeat(MAX_RECORD_BYTES); 2];
-        write_file(&path, &[record(ADMIN, 7), record(OTHER, 9), oversized]).unwrap();
-        let floors = ScidFloors::load(&path, &admins(&[ADMIN, &format!("{ADMIN}2")])).unwrap();
+        write_file(&path, &[record(ADMIN, 7), record(OTHER, 9)]).unwrap();
+        let floors = ScidFloors::load(&path, &admins(&[ADMIN])).unwrap();
         assert_eq!(floors.stored.keys().collect::<Vec<_>>(), vec![ADMIN]);
     }
 
