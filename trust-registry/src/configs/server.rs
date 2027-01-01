@@ -8,7 +8,7 @@ use crate::http::limits::HttpLimits;
 const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:3232";
 pub const DEFAULT_CAPABILITY_STATE_PATH: &str = "./.trust-registry/capabilities.json";
 /// Where the admins' did:scid version floors are kept when
-/// `ServerConfig::scid_floor_state_path` is unset.
+/// `ServerConfig::scid_floor_state_path` and `capability_state_path` are unset.
 pub const DEFAULT_SCID_FLOOR_STATE_PATH: &str = "./.trust-registry/scid-floors.json";
 /// Where the registry's own DID document is kept when
 /// `ServerConfig::own_document_state_path` is unset.
@@ -35,8 +35,10 @@ pub struct ServerConfig {
     /// kept, so a restart cannot bring back a log from before a key rotation
     /// (see [`ScidFloors`](crate::trust_tasks::ScidFloors)).
     ///
-    /// `None` means "use [`DEFAULT_SCID_FLOOR_STATE_PATH`]", relative to the
-    /// process working directory. Keep it on storage that survives a restart.
+    /// `None` means `scid-floors.json` beside the capability state file, or the
+    /// file at [`DEFAULT_SCID_FLOOR_STATE_PATH`], relative to the process working
+    /// directory, when only that one exists. Keep it on storage that survives a
+    /// restart.
     /// A host embedding the registry should set this explicitly, as for
     /// `capability_state_path`.
     pub scid_floor_state_path: Option<PathBuf>,
@@ -103,9 +105,14 @@ impl ServerConfig {
 
     /// The did:scid admin floor path to use, applying the default when unset.
     pub fn scid_floor_state_path(&self) -> PathBuf {
-        self.scid_floor_state_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_SCID_FLOOR_STATE_PATH))
+        if let Some(path) = &self.scid_floor_state_path {
+            return path.clone();
+        }
+        let beside = self
+            .capability_state_path()
+            .with_file_name("scid-floors.json");
+        let fixed = PathBuf::from(DEFAULT_SCID_FLOOR_STATE_PATH);
+        either_file(beside, fixed)
     }
 
     /// The path of the registry's own DID document, applying the default when
@@ -114,6 +121,15 @@ impl ServerConfig {
         self.own_document_state_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_OWN_DOCUMENT_STATE_PATH))
+    }
+}
+
+/// `first`, unless there is no such file and there is one at `second`. Where that
+/// cannot be told of `first`, it stays: reading it then says what is wrong.
+fn either_file(first: PathBuf, second: PathBuf) -> PathBuf {
+    match first.try_exists() {
+        Ok(false) if second.is_file() => second,
+        _ => first,
     }
 }
 
@@ -222,6 +238,7 @@ pub fn validate_cors_origins(origins: &[String]) -> Result<(), String> {
 #[allow(unsafe_code)]
 mod tests {
     use super::validate_cors_origins;
+    use super::{DEFAULT_SCID_FLOOR_STATE_PATH, PathBuf, ServerConfig, either_file};
     use super::{QueryAccess, query_access_from_env};
     use crate::configs::JwtQueryAuth;
     use serial_test::serial;
@@ -248,6 +265,40 @@ mod tests {
 
     /// The environment reaches the REST gate: `ACL_MODE` with the `JWT_*`
     /// variables, whether or not DIDComm is enabled.
+    #[test]
+    fn the_floors_are_beside_the_capability_state() {
+        let at = |capabilities: Option<&str>, floors: Option<&str>| {
+            ServerConfig {
+                capability_state_path: capabilities.map(PathBuf::from),
+                scid_floor_state_path: floors.map(PathBuf::from),
+                ..Default::default()
+            }
+            .scid_floor_state_path()
+        };
+        let default = PathBuf::from(DEFAULT_SCID_FLOOR_STATE_PATH);
+        assert_eq!(at(None, None), default);
+        assert_eq!(
+            at(Some("/srv/reg/capabilities.json"), None),
+            PathBuf::from("/srv/reg/scid-floors.json")
+        );
+        assert_eq!(
+            at(Some("/srv/reg/capabilities.json"), Some("/srv/f.json")),
+            PathBuf::from("/srv/f.json")
+        );
+    }
+
+    #[test]
+    fn the_second_file_is_used_only_when_it_is_the_only_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        let chosen = || either_file(first.clone(), second.clone());
+        assert_eq!(chosen(), first);
+        std::fs::write(&second, "{}").unwrap();
+        assert_eq!(chosen(), second);
+        std::fs::write(&first, "").unwrap();
+        assert_eq!(chosen(), first, "also a damaged one: it stops the start");
+    }
+
     #[test]
     #[serial]
     fn acl_mode_and_jwt_variables_decide_rest_query_access() {

@@ -466,12 +466,14 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   after a restart an admin's former host could serve the log from before a
   key rotation, and the rotated-out key would sign writes again. The registry
   now keeps the floor of each did:scid admin in `TR_SCID_FLOOR_STATE`
-  (`ServerConfig::scid_floor_state_path`; default
-  `./.trust-registry/scid-floors.json`, and `scid-floors.json` in the data
-  directory of `TrustRegistryConfig::embedded`). It seeds the floors, and the
+  (`ServerConfig::scid_floor_state_path`; default `scid-floors.json` beside the
+  capability state file, or the one in `./.trust-registry/` when only that
+  exists, and `scid-floors.json` in the data directory of
+  `TrustRegistryConfig::embedded`). It seeds the floors, and the
   sources of admin DIDs configured with `?src=`, into the verifier's resolver
   before it verifies anything, writes each newer version or new source back,
-  and refuses to start when the file cannot be read. A host that builds the
+  and refuses to start when the file is damaged or cannot be read, and says
+  what to do. Without a file it starts as the first time. A host that builds the
   verifier itself uses the new `build_verifier_with_floors`; `build_verifier`
   keeps no floors.
 
