@@ -448,6 +448,29 @@ async fn a_later_release_does_not_replace_one_more_signing_key() {
     }
 }
 
+/// The notice does not say which key is replaced, and the document lists them all until the
+/// registry has switched. So the one the release lacks goes. When a later release of the
+/// change has it again and lacks the other, that one counts as replaced, and no more go.
+#[tokio::test(start_paused = true)]
+async fn a_later_release_can_correct_which_key_is_replaced() {
+    for kind in ["signing", "pq-signing"] {
+        let (a, b) = (make(kind, kind, 1), make(kind, "second", 3));
+        let new = [make(kind, "new", 2)];
+        let all: Vec<Secret> = one_of_each().into_iter().chain([b.clone()]).collect();
+        let first = with_instead(&all, &new, &[&a]);
+        let (vta, registry, stop) = switched_over(&all, &new, &first, None).await;
+        assert_eq!(registry.state_of(&a), None, "{kind}");
+        assert_eq!(registry.state_of(&b), Some(Active), "{kind}");
+
+        let second = with_instead(&all, &new, &[&b]);
+        *vta.lock().unwrap() = Ok(release(5, &second, &[]));
+        sleep(HOUR * 24).await;
+        assert_eq!(registry.state_of(&a), Some(Active), "{kind}");
+        assert_eq!(registry.state_of(&b), None, "{kind}");
+        stop.cancel();
+    }
+}
+
 /// While the VTA still gives all of them, the key to be replaced can go on signing: as the
 /// first the document lists, or for the requests of its algorithm. The registry has not
 /// switched then, also when it signs some replies with the new key.
