@@ -453,7 +453,7 @@ async fn start_didcomm_server(
         if own && keys.withdrawn() {
             health.set_links(Vec::new());
             health.mark_writes_unavailable(
-                "the registry's keys are withdrawn, so it receives no messages",
+                "the registry has no keys it may use, so it receives no messages",
             );
             tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),

@@ -11,6 +11,7 @@
 //! nothing of 2.0: a plain `permissionDenied` while the registry runs, which a VTA
 //! without 2.0 can give before it looks at the request.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_2_0;
 
 use super::kept::ReleasedBy;
 use super::listen::Turn;
-use super::{KeptKeys, VtaConfig, VtaSecretCache, log_transport};
+use super::{KeptKeys, VtaConfig, VtaSecretCache, fell_back_to_rest, log_transport};
 use crate::key_fetch::{Answered, FetchError, KeySource, KeyStore, Listened};
 
 /// Longest to reach the VTA while the registry runs. The connect divides it among
@@ -43,6 +44,8 @@ pub(super) const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// The registry's one connection to its VTA.
 pub(super) struct Connection {
     pub(super) client: VtaClient,
+    /// Over REST, for want of a better transport.
+    fell_back: bool,
     _turn: Turn,
 }
 
@@ -54,6 +57,7 @@ impl Connection {
         let client = authenticate(&config).await.map_err(failed)?;
         log_transport("the registry's keys", &client, vta.transports);
         Ok(Self {
+            fell_back: fell_back_to_rest(&client, vta.transports),
             client,
             _turn: turn,
         })
@@ -83,6 +87,16 @@ fn no_keys(e: VtaError) -> FetchError {
     match e {
         VtaError::KeysNotReleasable(_) => FetchError::Denied(e.to_string()),
         e => failed(e),
+    }
+}
+
+/// `why`, in answer to a request with 2.0. `fell_back`: it was asked over REST, for want
+/// of a better transport. Only a refusal of the caller depends on the transport: what the
+/// VTA says of the keys themselves holds over each.
+fn over_transport(why: FetchError, fell_back: bool) -> FetchError {
+    match why {
+        FetchError::Refused(e) if fell_back => FetchError::RefusedOverRest(e),
+        why => why,
     }
 }
 
@@ -130,8 +144,9 @@ impl KeySource for VtaConfig {
                 .client
                 .fetch_context_secrets_sealed(&vta.context_id, None)
                 .await;
+            let fell_back = connection.fell_back;
             connection.close().await;
-            let release = answer.map_err(no_keys)?;
+            let release = answer.map_err(|e| over_transport(no_keys(e), fell_back))?;
             if !same_reference(release.did(), &did) {
                 let theirs = release.did();
                 return Err(FetchError::other_did(theirs, &did, &vta.context_id));
@@ -191,8 +206,15 @@ pub(super) async fn at_start(vta: &VtaConfig, sealed_before: bool) -> Result<Giv
     let asked = finish(async move {
         let connection = Connection::open(&vta, CONNECT_AT_START_WITHIN).await?;
         let given = ask_at_start(&connection.client, &vta.context_id, sealed_before).await;
+        let fell_back = connection.fell_back;
         connection.close().await;
-        Ok(given)
+        Ok(given.map_err(|refused| match refused.sealed {
+            true => NotGiven {
+                why: over_transport(refused.why, fell_back),
+                ..refused
+            },
+            false => refused,
+        }))
     });
     asked.await.map_err(unsealed)?
 }
@@ -237,6 +259,8 @@ pub struct VtaKeys {
     now: Mutex<KeptKeys>,
     /// Whether the VTA gave them at this start; else they are from the cache.
     fresh: bool,
+    /// Whether the cache could not be written when that was last tried.
+    unwritable: AtomicBool,
 }
 
 impl std::fmt::Debug for VtaKeys {
@@ -249,11 +273,17 @@ impl std::fmt::Debug for VtaKeys {
 }
 
 impl VtaKeys {
-    pub(super) fn new(cache: VtaSecretCache, start: KeptKeys, fresh: bool) -> Self {
+    pub(super) fn new(
+        cache: VtaSecretCache,
+        start: KeptKeys,
+        fresh: bool,
+        unwritable: bool,
+    ) -> Self {
         Self {
             cache,
             now: Mutex::new(start),
             fresh,
+            unwritable: AtomicBool::new(unwritable),
         }
     }
 
@@ -270,6 +300,15 @@ impl VtaKeys {
 
     fn set(&self, keys: &KeptKeys) {
         *self.now.lock().unwrap_or_else(PoisonError::into_inner) = keys.clone();
+    }
+
+    /// Whether a change of the keys cannot be recorded for the next start.
+    pub(crate) fn unwritable(&self) -> bool {
+        if self.unwritable.load(Ordering::Relaxed) && matches!(self.cache.writable(), Some(Ok(())))
+        {
+            self.unwritable.store(false, Ordering::Relaxed);
+        }
+        self.unwritable.load(Ordering::Relaxed)
     }
 
     pub(crate) fn fresh(&self) -> bool {
@@ -292,7 +331,9 @@ impl KeyStore for VtaKeys {
         // Without a cache, which was warned about at the start, the next start
         // asks the VTA again.
         if self.cache.check().is_ok() {
-            self.cache.save(keys).await?;
+            let saved = self.cache.save(keys).await;
+            self.unwritable.store(saved.is_err(), Ordering::Relaxed);
+            saved?;
         }
         self.set(keys);
         Ok(())
@@ -362,6 +403,24 @@ mod tests {
         assert_eq!(start(None, true).await, (false, false));
         assert_eq!(start(old(), false).await, (true, true));
         assert_eq!(start(None, false).await, (true, true));
+    }
+
+    /// Over REST for want of a better transport, a refusal of the caller is not one of
+    /// its credential. Over TSP or DIDComm it is, and so is what the VTA says of the keys
+    /// over any transport.
+    #[test]
+    fn only_a_refusal_over_rest_is_put_down_to_the_transport() {
+        let refused = || FetchError::Refused("no".to_string());
+        let over_rest = FetchError::RefusedOverRest("no".to_string());
+        assert_eq!(over_transport(refused(), true), over_rest);
+        assert_eq!(over_transport(refused(), false), refused());
+        for why in [
+            FetchError::Withdrawn,
+            FetchError::Denied("no".to_string()),
+            FetchError::Failed("no".to_string()),
+        ] {
+            assert_eq!(over_transport(why.clone(), true), why);
+        }
     }
 
     /// A refusal is an answer to 2.0 only when that was asked: a VTA without it would

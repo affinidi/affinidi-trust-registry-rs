@@ -664,7 +664,7 @@ impl ReplySigner {
             held: Vec::new().into(),
             document: before.document,
             posture: before.posture,
-            choice: Choice::Nothing("the registry's keys are withdrawn".to_string()),
+            choice: Choice::Nothing("the registry has no keys it may use".to_string()),
         });
     }
 
@@ -771,7 +771,7 @@ impl ReplySigner {
     /// claims an ML-DSA suite it cannot verify refuses only its own reply.
     fn keys_answering(&self, request_cryptosuite: Option<&str>) -> Result<Vec<SigningKey>, String> {
         if self.withdrawn() {
-            return Err("the registry's keys are withdrawn".to_string());
+            return Err("the registry has no keys it may use".to_string());
         }
         match &self.state().choice {
             Choice::All(keys) => Ok(keys.clone()),

@@ -64,7 +64,11 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   these at the VTA. It also confirms `switched` when it had the release without the old
   signing key before it heard of the switch, as after a restart at that moment. When it
   cannot listen, or the VTA's DID does not resolve, it logs a warning and tries again after
-  30 seconds, then at growing intervals of up to five minutes. See
+  30 seconds, then at growing intervals of up to five minutes. About every 15 minutes the
+  log can say that the registry does not hear of key changes, with
+  `authentication token expired`: the mediator closed the connection, and the registry
+  listens again after 30 seconds. That is harmless. If the log does not say soon after that
+  the registry listens, check the VTA and the mediator. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
@@ -116,6 +120,21 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   VTA gives. A release that lacks a key the document lists destroys nothing, and one
   older than the last is not used. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
+
+- **`/health` shows when the VTA refuses the registry's keys.** `vtaKeys` is
+  `refused` and `warning` says what to check, `TR_VTA_CONTEXT_ID` first, while
+  `status` stays `OK`: the registry goes on with the keys it holds. The log names
+  the context that was asked and, when it is another, the one the keys came from.
+  Before, a wrong context showed only as a missing right in the log.
+  When the registry keeps its keys without using them, because the context is not that
+  of its DID, `detail` says so and no longer that its keys are withdrawn.
+  A refusal over REST, asked there because neither TSP nor DIDComm reached the VTA,
+  counts as a VTA that was not reached: a credential with `context-secrets-release`
+  alone gets no keys over REST.
+- **`/health` warns when the VTA offline cache cannot be written**, also at a start
+  that has nothing to write (for a cloud secret store only once a write has failed).
+  A withdrawal of the keys could then not be recorded. Make the cache writable before
+  the next restart.
 
 ### Changed
 
@@ -191,11 +210,14 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   without using them, and `/health` and the log name the setting to correct. Set
   `TR_DID`, which `trust-registry setup` now writes, so that this holds without a cache
   too. **To change the registry's DID on purpose, set `TR_DID` to the new one**; giving
-  the context another DID at the VTA is no longer enough. **An update needs no step**:
-  without `TR_DID` a registry with a cache goes on as before. Only one that has already
-  taken over another service's DID needs `TR_DID` to get back. With `TR_DID` set and the
-  keys of another DID in the cache, it does not use those, says so, and gets its own
-  back as soon as the VTA answers. For hosts of the library,
+  the context another DID at the VTA is no longer enough. **Before an update, check one
+  thing: is the DID of the context in `TR_VTA_CONTEXT_ID` the DID the registry has now?**
+  If it is, no step is needed: without `TR_DID` a registry with a cache goes on as before.
+  If it is not, and the registry's credential can read that context, the registry starts
+  and does not use its keys until you correct `TR_VTA_CONTEXT_ID` or set `TR_DID`. One
+  that has already taken over another service's DID needs `TR_DID` to get back. With
+  `TR_DID` set and the keys of another DID in the cache, it does not use those, says so,
+  and gets its own back as soon as the VTA answers. For hosts of the library,
   `VtaConfig` has the new field `did`.
 - **A writer that signs with a key it has just published is accepted.** While
   the registry held an older copy of the writer's DID document it answered
@@ -212,6 +234,12 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   key of the old algorithm, it keeps the old key and says so in the log. A registry that
   was already stopped at such a `switch` does not go on by itself after the update: have an
   administrator confirm the step at the VTA (`pnm did-mgmt key-changes advance`).
+  pnm's `key-changes rotate` replaces all keys of a role; it cannot choose one. See
+  [Identity from a VTA](README.md#identity-from-a-vta-vta) for how to do that by hand.
+  Keep an Ed25519 and an X25519 key, whatever keys you add. Without either, the registry
+  can neither send nor open TSP messages. Without the Ed25519 key it also cannot sign its
+  requests to the mediator; a mediator refuses them by default, and a private registry then
+  does not serve DIDComm after its next start.
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`

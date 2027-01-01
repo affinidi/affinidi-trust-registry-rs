@@ -208,6 +208,12 @@ fn log_transport(purpose: &str, client: &VtaClient, allowed: AllowedTransports) 
     }
 }
 
+/// Whether the VTA was reached over REST because nothing tried before it did.
+fn fell_back_to_rest(client: &VtaClient, allowed: AllowedTransports) -> bool {
+    matches!(client.trust_task_transport(), SurfaceTransport::Rest)
+        && !passed_over(Protocol::Rest, allowed).is_empty()
+}
+
 /// The allowed transports that are tried before `used`.
 fn passed_over(used: Protocol, allowed: AllowedTransports) -> String {
     let before: Vec<_> = allowed
@@ -306,6 +312,24 @@ impl VtaSecretCache {
 }
 
 impl VtaSecretCache {
+    /// Whether the keys kept can be replaced; `None` for a store that does not tell
+    /// without being written. The plaintext file is opened as for writing, and left as
+    /// it is.
+    fn writable(&self) -> Option<Result<(), String>> {
+        let (cfg, dir) = self.slot();
+        let plaintext = secret_store::selected_backend(&cfg) == Some(SecretBackend::Plaintext);
+        plaintext.then(|| Self::can_replace(&dir))
+    }
+
+    fn can_replace(dir: &Path) -> Result<(), String> {
+        let file = dir.join("seed.plaintext");
+        match std::fs::OpenOptions::new().append(true).open(&file) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        }
+    }
+
     /// The keys kept, if there are any that can be used.
     async fn load(&self) -> Option<KeptKeys> {
         if self.read_only() {
@@ -423,16 +447,44 @@ impl VtaSecretCache {
     }
 }
 
-/// Why the VTA gave no keys.
-fn no_new_keys(why: &FetchError) -> String {
+/// What to check when the VTA refuses the keys of the context asked for: a wrong
+/// context gets the same answer as a missing right, and the VTA does not say which.
+/// `kept`: the keys held.
+pub(crate) fn refused_keys(by: &ReleasedBy, kept: Option<&KeptKeys>, e: &str) -> String {
+    let context = &by.context;
+    let given = kept.and_then(KeptKeys::context);
+    let given = given.filter(|given| given != context).map(|given| {
+        format!(" The registry's keys came from the context '{given}', so that is likely wrong.")
+    });
+    format!(
+        "the VTA gives the registry no keys for TR_VTA_CONTEXT_ID='{context}'.{} Check first that \
+         this is the context of the registry's DID, and then that the credential in \
+         TR_VTA_CREDENTIAL has the right to its keys at the VTA (`context-secrets-release`). That \
+         right does not reach the keys over REST: if the registry has just used it, set \
+         TR_VTA_TRANSPORTS=tsp,didcomm. The VTA says: {e}",
+        given.unwrap_or_default()
+    )
+}
+
+/// The same when the registry had to ask over REST. `e` is the VTA's answer, whose advice
+/// to widen the credential's rights is not for this case.
+pub(crate) fn refused_over_rest(e: &str) -> String {
+    format!(
+        "the VTA was not reached over TSP or DIDComm, and over REST it gives no keys to a \
+         credential with `context-secrets-release` alone. Do not widen the credential for that; \
+         TR_VTA_TRANSPORTS=tsp,didcomm rules out REST. If the VTA has no mediator, the \
+         registry cannot fetch its keys with that right. The VTA says: {e}"
+    )
+}
+
+/// Why the VTA gave no keys to `by`.
+fn no_new_keys(why: &FetchError, by: &ReleasedBy, kept: Option<&KeptKeys>) -> String {
     match why {
         FetchError::Withdrawn => "the VTA says that the registry's keys are withdrawn: its \
              context has no DID whose keys may be used"
             .to_string(),
-        FetchError::Refused(e) | FetchError::Denied(e) => format!(
-            "the VTA refused the registry's credential or its access to the context; check \
-             TR_VTA_CREDENTIAL and the registry's rights at the VTA ({e})"
-        ),
+        FetchError::Refused(e) | FetchError::Denied(e) => refused_keys(by, kept, e),
+        FetchError::RefusedOverRest(e) => refused_over_rest(e),
         FetchError::OtherDid(e) => e.clone(),
         FetchError::Failed(e) => {
             format!("the VTA was not reached, or gave no keys that can be used ({e})")
@@ -669,6 +721,7 @@ async fn settle_start(
     };
     let document = document.as_ref().map(|listed| listed as &dyn Listed);
     let start = given.and_then(|given| starting_with(given, before.as_ref(), &by, document));
+    let mut written = cached.and_then(|()| cache.writable().unwrap_or(Ok(())));
     let (start, fresh) = match start {
         Ok(start) => {
             if let Some(before) = &before
@@ -681,10 +734,8 @@ async fn settle_start(
                      has the keys of that one"
                 );
             }
-            if cached.is_ok()
-                && let Err(e) = cache.save(&start).await
-            {
-                warn!("the VTA offline cache could not be written: {e}");
+            if cache.check().is_ok() {
+                written = cache.save(&start).await;
             }
             (start, true)
         }
@@ -723,7 +774,10 @@ async fn settle_start(
                             );
                         }
                     }
-                    FetchError::Withdrawn | FetchError::Denied(_) | FetchError::Refused(_)
+                    FetchError::Withdrawn
+                    | FetchError::Denied(_)
+                    | FetchError::Refused(_)
+                    | FetchError::RefusedOverRest(_)
                         if sealed && !kept.sealed_by(&by) =>
                     {
                         *kept = kept.clone().refused_by(&by);
@@ -734,7 +788,7 @@ async fn settle_start(
                     _ => {}
                 }
             }
-            let e = no_new_keys(&e);
+            let e = no_new_keys(&e, &by, before.as_ref());
             let usable = |kept: &KeptKeys| !kept.active().is_empty() || kept.is_stopped();
             let Some(before) = before.filter(usable) else {
                 return Err(format!(
@@ -760,7 +814,7 @@ async fn settle_start(
                 warn!(
                     target: VTA_TRANSPORT_TARGET,
                     allowed = %vta.transports,
-                    "{e}: the registry starts on the keys kept from an earlier start"
+                    "the registry starts on the keys kept from an earlier start: {e}"
                 );
             }
             (before, false)
@@ -772,7 +826,18 @@ async fn settle_start(
         alias: vta.alias.clone(),
         did: start.did().to_string(),
     };
-    Ok((profile, VtaKeys::new(cache, start, fresh)))
+    // Without any cache there are no old keys for a start to find.
+    let unwritable = cache.check().is_ok() && written.is_err();
+    if let Err(e) = written
+        && unwritable
+    {
+        error!(
+            "the VTA offline cache cannot be written, so a withdrawal of the registry's keys \
+             cannot be recorded, and a restart without the VTA would use them again. Make it \
+             writable before the next restart: {e}"
+        );
+    }
+    Ok((profile, VtaKeys::new(cache, start, fresh, unwritable)))
 }
 
 #[cfg(test)]
@@ -961,10 +1026,44 @@ mod tests {
 
     #[test]
     fn a_refusal_is_not_logged_as_an_unreachable_vta() {
-        let refused = no_new_keys(&FetchError::Refused("no".to_string()));
-        assert!(refused.contains("refused") && !refused.contains("reached"));
-        assert!(no_new_keys(&FetchError::Failed("no".to_string())).contains("not reached"));
-        assert!(no_new_keys(&FetchError::Withdrawn).contains("withdrawn"));
+        let says = |why: &FetchError| no_new_keys(why, &ReleasedBy::of("registry"), None);
+        let refused = says(&FetchError::Refused("no".to_string()));
+        assert!(refused.contains("gives the registry no keys") && !refused.contains("reached"));
+        assert!(says(&FetchError::Failed("no".to_string())).contains("not reached"));
+        let over_rest = says(&FetchError::RefusedOverRest("no".to_string()));
+        assert!(over_rest.contains("not reached over TSP or DIDComm"));
+        assert!(!over_rest.contains("TR_VTA_CREDENTIAL"), "{over_rest}");
+        assert!(says(&FetchError::Withdrawn).contains("withdrawn"));
+    }
+
+    /// A refusal names the setting and its value before the credential, and the context
+    /// the keys came from when that is another.
+    #[test]
+    fn a_refusal_names_the_context_first() {
+        let kept = |context: Option<&str>| {
+            let bundle = serde_json::json!({ "did": "did:web:registry.example", "secrets": [] });
+            let bundle = serde_json::from_value(bundle).expect("a bundle");
+            KeptKeys::of_bundle(&bundle, context.map(ReleasedBy::of)).expect("keys")
+        };
+        let asked = ReleasedBy::of("regsitry");
+        for (given, named) in [
+            (Some("registry"), true),
+            (Some("regsitry"), false),
+            (None, false),
+        ] {
+            let kept = kept(given);
+            for why in [FetchError::Refused, FetchError::Denied] {
+                let told = no_new_keys(&why("no key-export".to_string()), &asked, Some(&kept));
+                let at = |what: &str| told.find(what).unwrap_or_else(|| panic!("{what}: {told}"));
+                assert!(at("TR_VTA_CONTEXT_ID='regsitry'") < at("TR_VTA_CREDENTIAL"));
+                assert!(at("TR_VTA_CREDENTIAL") < at("no key-export"));
+                assert_eq!(
+                    told.contains("came from the context 'registry'"),
+                    named,
+                    "{told}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -976,6 +1075,13 @@ mod tests {
         assert!(passed_over(Protocol::Rest, all).ends_with("didcomm"));
         let rest = AllowedTransports::only(Protocol::Rest);
         assert_eq!(passed_over(Protocol::Rest, rest), "");
+
+        let client = VtaClient::new("https://vta.example");
+        assert!(fell_back_to_rest(&client, all));
+        assert!(
+            !fell_back_to_rest(&client, rest),
+            "nothing else was allowed"
+        );
     }
 
     #[tokio::test]
@@ -1644,6 +1750,43 @@ mod tests {
         assert!(start(bundle_of(Vec::new()), None).is_err());
         assert!(start(bundle(3), None).is_ok(), "a first start");
         assert!(start(both, Some(&before)).is_ok());
+    }
+
+    /// A cache that cannot be written is found out at a start that has nothing to write,
+    /// and until it can be.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unwritable_cache_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let vta = configured(None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = || VtaSecretCache::new(plaintext_store(), dir.path().to_path_buf());
+        cache().save(&kept(1)).await.expect("stored");
+        let file = cache().slot().1.join("seed.plaintext");
+        let before = std::fs::read(&file).expect("the store's file");
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&file, mode).expect("set");
+        };
+        allow(0o400);
+        if std::fs::OpenOptions::new().append(true).open(&file).is_ok() {
+            // Root may write it all the same.
+            return;
+        }
+        // No VTA answers.
+        let (_, keys) = startup_profile(&vta, cache()).await.expect("kept keys");
+        let health = crate::health::RegistryHealth::new(false);
+        health.attach_vta_keys(std::sync::Arc::new(keys));
+        let body = health.to_json();
+        assert_eq!(body["status"], "OK");
+        let warning = body["warning"].as_str().expect("a warning");
+        assert!(warning.contains("cannot record a withdrawal"), "{warning}");
+
+        allow(0o600);
+        assert!(health.to_json().get("warning").is_none());
+        assert_eq!(std::fs::read(&file).expect("read"), before);
+        let (_, keys) = startup_profile(&vta, cache()).await.expect("kept keys");
+        assert!(!keys.unwritable());
     }
 
     /// A cache slot that cannot be read is no reason to skip the legacy slot:

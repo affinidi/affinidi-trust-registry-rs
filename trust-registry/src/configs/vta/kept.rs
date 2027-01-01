@@ -123,6 +123,16 @@ pub(crate) struct ReleasedBy {
     pub(crate) context: String,
 }
 
+#[cfg(test)]
+impl ReleasedBy {
+    pub(crate) fn of(context: &str) -> Self {
+        Self {
+            vta: "did:web:vta.example".to_string(),
+            context: context.to_string(),
+        }
+    }
+}
+
 /// Why a key was given up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -326,6 +336,11 @@ impl KeptKeys {
     /// Whether `by` gave these keys, as far as is on record.
     pub(crate) fn given_by(&self, by: &ReleasedBy) -> bool {
         self.by.as_ref() == Some(by)
+    }
+
+    /// The context that gave these keys, as far as is on record.
+    pub(crate) fn context(&self) -> Option<&str> {
+        self.by.as_ref().map(|by| by.context.as_str())
     }
 
     /// None of these keys any more, since the VTA withdrew them.

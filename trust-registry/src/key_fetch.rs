@@ -62,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use vta_sdk::client::ContextSecretsRelease;
 
-use crate::configs::vta::{After, KeptKey, KeptKeys, ReleasedBy};
+use crate::configs::vta::{After, KeptKey, KeptKeys, ReleasedBy, refused_keys, refused_over_rest};
 use crate::health::{KeysRefused, RegistryHealth};
 use crate::held_keys::{HeldKey, HeldKeys, KeyState, Listed};
 use crate::own_did::{Followed, OwnDocument, proves_versions};
@@ -98,6 +98,10 @@ pub(crate) enum FetchError {
     Withdrawn,
     /// It refuses the credential, or its access to the context.
     Refused(String),
+    /// The same over REST, which was used because neither TSP nor DIDComm reached the
+    /// VTA. The right `context-secrets-release` holds over those two only, so this does
+    /// not say that the credential or the context is wrong.
+    RefusedOverRest(String),
     /// It says that these keys may not leave it, in answer to
     /// `vta/contexts/secrets/2.0`.
     Denied(String),
@@ -349,6 +353,7 @@ impl KeyFetch {
         match fetched {
             Ok(release) => {
                 self.had_the_did = false;
+                self.health.set_vta_refuses_keys(false);
                 if self.document.current().document.is_some() {
                     self.take_up(release).await;
                 } else if !release.is_empty() && !self.kept.is_stopped() {
@@ -381,17 +386,34 @@ impl KeyFetch {
                         warn!("that the VTA refused the keys could not be saved: {e}");
                     }
                 }
-                self.gave_none(&e);
+                self.refused_them(&e);
             }
             Err(FetchError::OtherDid(e)) => {
+                self.health.set_vta_refuses_keys(true);
                 if self.kept.is_halted() || self.kept.is_awaited() {
                     let refused = KeysRefused::OfAnotherContext;
                     self.health.set_keys_refused(Some(refused));
                 }
                 self.gave_none(&e);
             }
-            Err(FetchError::Refused(e) | FetchError::Failed(e)) => self.gave_none(&e),
+            Err(FetchError::Refused(e)) => self.refused_them(&e),
+            Err(FetchError::RefusedOverRest(e)) => self.gave_none(&refused_over_rest(&e)),
+            Err(FetchError::Failed(e)) => self.gave_none(&e),
         }
+    }
+
+    /// The VTA was reached and refuses. That says nothing of the keys held, but the
+    /// registry would not hear of a change or a withdrawal of them either.
+    fn refused_them(&self, e: &str) {
+        self.health.set_vta_refuses_keys(true);
+        let e = refused_keys(&self.source.released_by(), Some(&self.kept), e);
+        if self.kept.is_stopped() || !self.document.current().missing_keys.is_empty() {
+            return self.gave_none(&e);
+        }
+        warn!(
+            "the registry goes on with its keys, which the VTA does not confirm; the VTA is asked \
+             again: {e}"
+        );
     }
 
     fn gave_none(&self, e: &str) {

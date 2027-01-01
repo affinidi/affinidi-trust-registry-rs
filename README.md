@@ -392,7 +392,7 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 
 ### Health
 
-`GET /health` answers `200` while the process is serving reads, even when a dependency is failing: restarting rarely fixes an unreachable mediator, and reads still work. What is wrong is in the body. `status` is `"OK"`, or `"degraded"` when one of the fields below reports a failure, and `detail` then says which, without the underlying error (that is in the log). Every field other than `status` and `writes` may be absent, and a monitor should ignore fields it does not know.
+`GET /health` answers `200` while the process is serving reads, even when a dependency is failing: restarting rarely fixes an unreachable mediator, and reads still work. What is wrong is in the body. `status` is `"OK"`, or `"degraded"` when one of the fields below reports a failure, and `detail` then says which, without the underlying error (that is in the log). `warning` names something to look into that is no failure yet; it does not change `status`. Every field other than `status` and `writes` may be absent, and a monitor should ignore fields it does not know.
 
 | Field | Values | Meaning |
 |---|---|---|
@@ -404,6 +404,8 @@ The image runs the registry as the unprivileged user `trustregistry` (UID/GID 10
 | `didDocumentKeys` | `ok`, `missing` | Whether the registry holds every key its followed DID document lists for signing and key agreement; the log names those it lacks. Degraded when one is for key agreement, since messages sealed to it cannot be opened. Absent until a document with a proven version was read. |
 | `mediators` | a list | Only while the registry receives at more than one mediator ([Moving to another mediator](#moving-to-another-mediator)): the `did` of each, its `role` (`current`, `next` or `leaving`), its own `writes`, and `until` for one it is leaving. `writes` at the top level is then that of the `current` ones. |
 | `replySigning` | `ok`, `unavailable` | Whether the registry holds the signing keys its DID document asks for. `unavailable` (degraded) while it does not: every reply then goes out unsigned, and a requester that checks proofs refuses it. The document is read again every five minutes, so this can start without a restart, for example after the DID's posture was raised or its keys were rotated; new private keys are fetched from the VTA, or, without one, loaded at a restart. The log names the keys. Absent when the registry has no DID. See [Cryptographic posture and signing keys](#cryptographic-posture-and-signing-keys). |
+| `vtaKeys` | `ok`, `refused` | Only with a VTA, once it has answered the running registry: whether it gives the registry the keys of `TR_VTA_CONTEXT_ID`. `refused` is not degraded while the registry goes on with the keys it holds, but it then does not hear of a change or a withdrawal of them; `warning` says what to check, the context first. An unreachable VTA changes nothing here. |
+| `warning` | text | Something to correct that does not disturb the service now: the VTA refuses the registry's keys (`vtaKeys`), or the VTA offline cache cannot be written, so that a withdrawal of the keys could not be recorded. `status` stays `OK`. The start finds such a cache out for the plaintext file; with any other secret store the warning comes only after a write has failed. |
 | `tspRelationships` | `ok`, `full` | See `TR_TSP_MAX_RELATIONSHIPS`. |
 | `givenUpMessages` | number | Messages the DIDComm listener deleted from the mediator after they failed to be handled five times over at least ten minutes, since start. Present while the pickup listener runs. |
 
@@ -1282,6 +1284,23 @@ confirms them at the VTA (`pnm did-mgmt key-changes advance`):
   registry sends with the first one listed;
 - a change in a later version of the notice.
 
+`pnm did-mgmt key-changes rotate` replaces all keys of a role. To replace only one of
+several signing keys with pnm, do it by hand:
+
+1. Add the new key with `pnm did-mgmt role-keys add`.
+2. Wait until the registry holds it. It takes the key by itself within about five minutes
+   and logs `the registry's private keys changed`, with the new key's id under `now`. It
+   goes on signing with the key that its DID document lists first, which can be the old one.
+3. End the old key with `pnm did-mgmt role-keys retire`, and restart the registry at once.
+   pnm asks which key the service uses: if the document lists the old key first, it is still
+   that one (`--acknowledge-holder-break=not-switched` in a script).
+
+If the registry signed with the old key, its replies do not verify until the restart, or for
+up to five minutes without one: the document no longer lists that key. Over a mediator the
+sender can then see a timeout although its request was carried out. Both commands need
+`--acknowledge-holder-break`: at `add` the registry does not have the new key yet, and at
+`retire` the VTA cannot see which key it uses.
+
 Run one registry process for each DID: a mediator gives a message to one connection only,
 and each process would confirm for itself alone. Without notices, as over REST only,
 the registry finds new keys as described above. While the VTA cannot be reached, or its DID
@@ -1317,6 +1336,11 @@ restart asks at once. The VTA gives the same answer when the DID was only taken 
 context. Put it back, and the registry takes the same keys again when the VTA releases
 them and the DID document lists them. When the registry has seen the DID on the context
 both before such an answer and after it, the old keys stay out for good. A DID other than a `did:webvh` or `did:scid` needs the restart.
+
+The registry records that in its offline cache. When it cannot, because the cache is not
+writable, it does not use the keys either, logs a `security_alert` at each try, and
+`/health` has a `warning`. **Do not restart it before the cache can be written again:** a
+start while the VTA cannot be reached would find the withdrawn keys there and use them.
 
 A key that the DID document marks as `revoked` is destroyed as soon as the registry
 follows that version, and is never used again, whatever the VTA releases and under
@@ -1357,7 +1381,10 @@ that needs `key-export`. `registry/did/rotate` needs an administrator entry.
 The registry reaches the VTA, at startup and for `registry/did/rotate`, over TSP,
 then DIDComm, then REST: TSP and DIDComm when the VTA's DID document names a
 mediator for them, REST when there is a VTA URL. It moves to the next one when the
-VTA does not answer; a refusal is an answer. For a VTA with no public REST API set
+VTA does not answer; a refusal is an answer. Over REST the VTA gives no keys to a
+credential with `context-secrets-release` alone. A refusal there, with TSP and DIDComm
+allowed, therefore counts as a VTA that was not reached: the registry goes on and asks
+again, and `/health` does not blame the credential. For a VTA with no public REST API set
 `TR_VTA_TRANSPORTS=tsp,didcomm`: the registry then never calls it, and neither
 `TR_VTA_URL` nor `vtaUrl` in the credential is needed. Do the same to keep someone
 who can silence the VTA's mediators from bringing the registry down to REST. An
@@ -1418,10 +1445,15 @@ happens when the cache has another DID's keys for any other reason: they are not
 and the registry gets its own back as soon as the VTA answers. With a DID that is not a
 `did:webvh` or `did:scid`, restart it then.
 
-An update from 0.32 needs no step: without `TR_DID` the registry goes on as the DID its
-cache has. Only a registry that a wrong `TR_VTA_CONTEXT_ID` has already given another
-service's keys, before the update, needs `TR_DID` as well as the right context: its cache
-has the other DID.
+Before an update from 0.32, check one thing: is the DID of the context in
+`TR_VTA_CONTEXT_ID` the DID the registry has now? `pnm contexts get <context>` shows the
+first, and the registry serves the second at `/.well-known/did.json` (`id`). If they are
+the same, no step is needed: without `TR_DID` the registry goes on as the DID its cache
+has. If they differ, and its credential can read that context, the updated registry
+starts without using its keys, as described above: correct `TR_VTA_CONTEXT_ID`, or set
+`TR_DID` if the registry is to have the context's DID. A registry that a wrong
+`TR_VTA_CONTEXT_ID` has already given another service's keys, before the update, needs
+`TR_DID` as well as the right context: its cache has the other DID.
 
 ### Secret-store backends (`secrets-*`)
 

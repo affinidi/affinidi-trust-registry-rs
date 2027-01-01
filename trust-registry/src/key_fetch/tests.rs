@@ -1034,9 +1034,9 @@ async fn the_refusal_of_another_context_stops_and_keeps_the_keys() {
         (Ok(Some(DID.to_string())), None),
         (
             Ok(Some("did:webvh:QmB:other.example".to_string())),
-            Some("not the one of its DID"),
+            Some("not the one of the registry's DID"),
         ),
-        (Ok(None), Some("not the one of its DID")),
+        (Ok(None), Some("not the one of the registry's DID")),
         (Err(down()), Some("not known yet")),
         (Err(FetchError::Withdrawn), Some("not known yet")),
         (Err(FetchError::Refused("no".into())), Some("not known yet")),
@@ -1059,6 +1059,9 @@ async fn the_refusal_of_another_context_stops_and_keeps_the_keys() {
         };
         assert_eq!(held, all.len(), "{context_did:?}");
         assert!(registry.reported(says), "{context_did:?}");
+        for wrong in ["keys are withdrawn", "go out unsigned"] {
+            assert!(!registry.reported(wrong), "{wrong}: {context_did:?}");
+        }
         assert!(
             registry.reported("TR_VTA_CONTEXT_ID"),
             "it names the setting"
@@ -1127,6 +1130,56 @@ async fn a_refusal_is_an_answer_to_the_sealed_request() {
         fetch.answered(Err(says.clone())).await;
         assert_eq!(registry.store.last().sealed_by(&by()), answered, "{says:?}");
     }
+}
+
+/// A VTA that refuses, as it does for a wrong context, is a warning on `/health` and no
+/// failure while the registry has its keys. An unreachable one is none, and the next
+/// release ends it.
+#[tokio::test]
+async fn a_refusal_is_a_warning_while_the_keys_are_held() {
+    let all = one_of_each();
+    for refusal in [FetchError::Refused, FetchError::Denied] {
+        let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+        let of = |what: &str| registry.health.to_json()[what].clone();
+        let status = of("status");
+        fetch.answered(Err(FetchError::Failed("down".into()))).await;
+        assert!(of("vtaKeys").is_null() && of("warning").is_null());
+
+        let before = registry.states();
+        fetch.answered(Err(refusal("no such context".into()))).await;
+        assert_eq!(of("vtaKeys"), "refused");
+        let warning = of("warning").to_string();
+        assert!(warning.contains("TR_VTA_CONTEXT_ID"), "{warning}");
+        // Neither the context nor what the VTA said is for everyone to read.
+        assert!(!warning.contains(&format!("'{CONTEXT}'")) && !warning.contains("no such"));
+        assert_eq!(of("status"), status);
+        assert_eq!(registry.states(), before);
+        // It was the last answer.
+        fetch.answered(Err(FetchError::Failed("down".into()))).await;
+        assert_eq!(of("vtaKeys"), "refused");
+
+        fetch.answered(Ok(release(3, &all, &[]))).await;
+        assert_eq!(of("vtaKeys"), "ok");
+        assert!(of("warning").is_null());
+    }
+}
+
+/// Refused over REST, because nothing better reached the VTA: like a VTA that was not
+/// reached, it is no warning on `/health`, and does not end one either.
+#[tokio::test]
+async fn a_refusal_over_rest_is_as_if_the_vta_were_not_reached() {
+    let all = one_of_each();
+    let (registry, mut fetch) = Registry::new(&all, true, || unreachable!());
+    let of = |what: &str| registry.health.to_json()[what].clone();
+    let (status, before) = (of("status"), registry.states());
+    let over_rest = || Err(FetchError::RefusedOverRest("no".into()));
+    fetch.answered(over_rest()).await;
+    assert!(of("vtaKeys").is_null() && of("warning").is_null());
+    assert_eq!((of("status"), registry.states()), (status, before));
+
+    fetch.answered(Err(FetchError::Refused("no".into()))).await;
+    fetch.answered(over_rest()).await;
+    assert_eq!(of("vtaKeys"), "refused");
 }
 
 /// A withdrawal that cannot be written down counts all the same, and is written
