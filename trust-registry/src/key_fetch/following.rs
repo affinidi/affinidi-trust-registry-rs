@@ -237,7 +237,7 @@ impl KeyFetch {
                 "the VTA changes the registry's keys; they are fetched"
             );
         }
-        change.note_replaced(&self.kept.held());
+        change.note_replaced(&self.kept.as_released());
         let after = self.kept.following(change);
         if self.unsaved.is_some() {
             // Written together with what is gone.

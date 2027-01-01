@@ -61,7 +61,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   of each new key, `switched`, `retired` and `revoked`. A key the VTA revokes is destroyed
   at once. A new ML-KEM-1024 key is used but cannot be proved yet, nor can the switch to
   an X25519 key that the DID document does not list first: an administrator confirms
-  these at the VTA. See [Identity from a VTA](README.md#identity-from-a-vta-vta).
+  these at the VTA. It also confirms `switched` when it had the release without the old
+  signing key before it heard of the switch, as after a restart at that moment. See
+  [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
   fetch and to `registry/did/rotate`. With `rest` left out the registry never
