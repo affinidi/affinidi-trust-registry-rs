@@ -292,9 +292,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.
-- **Dependencies in the public API moved**: affinidi-tdk 0.64,
-  affinidi-messaging-sdk 0.62, trust-tasks-rs 0.49 and its bindings, vta-sdk
-  0.124, vti-secrets 0.73. A refusal is now a `trust-task-error/0.7` document
+- **Dependencies in the public API moved**: affinidi-tdk 0.65,
+  affinidi-messaging-sdk 0.63, trust-tasks-rs 0.49 and its bindings, vta-sdk
+  0.125, vti-secrets 0.74. A refusal is now a `trust-task-error/0.7` document
   (`/0.6` before), with the same payload: a client that compares the whole type
   with one version must accept any `trust-task-error` version. A Trust Task's `proof` may now be a proof set: a
   write is accepted only when every member is by the issuer, has the
