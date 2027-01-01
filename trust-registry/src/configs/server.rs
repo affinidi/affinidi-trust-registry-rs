@@ -263,8 +263,6 @@ mod tests {
         access
     }
 
-    /// The environment reaches the REST gate: `ACL_MODE` with the `JWT_*`
-    /// variables, whether or not DIDComm is enabled.
     #[test]
     fn the_floors_are_beside_the_capability_state() {
         let at = |capabilities: Option<&str>, floors: Option<&str>| {
@@ -299,6 +297,8 @@ mod tests {
         assert_eq!(chosen(), first, "also a damaged one: it stops the start");
     }
 
+    /// The environment reaches the REST gate: `ACL_MODE` with the `JWT_*`
+    /// variables, whether or not DIDComm is enabled.
     #[test]
     #[serial]
     fn acl_mode_and_jwt_variables_decide_rest_query_access() {

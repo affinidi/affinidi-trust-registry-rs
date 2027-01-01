@@ -82,9 +82,10 @@ impl ScidFloors {
     /// file at `path`.
     ///
     /// A file that does not exist reads as empty. A file that cannot be read,
-    /// is larger than 1 MiB or is not valid is an error: the registry must not
-    /// start without the floors it kept. A stored record for an identity that
-    /// is not an admin, or larger than [`MAX_RECORD_BYTES`], is skipped.
+    /// is larger than 1 MiB, is not valid or holds a record larger than
+    /// [`MAX_RECORD_BYTES`] is an error: the registry must not start without
+    /// the floors it kept. A stored record for an identity that is not an admin
+    /// is skipped.
     pub fn load(path: impl Into<PathBuf>, admin_dids: &[String]) -> Result<Self, String> {
         let path = path.into();
         let admins: BTreeSet<String> = admin_dids
