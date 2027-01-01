@@ -404,8 +404,8 @@ impl Change {
         self.settled = true;
     }
 
-    /// Note the signing keys among `held` that a `switch` replaces: those in use, and
-    /// not the new ones. Once only. The notice does not name them, so none of a type is
+    /// Note the signing keys among `held` that a `switch` replaces: those the VTA gave as
+    /// active, and not the new ones. Once only. The notice does not name them, so none of a type is
     /// noted when more are in use than there are new ones held.
     pub(crate) fn note_replaced(&mut self, held: &[HeldKey]) {
         use crate::held_keys::KeyState::{Active, Staged};

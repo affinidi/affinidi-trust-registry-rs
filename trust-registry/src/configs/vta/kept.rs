@@ -498,6 +498,16 @@ impl KeptKeys {
         self.keys.iter().map(|key| key.held.clone()).collect()
     }
 
+    /// The same, each in the state the VTA gave it. One that only decrypts, since a release
+    /// lacked it, is still active there as far as the registry was told.
+    pub(crate) fn as_released(&self) -> Vec<HeldKey> {
+        let released = |key: &KeptKey| match key.is_active() {
+            true => HeldKey::new(key.held.secret().clone(), KeyState::Active),
+            false => key.held.clone(),
+        };
+        self.keys.iter().map(released).collect()
+    }
+
     /// Whether nothing would change with `other`.
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.version == other.version
