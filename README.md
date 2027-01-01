@@ -1258,6 +1258,19 @@ else is logged as a `security_alert` and ignored. It confirms a step only when t
 saved and the signer and every mediator connection use them; until then it tries
 again, up to an hour apart. A restart goes on where the registry was.
 
+The VTA may leave a replaced signing key out of its release from `switch` on, while the
+DID document still lists it. The registry then destroys it and confirms `switched`. It
+expects one new key for each old one, of any algorithm: when more signing keys are missing
+than the notice names new ones, the release is incomplete, and every key stays.
+
+The new key may be of another algorithm. When the registry cannot sign as its DID document,
+or `TR_MIN_CRYPTO_POSTURE`, asks without a key of the old one, it keeps the old key, logs an
+error that names it, and does not confirm `switched`. Nothing is lost while the change stays
+open. To end it, an administrator confirms it at the VTA to its end, and only then adds a key
+of the old algorithm to the DID: the VTA takes no other change to these keys before. Replies
+can go out unsigned in between. So before you rotate to another algorithm, check that the
+registry can sign without the old one.
+
 Some steps this release cannot confirm. The log then says why, and an administrator
 confirms them at the VTA (`pnm did-mgmt key-changes advance`):
 

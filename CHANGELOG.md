@@ -179,6 +179,16 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 
 ### Fixed
 
+- **A change of a signing key no longer stops when the registry has several, or when the
+  new one is of another algorithm** (`vta` feature). With two signing keys of one type in
+  use and one of them replaced, or with an Ed25519 key replaced by an ML-DSA-65 key, the
+  registry took the VTA's release for incomplete, kept every key and never confirmed
+  `switched`. It now counts the signing keys that are missing against the new ones the
+  VTA's notice names, whatever their type. When more are missing, every key stays, as
+  before. When it cannot sign as its DID document asks without a key of the old algorithm,
+  it keeps the old key and says so in the log. A registry that was already stopped at such
+  a `switch` does not go on by itself after the update: have an administrator confirm the
+  step at the VTA (`pnm did-mgmt key-changes advance`).
 - **A caller whose DID cannot be resolved for the moment is told to retry
   again.** Since trust-tasks-proof 0.50 a timeout or an unreachable DID host was
   answered `proofInvalid`, which a caller takes as final; it is `unavailable`

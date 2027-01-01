@@ -299,81 +299,79 @@ async fn a_challenge_is_answered_with_each_kind_of_key() {
     assert!(why.unwrap_err().contains("expanded form"));
 }
 
-/// Which signing keys a `switch` replaces is noted once, when it is first heard, and
-/// holds for these keys alone.
+/// The signing keys in use are noted once, when the first `switch` is heard. One given
+/// later is not taken for an old one, also when there was none to note.
 #[tokio::test]
-async fn a_switch_replaces_the_keys_in_use_when_it_came() {
-    let key = |name: &str, seed: u8, state: KeyState| {
-        let secret = Secret::generate_ed25519(Some(&format!("{DID}#{name}")), Some(&[seed; 32]));
-        HeldKey::new(secret, state)
-    };
-    let (old, new) = (key("old", 1, Active), key("new", 2, Staged));
-    let with = json!({ "phase": "switch", "switch": [new.id()] });
-    let sent = notice(DID, now(), with.clone()).await;
-    let mut change = follow(sent).await;
-    change.note_replaced(&[old.clone(), new.clone()]);
-    let in_use = key("new", 2, Active);
-    assert!(change.replaces(&old, &in_use));
-    assert!(!change.replaces(&in_use, &old), "the other way round");
-    assert!(!change.replaces(&old, &key("other", 3, Active)));
+async fn a_switch_is_about_the_keys_in_use_when_it_came() {
+    let (old, later) = (ed25519("old", 1, Active), ed25519("later", 4, Active));
+    let noted = |keys: &[&HeldKey]| keys.iter().map(|key| key.public().to_string()).collect();
+    let with = json!({ "phase": "switch", "switch": [format!("{DID}#new")] });
+    for first in [vec![&old], vec![]] {
+        let mut change = follow(notice(DID, now(), with.clone()).await).await;
+        assert!(!change.may_replace(&old));
+        change.note_in_use(|_| noted(&first));
+        assert_eq!(change.may_replace(&old), !first.is_empty());
 
-    // Repeated: by now the registry signs with the new key and another one.
-    let Ok(Notice::Follow(mut again)) =
-        read_it(notice(DID, now(), with).await, Some(&change)).await
-    else {
-        panic!("not followed");
-    };
-    let later = key("later", 4, Active);
-    again.note_replaced(&[in_use.clone(), later.clone()]);
-    assert!(again.replaces(&old, &in_use));
-    assert!(!again.replaces(&later, &in_use));
+        let again = notice(DID, now(), with.clone()).await;
+        let Ok(Notice::Follow(mut again)) = read_it(again, Some(&change)).await else {
+            panic!("not followed");
+        };
+        again.note_in_use(|_| noted(&[&old, &later]));
+        assert_eq!(again.may_replace(&old), !first.is_empty());
+        assert!(!again.may_replace(&later));
+    }
 
     // A retire that was answered says nothing about a later key with the same id.
     let mut retire = follow(notice(DID, now(), retire()).await).await;
-    let retiring = key("old", 1, Retiring);
-    assert!(retire.replaces(&retiring, &in_use));
+    let retiring = ed25519("old", 1, Retiring);
+    assert!(retire.may_replace(&retiring));
     retire.settle();
-    assert!(!retire.replaces(&retiring, &in_use));
+    assert!(!retire.may_replace(&retiring));
 }
 
-/// A switch may be heard when the new key is in use already. The keys that it carries
-/// on stay, and do not make it unclear which one goes.
+/// A cache of 0.33.0 always has the list, and an empty one is not filled later. One
+/// that this release writes can be read by 0.33.0, which knows no `null` there.
 #[tokio::test]
-async fn a_switch_replaces_neither_the_new_key_nor_a_carried_one() {
-    let key = |name: &str, seed: u8, state: KeyState| {
-        let secret = Secret::generate_ed25519(Some(&format!("{DID}#{name}")), Some(&[seed; 32]));
-        HeldKey::new(secret, state)
-    };
-    let (old, new) = (key("old", 1, Active), key("new", 2, Active));
-    let carried = key("carried", 3, Active);
-    let with = json!({ "phase": "switch", "switch": [new.id()] });
-    for state in [Staged, Active] {
+async fn the_noted_keys_are_kept_as_0_33_0_keeps_them() {
+    let with = json!({ "phase": "switch", "switch": [format!("{DID}#new")] });
+    let change = follow(notice(DID, now(), with).await).await;
+    let mut kept = serde_json::to_value(&change).unwrap();
+    assert!(kept.get("replaces").is_none());
+    kept["replaces"] = json!([]);
+    let mut change: Change = serde_json::from_value(kept).unwrap();
+    change.note_in_use(|_| unreachable!("noted already"));
+    assert_eq!(
+        serde_json::to_value(&change).unwrap()["replaces"],
+        json!([])
+    );
+}
+
+/// A raise adds keys beside those in use, and replaces none.
+#[tokio::test]
+async fn a_raise_replaces_nothing() {
+    let old = ed25519("old", 1, Active);
+    let with = json!({ "phase": "switch", "switch": [format!("{DID}#new")] });
+    for raise in [false, true] {
         let mut change = follow(notice(DID, now(), with.clone()).await).await;
-        // The schema of this release does not know it yet.
-        change.carried = Some(vec![carried.id().to_string()]);
-        change.note_replaced(&[old.clone(), carried.clone(), key("new", 2, state)]);
-        assert!(change.replaces(&old, &new), "{state:?}");
-        assert!(!change.replaces(&carried, &new), "{state:?}");
+        // The schema of this release does not know the member yet.
+        change.carried = raise.then(|| vec![format!("{DID}#carried")]);
+        change.note_in_use(|_| BTreeSet::from([old.public().to_string()]));
+        assert_eq!(change.may_replace(&old), !raise);
     }
 }
 
-/// A key takes the place of a signing key of its own type only.
+/// Only a signing key is replaced: messages are still sealed to the other kind.
 #[tokio::test]
-async fn only_a_signing_key_of_the_same_type_is_replaced() {
-    let id = |name: &str| format!("{DID}#{name}");
+async fn a_key_agreement_key_is_not_replaced() {
     let change = follow(notice(DID, now(), retire()).await).await;
-    let ed25519 = |name: &str, seed| Secret::generate_ed25519(Some(&id(name)), Some(&[seed; 32]));
-    let x25519 =
-        |name: &str, seed| Secret::generate_x25519(Some(&id(name)), Some(&[seed; 32])).unwrap();
-    let ml_dsa = Secret::generate_ml_dsa_65(Some(&id("new")), Some(&[2; 32]));
-    for (old, new, replaces) in [
-        (ed25519("old", 1), ed25519("new", 2), true),
-        (ed25519("old", 1), ml_dsa, false),
-        (x25519("old", 1), x25519("new", 2), false),
-    ] {
-        let (old, new) = (HeldKey::new(old, Retiring), HeldKey::new(new, Active));
-        assert_eq!(change.replaces(&old, &new), replaces, "{new:?}");
-    }
+    let x25519 = Secret::generate_x25519(Some(&format!("{DID}#old")), Some(&[1; 32])).unwrap();
+    assert!(!change.may_replace(&HeldKey::new(x25519, Retiring)));
+    assert!(change.may_replace(&ed25519("old", 1, Retiring)));
+}
+
+fn ed25519(name: &str, seed: u8, state: KeyState) -> HeldKey {
+    let secret = Secret::generate_ed25519(Some(&format!("{DID}#{name}")), Some(&[seed; 32]));
+    HeldKey::new(secret, state)
 }
 
 /// An answer is owed for a week after the date the VTA set, and not for ever.

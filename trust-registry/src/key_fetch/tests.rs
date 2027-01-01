@@ -247,6 +247,8 @@ struct Registry {
     vta: Arc<Vta>,
     health: Arc<RegistryHealth>,
     signer: ReplySigner,
+    /// The posture its document declares.
+    declares: Arc<Mutex<Option<&'static str>>>,
 }
 
 /// A version and its keys; `None`: it cannot be read.
@@ -279,6 +281,7 @@ impl Registry {
             }),
             health: Arc::new(RegistryHealth::new(true)),
             signer: ReplySigner::from_profile(DID, active).unwrap(),
+            declares: Arc::default(),
         };
         registry.lists(1, active);
         let reader = registry.clone();
@@ -341,8 +344,16 @@ impl Registry {
             let public = public(key);
             !held.iter().any(|(held, _)| *held == public)
         });
+        let mut document = document_revoking(keys, revoked);
+        if let Some(posture) = *self.declares.lock().unwrap() {
+            document["cryptoPosture"] = json!(posture);
+            document["keyRoles"] = json!({
+                "operational": document["authentication"],
+                "messaging": document["keyAgreement"],
+            });
+        }
         self.document.follow(Followed {
-            document: Some(Arc::new(document_revoking(keys, revoked))),
+            document: Some(Arc::new(document)),
             version: Some(DocumentVersion {
                 number: version,
                 id: format!("{version}-Qm"),

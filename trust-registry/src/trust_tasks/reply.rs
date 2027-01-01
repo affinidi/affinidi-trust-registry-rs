@@ -606,6 +606,26 @@ impl ReplySigner {
         Ok(changed)
     }
 
+    /// Whether replies could be signed with the keys of `secrets` as `document`, or the
+    /// operator's minimum, asks. Changes nothing.
+    ///
+    /// # Errors
+    /// Why not.
+    #[cfg(feature = "vta")]
+    pub(crate) fn could_sign_with(
+        &self,
+        secrets: &[Secret],
+        document: &serde_json::Value,
+    ) -> Result<(), String> {
+        let document: Document =
+            serde_json::from_value(document.clone()).map_err(|e| e.to_string())?;
+        let posture = crypto_posture(&document).effective.max(self.minimum);
+        match choose(&document, &signing_keys(&self.did, secrets), posture) {
+            Choice::Nothing(why) => Err(why),
+            _ => Ok(()),
+        }
+    }
+
     fn state(&self) -> Arc<State> {
         self.state
             .read()

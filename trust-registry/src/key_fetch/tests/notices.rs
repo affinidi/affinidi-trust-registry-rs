@@ -332,6 +332,152 @@ async fn only_a_replaced_signing_key_may_be_missing() {
     }
 }
 
+/// A `switch` heard by a registry that uses `before`, while the document lists these and
+/// `new`, and the VTA releases `released`. The registry restarts after it has saved the
+/// notice, before it has the keys.
+async fn switched_over(
+    before: &[Secret],
+    new: &[Secret],
+    released: &[Secret],
+    posture: Option<&'static str>,
+) -> (Given, Registry, CancellationToken) {
+    let ahead: Vec<_> = new.iter().map(|key| (key.clone(), None)).collect();
+    let (vta, answer) = given(Err(FetchError::Failed("down".to_string())));
+    let (registry, mut fetch) = Registry::new(before, true, answer);
+    fetch.take_up(release(3, before, &ahead)).await;
+    let listed: Vec<Secret> = before.iter().chain(new).cloned().collect();
+    *registry.declares.lock().unwrap() = posture;
+    let stop = registry.hearing(fetch).await;
+    registry.publishes(2, &listed);
+    let ids: Vec<&String> = new.iter().map(|key| &key.id).collect();
+    registry
+        .is_told(json!({ "phase": "switch", "switch": ids }))
+        .await;
+    assert_eq!(registry.answers(), [""; 0]);
+    stop.cancel();
+
+    *vta.lock().unwrap() = Ok(release(4, released, &[]));
+    let (registry, fetch) = restarted(&registry);
+    registry.sign_with_held();
+    let stop = registry.hearing(fetch).await;
+    sleep(SOON).await;
+    (vta, registry, stop)
+}
+
+/// `all` less the key `gone`, and with `new`.
+fn with_instead(all: &[Secret], new: &[Secret], gone: &[&Secret]) -> Vec<Secret> {
+    let stays = |key: &&Secret| !gone.iter().any(|gone| gone.id == key.id);
+    all.iter().filter(stays).chain(new).cloned().collect()
+}
+
+/// As many signing keys may be missing as the VTA says are new, however many of the type
+/// are in use. With one more, it is not known which were replaced, and every key stays.
+#[tokio::test(start_paused = true)]
+async fn as_many_signing_keys_may_be_missing_as_are_new() {
+    for kind in ["signing", "pq-signing"] {
+        let (a, b) = (make(kind, kind, 1), make(kind, "second", 3));
+        let (n, m) = (make(kind, "new", 2), make(kind, "newer", 4));
+        let all: Vec<Secret> = one_of_each().into_iter().chain([b.clone()]).collect();
+        for (new, gone, answered) in [
+            (vec![&n], vec![&a], true),
+            (vec![&n], vec![&b], true),
+            (vec![&n], vec![&a, &b], false),
+            (vec![&n, &m], vec![&a, &b], true),
+        ] {
+            let new: Vec<Secret> = new.into_iter().cloned().collect();
+            let released = with_instead(&all, &new, &gone);
+            let (_vta, registry, stop) = switched_over(&all, &new, &released, None).await;
+            let case = format!("{kind}: {} new, {} missing", new.len(), gone.len());
+            let says: &[&str] = if answered { &["switched"] } else { &[] };
+            assert_eq!(registry.answers(), says, "{case}");
+            for old in &gone {
+                assert_eq!(registry.state_of(old).is_none(), answered, "{case}");
+            }
+            assert_eq!(registry.state_of(&new[0]), Some(Active), "{case}");
+            stop.cancel();
+        }
+    }
+}
+
+/// The registry signs with the first key its document lists. While the VTA still gives all
+/// of them, that can be the one to be replaced, so the registry has not switched yet.
+#[tokio::test(start_paused = true)]
+async fn nothing_has_switched_while_the_old_key_may_still_sign() {
+    let b = make("signing", "second", 3);
+    let all: Vec<Secret> = one_of_each().into_iter().chain([b]).collect();
+    let new = [make("signing", "new", 2)];
+    let (old, every) = (make("signing", "signing", 1), with_instead(&all, &new, &[]));
+    let (vta, registry, stop) = switched_over(&all, &new, &every, None).await;
+    assert_eq!(registry.answers(), [""; 0]);
+    assert!(registry.signer.signs_with(&public(&old)));
+
+    *vta.lock().unwrap() = Ok(release(5, &with_instead(&all, &new, &[&old]), &[]));
+    sleep(HOUR * 2).await;
+    assert_eq!(registry.answers(), ["switched"]);
+    assert!(!registry.signer.signs_with(&public(&old)));
+    stop.cancel();
+}
+
+/// The new key can be of another algorithm than the one it replaces.
+#[tokio::test(start_paused = true)]
+async fn a_signing_key_is_replaced_by_one_of_another_algorithm() {
+    let decrypts = |key: &Secret| HeldKey::new(key.clone(), Active).decrypts();
+    let agreement: Vec<Secret> = one_of_each().into_iter().filter(decrypts).collect();
+    for (from, to) in [("signing", "pq-signing"), ("pq-signing", "signing")] {
+        let (old, new) = (make(from, "old", 1), [make(to, "new", 2)]);
+        let all = with_instead(&agreement, std::slice::from_ref(&old), &[]);
+        let released = with_instead(&all, &new, &[&old]);
+        let (_vta, registry, stop) = switched_over(&all, &new, &released, None).await;
+        assert_eq!(registry.answers(), ["switched"], "{from}");
+        assert_eq!(registry.state_of(&old), None, "{from}");
+        assert!(registry.signer.signs_with(&public(&new[0])), "{from}");
+        stop.cancel();
+    }
+}
+
+/// A hybrid registry signs with both algorithms. When the VTA replaces its only classical
+/// key by an ML-DSA one, it keeps the old key and does not say that it has switched. It
+/// gives the key up once the document does.
+#[tokio::test(start_paused = true)]
+async fn a_key_the_registry_cannot_do_without_stays() {
+    let all = one_of_each();
+    let (old, new) = (
+        make("signing", "signing", 1),
+        [make("pq-signing", "new", 2)],
+    );
+    let released = with_instead(&all, &new, &[&old]);
+    let (vta, registry, stop) = switched_over(&all, &new, &released, Some("hybrid")).await;
+    sleep(HOUR).await;
+    assert_eq!(registry.answers(), [""; 0]);
+    assert_eq!(registry.state_of(&old), Some(Active));
+    assert!(registry.signer.can_sign());
+
+    registry.publishes(3, &released);
+    *vta.lock().unwrap() = Ok(release(5, &released, &[]));
+    sleep(HOUR * 2).await;
+    assert_eq!(registry.state_of(&old), None);
+    assert!(registry.signer.can_sign());
+    stop.cancel();
+}
+
+/// The release that lacks the old key can come before the notice that explains it.
+#[tokio::test(start_paused = true)]
+async fn the_release_may_come_before_the_notice() {
+    let all = one_of_each();
+    let (old, new) = (make("signing", "signing", 1), [make("signing", "new", 2)]);
+    let released = with_instead(&all, &new, &[&old]);
+    let (_vta, answer) = given(Ok(release(4, &released, &[])));
+    let (registry, fetch) = Registry::new(&all, true, answer);
+    let stop = registry.hearing(fetch).await;
+    registry.publishes(2, &with_instead(&all, &new, &[]));
+    sleep(HOUR).await;
+    assert_eq!(registry.state_of(&old), Some(Retiring), "it is incomplete");
+    registry.is_told(switch(&new[0])).await;
+    assert_eq!(registry.answers(), ["switched"]);
+    assert_eq!(registry.state_of(&old), None);
+    stop.cancel();
+}
+
 /// What the VTA says to an answer decides whether it is sent again.
 #[tokio::test(start_paused = true)]
 async fn an_answer_is_sent_until_it_is_settled() {
@@ -456,34 +602,6 @@ async fn a_late_revocation_leaves_a_newer_key_alone() {
         let revoke = notice(DID, issued_at, revoke).await;
         registry.is_sent(revoke).await;
         assert_eq!(registry.state_of(&new), None, "{kind}");
-        stop.cancel();
-    }
-}
-
-/// The notice does not say which keys a new one replaces. Of two that it could be, one
-/// that the release lacks by mistake stays.
-#[tokio::test(start_paused = true)]
-async fn a_key_the_switch_may_not_replace_stays() {
-    for kind in ["signing", "pq-signing"] {
-        let mut all = one_of_each();
-        let second = make(kind, "second", 7);
-        all.push(second.clone());
-        let new = make(kind, "new", 2);
-        let both: Vec<Secret> = [new.clone()].into_iter().chain(all.clone()).collect();
-        let (vta, answer) = given(Ok(release(3, &all, &[(new.clone(), None)])));
-        let (registry, fetch) = Registry::new(&all, true, answer);
-        let stop = registry.hearing(fetch).await;
-        registry.is_told(deliver(&new)).await;
-        registry.publishes(2, &both);
-        let mut lacking = both.clone();
-        lacking.retain(|key| key.id != second.id);
-        *vta.lock().unwrap() = Ok(release(4, &lacking, &[]));
-        registry.is_told(switch(&new)).await;
-        assert!(
-            registry.state_of(&second).is_some(),
-            "the document lists it"
-        );
-        assert_eq!(registry.answers(), ["loaded"], "{kind}");
         stop.cancel();
     }
 }
