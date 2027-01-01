@@ -1268,6 +1268,20 @@ confirms them at the VTA (`pnm did-mgmt key-changes advance`):
   registry sends with the first one listed;
 - a change in a later version of the notice.
 
+`pnm did-mgmt key-changes rotate` replaces all keys of a role. To replace only one of
+several signing keys with pnm, do it by hand:
+
+1. Add the new key with `pnm did-mgmt role-keys add`.
+2. Wait until the registry holds it. It takes the key by itself within about five minutes
+   and logs `the registry's private keys changed` with the key's id. It goes on signing with
+   the key that its DID document lists first, which can be the old one.
+3. End the old key with `pnm did-mgmt role-keys retire`, and restart the registry at once.
+
+If the registry signed with the old key, callers get no usable reply until the restart, or
+for up to five minutes without one: the document no longer lists that key. A request can
+then have been carried out although its sender sees a timeout. Both commands need
+`--acknowledge-holder-break`, since the VTA cannot see which key the registry uses.
+
 Run one registry process for each DID: a mediator gives a message to one connection only,
 and each process would confirm for itself alone. Without notices, as over REST only,
 the registry finds new keys as described above.
