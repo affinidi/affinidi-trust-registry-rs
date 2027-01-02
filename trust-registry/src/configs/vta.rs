@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
 use vta_sdk::client::{ContextSecretsRelease, SurfaceTransport, VtaClient};
 use vta_sdk::credentials::CredentialBundle;
-use vta_sdk::integration::{AllowedTransports, TransportPreference, VtaServiceConfig};
+use vta_sdk::integration::{AllowedTransports, KeyRelease, TransportPreference, VtaServiceConfig};
 use vta_sdk::protocol::matching::Protocol;
 use vti_secrets::{SecretBackend, SecretsConfig, create_seed_store};
 
@@ -160,7 +160,12 @@ impl VtaConfig {
     }
 
     fn service_config(&self) -> VtaServiceConfig {
-        let mut config = VtaServiceConfig::new(self.credential.clone(), self.context_id.clone());
+        // Read only by the SDK's own start, which the registry does not use.
+        let mut config = VtaServiceConfig::new(
+            self.credential.clone(),
+            self.context_id.clone(),
+            KeyRelease::Sealed,
+        );
         config.auth.url_override = self.url_override.clone();
         config.context.transport_preference = TransportPreference::Allow(self.transports);
         config

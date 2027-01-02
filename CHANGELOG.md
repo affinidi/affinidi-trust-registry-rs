@@ -68,7 +68,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
   log can say that the registry does not hear of key changes, with
   `authentication token expired`: the mediator closed the connection, and the registry
   listens again after 30 seconds. That is harmless. If the log does not say soon after that
-  the registry listens, check the VTA and the mediator. See
+  the registry listens, check the VTA and the mediator. After a change of a signing key
+  `/health` shows `"didDocumentKeys": "missing"` for about a day, until the VTA takes the
+  old key out of the DID document. `status` stays `OK`, and there is nothing to do. See
   [Identity from a VTA](README.md#identity-from-a-vta-vta).
 - **`TR_VTA_TRANSPORTS` says how the VTA may be reached** (`vta` feature): any of
   `tsp`, `didcomm` and `rest`, all three by default. It applies to the startup
@@ -292,9 +294,9 @@ From 0.27 on, releases follow [RELEASES.md](RELEASES.md): new entries go under
 - `trust-registry`: `ReplySigner::for_config` returns a signer for a registry
   with a DID and no signing key, whose `can_sign` is `false`; it returned `None`.
   `None` now means the registry has no DID.
-- **Dependencies in the public API moved**: affinidi-tdk 0.64,
-  affinidi-messaging-sdk 0.62, trust-tasks-rs 0.49 and its bindings, vta-sdk
-  0.124, vti-secrets 0.73. A refusal is now a `trust-task-error/0.7` document
+- **Dependencies in the public API moved**: affinidi-tdk 0.65,
+  affinidi-messaging-sdk 0.63, trust-tasks-rs 0.49 and its bindings, vta-sdk
+  0.125, vti-secrets 0.74. A refusal is now a `trust-task-error/0.7` document
   (`/0.6` before), with the same payload: a client that compares the whole type
   with one version must accept any `trust-task-error` version. A Trust Task's `proof` may now be a proof set: a
   write is accepted only when every member is by the issuer, has the
